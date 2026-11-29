@@ -121,6 +121,22 @@ job's `--ttl` (default one hour) bounds how long it waits for a worker. `--wait`
 blocks for the result and exits non-zero when the job failed, so it reads like a
 slow synchronous call.
 
+### Tool calls, not just Studio jobs
+
+`--tool` submits an MCP tool call instead of a bridge job. The worker issues
+`POST /mcp` on its own bridge, so peer-free tools — `web_fetch`, `web_search`,
+`search_tools`, `luau_check`, `audit_kit_integrity` — become reachable from a
+workspace that cannot reach the bridge at all:
+
+```bash
+python3 roblox-bridge/gh_relay.py submit --tool web_fetch \
+    --arguments '{"url":"https://create.roblox.com/docs/luau","format":"markdown"}' \
+    --wait 120
+```
+
+Exactly one of `--type` (a job) or `--tool` (an MCP call) is required.
+`--arguments` takes inline JSON, `-` for stdin, or `--arguments-file`.
+
 ### Work from the side that can reach the bridge
 
 ```bash
@@ -189,4 +205,6 @@ gets its credentials from its own environment. `gc` bounds growth, not disclosur
 | `work` prints `idle` forever | Worker is looking at a different branch/clone, or jobs are claimed by a dead worker | `status --json`, wait out the lease, `--dry-run` to test claiming |
 | `action: expired` | The job waited longer than its `--ttl` | re-submit with a larger `--ttl` |
 | `submit --wait` times out with `no result for …` | Nobody is running `work` — `--wait` waits for a worker, not for a Studio | start `work` (or drop `--wait` and poll `result`) |
+| `submit` says `exactly one of --type … or --tool` | Both or neither were passed | pick one: `--type` for a bridge job, `--tool` for an MCP call |
+| A `--tool` job fails with `isError` | The tool itself refused (policy, bad args, disabled feature) | read `result.error`; tool errors are reported, not retried |
 | Bridge unreachable from the worker | Wrong `BRIDGE_URL`, bridge down, or the worker is in the restricted workspace | run `work` where the bridge is; `doctor` says which |

@@ -388,7 +388,7 @@ check('delegated listeners are registered for every action event', () => {
    bridge no longer emits.
    --------------------------------------------------------------------------- */
 const POLICY_REPORT_KEYS = ['version', 'generatedAt', 'riskLevel', 'actionableRisks',
-  'exposed', 'risks', 'auth', 'confirmGate', 'network', 'tunnel', 'surface'];
+  'exposed', 'risks', 'auth', 'confirmGate', 'network', 'tunnel', 'web', 'surface'];
 
 function policyFixture(over) {
   const base = {
@@ -410,7 +410,11 @@ function policyFixture(over) {
                cors: { allowlist: [], wildcard: false, policy: 'same-origin',
                        reflectsAllowedRequestOrigin: false, wildcardWhenNoOriginHeader: true } },
     tunnel: { state: 'stopped', publicUrl: '', localUrl: '', flavor: '' },
-    surface: { mcpTools: 103, mcpResources: 14, mcpResourceTemplates: 3, mcpPrompts: 10 },
+    web: { mode: 'read', methods: ['GET', 'HEAD'], allowHosts: [], denyHosts: [],
+           maxBytes: 2097152, timeoutSeconds: 20, maxRedirects: 5,
+           searchProviders: [], searchFallback: 'duckduckgo',
+           blockPrivateNetworks: true, warning: null },
+    surface: { mcpTools: 106, mcpResources: 14, mcpResourceTemplates: 3, mcpPrompts: 10 },
   };
   return Object.assign(base, over || {});
 }

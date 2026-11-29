@@ -2187,7 +2187,8 @@ function renderPolicy(report){
     + ' · ' + risks.length + ' risk row(s), ' + (report.actionableRisks == null ? '?' : report.actionableRisks) + ' actionable'
     + ' · ' + (gate.destructiveToolCount == null ? '?' : gate.destructiveToolCount) + ' destructive tool(s), '
     + (ungated.length ? ungated.length + ' NOT gated' : 'none ungated')
-    + ' · body cap ' + (net.maxBodyBytes == null ? '?' : net.maxBodyBytes) + ' bytes');
+    + ' · body cap ' + (net.maxBodyBytes == null ? '?' : net.maxBodyBytes) + ' bytes'
+    + ' · web ' + (report.web && report.web.mode ? report.web.mode : 'unknown'));
 }
 
 async function refreshPolicy(){

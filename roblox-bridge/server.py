@@ -69,6 +69,7 @@ from auth_core import PLACEHOLDER_TOKEN, ROLE_RANK, TokenStore, path_scope
 from bus_core import AgentBus
 from telemetry import Telemetry
 from tunnel_manager import TunnelManager
+import webtools
 
 VERSION = "6.1.0"
 PEER_ONLINE_WINDOW = 5.0  # play DataModel peers are transient; do not route work to stale peers
@@ -1999,6 +2000,7 @@ class BridgeState:
                 "localUrl": self.tunnel.local_url,
                 "flavor": self.tunnel.flavor,
             },
+            "web": webtools.policy_report(),
             "surface": {
                 "mcpTools": len(TOOL_SPECS),
                 "mcpResources": len(RESOURCES),
@@ -4156,7 +4158,29 @@ def main():
                          "milliseconds (0 = never; needs the client to declare the tasks extension)")
     ap.add_argument("--state-dir", default=os.environ.get("BRIDGE_STATE_DIR"),
                     help="Directory for bus/token/audit/tunnel state (default: roblox-bridge/bridge_state)")
+    ap.add_argument("--web", choices=["off", "read", "write"], default=None,
+                    help="Web tools for agents: off, read (GET/HEAD + search, the default) or write "
+                         "(adds POST/PUT/PATCH/DELETE and web_download)")
+    ap.add_argument("--web-allow-host", action="append", default=None, metavar="HOST",
+                    help="Restrict agent web egress to these hosts (repeatable; suffix match, e.g. roblox.com)")
+    ap.add_argument("--web-deny-host", action="append", default=None, metavar="HOST",
+                    help="Refuse these hosts even if allowed (repeatable)")
+    ap.add_argument("--web-max-bytes", type=int, default=None,
+                    help="Per-response body cap for web tools (default 2 MiB, hard cap 8 MiB)")
     args = ap.parse_args()
+
+    # The web policy is resolved from the environment by `webtools.load_policy` on
+    # every call, so the flags are applied here instead of being threaded through
+    # BridgeState: the stdio server, the HTTP server and a test all read the same
+    # four variables, and `/api/policy` reports what that resolution produced.
+    if args.web:
+        os.environ["BRIDGE_WEB"] = args.web
+    if args.web_allow_host:
+        os.environ["BRIDGE_WEB_ALLOW_HOSTS"] = ",".join(args.web_allow_host)
+    if args.web_deny_host:
+        os.environ["BRIDGE_WEB_DENY_HOSTS"] = ",".join(args.web_deny_host)
+    if args.web_max_bytes:
+        os.environ["BRIDGE_WEB_MAX_BYTES"] = str(args.web_max_bytes)
 
     srv, state = create_http_server(
         host=args.host,

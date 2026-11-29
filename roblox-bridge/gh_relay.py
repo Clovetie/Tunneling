@@ -329,11 +329,22 @@ def init(args) -> int:
 
 def submit(args) -> int:
     cfg = load_config(args)
-    payload = _load_payload(args)
+    if bool(args.tool) == bool(args.type):
+        raise RelayError("submit needs exactly one of --type (a bridge job) or --tool (an MCP tool call)")
+    if args.tool:
+        mode, name = "tool", args.tool
+        arguments = _load_arguments(args)
+        payload = None
+    else:
+        mode, name = "job", args.type
+        payload = _load_payload(args)
     job = {
         "schema": SCHEMA,
         "id": _new_id(),
-        "type": args.type,
+        "mode": mode,
+        "type": name,
+        "tool": name if mode == "tool" else None,
+        "arguments": arguments if mode == "tool" else None,
         "payload": payload,
         "note": args.note or "",
         "submitter": args.agent or os.environ.get("ARENA_AGENT_NAME") or "agent",
@@ -348,10 +359,27 @@ def submit(args) -> int:
     if args.json:
         print(json.dumps({"id": job["id"], "type": job["type"]}, indent=2))
     else:
-        print(f"submitted {job['id']} ({job['type']})")
+        print(f"submitted {job['id']} ({'tool ' if job['mode'] == 'tool' else ''}{job['type']})")
     if args.wait:
         return wait_result(cfg, job["id"], args.wait, args.json)
     return 0
+
+
+def _load_arguments(args) -> dict:
+    raw = args.arguments
+    if args.arguments_file:
+        raw = Path(args.arguments_file).expanduser().read_text(encoding="utf-8")
+    elif raw == "-":
+        raw = sys.stdin.read()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise RelayError(f"--arguments is not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RelayError("--arguments must be a JSON object")
+    return parsed
 
 
 def _load_payload(args) -> dict:
@@ -465,6 +493,47 @@ def _execute_job(cfg: dict, job: dict, bridge: str, token: str, wait: float) -> 
         "finishedAt": time.time(),
         "bridge": bridge,
     }
+
+
+def _execute_tool_job(job: dict, bridge: str, token: str, wait: float) -> dict:
+    """Run one MCP tool call on the bridge. Same contract as a job, different door.
+
+    `POST /mcp` is stateless in this bridge, so a single JSON-RPC request is a
+    whole session: an agent behind an egress allowlist can ask a worker to run
+    `web_fetch` (or any other peer-free tool) where the network exists.
+    """
+    started = time.time()
+    record = {"schema": SCHEMA, "id": job["id"], "jobId": job["id"],
+              "tool": job.get("tool"), "bridge": bridge}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": job.get("tool"), "arguments": job.get("arguments") or {}}}
+    try:
+        response = _bridge_request(bridge, token, "/mcp", body, timeout=wait + 30)
+    except RelayError as exc:
+        record.update(ok=False, status="error", error=str(exc))
+        record["finishedAt"] = time.time()
+        return record
+    if response.get("error"):
+        error = response["error"]
+        record.update(ok=False, status="error",
+                      error=f"{error.get('message') or error} ({error.get('code')})")
+    else:
+        result = response.get("result") or {}
+        texts = [block.get("text") for block in result.get("content") or []
+                 if isinstance(block, dict) and block.get("type") == "text"]
+        value = result.get("structuredContent")
+        if value is None and texts:
+            try:
+                value = json.loads(texts[0])
+            except ValueError:
+                value = texts[0]
+        record.update(ok=not result.get("isError"), status="done" if not result.get("isError") else "error",
+                      result=value)
+        if result.get("isError"):
+            record["error"] = texts[0][:2000] if texts else "tool reported an error"
+    record["durationMs"] = int((time.time() - started) * 1000)
+    record["finishedAt"] = time.time()
+    return record
 
 
 def _claim(cfg: dict, job: dict, worker: str, lease: float) -> bool:
@@ -591,10 +660,15 @@ def _work_once(cfg: dict, bridge: str, token: str | None, worker: str,
         if token is None:  # --dry-run: claim and release, never call the bridge
             _release(cfg, jid, worker)
             return "dry-run", jid
-        record = _execute_job(cfg, job, bridge, token, wait)
+        if job.get("mode") == "tool":
+            record = _execute_tool_job(job, bridge, token, wait)
+            label = f"{jid} ({job.get('tool')})"
+        else:
+            record = _execute_job(cfg, job, bridge, token, wait)
+            label = f"{jid} ({job.get('type')})"
         _finish(cfg, jid, worker, record, max_bytes)
         verdict = "done" if record.get("ok") else "error"
-        return verdict, f"{jid} ({job.get('type')})"
+        return verdict, label
     return "idle", "no eligible job"
 
 
@@ -721,10 +795,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Shallow clone depth for a new workdir (0 clones full history)")
     p.set_defaults(func=init)
 
-    p = sub.add_parser("submit", help="enqueue a job (works from an allowlisted network)")
-    p.add_argument("--type", required=True, help="Bridge job type, e.g. run_luau, ping, inspection")
+    p = sub.add_parser("submit", help="enqueue a job or an MCP tool call (works from an allowlisted network)")
+    p.add_argument("--type", help="Bridge job type, e.g. run_luau, ping, inspection (mutually exclusive with --tool)")
     p.add_argument("--payload", help="JSON object, or '-' to read stdin")
     p.add_argument("--payload-file", help="Path to a JSON payload")
+    p.add_argument("--tool", help="MCP tool to call on the worker's bridge, e.g. web_fetch (mutually exclusive with --type)")
+    p.add_argument("--arguments", help="JSON object of tool arguments, or '-' to read stdin")
+    p.add_argument("--arguments-file", help="Path to a JSON object of tool arguments")
     p.add_argument("--note", help="Free-text note for the worker")
     p.add_argument("--agent", help="Submitter label (defaults to $ARENA_AGENT_NAME)")
     p.add_argument("--ttl", type=float, default=3600, help="Seconds before an untouched job expires")

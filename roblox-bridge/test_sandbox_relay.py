@@ -244,6 +244,46 @@ class TestGitHubRelay(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertIn("relay looks healthy", out.stdout)
 
+    def _drain(self, job_id, passes=6):
+        """Run the worker until this job has a result (other tests may leave work)."""
+        for _ in range(passes):
+            # `result` exits 1 for a failed job, which is a *result*, not an absence —
+            # check for the document rather than the exit code.
+            out = self.relay("result", job_id, "--json")
+            if out.stdout.strip().startswith("{"):
+                return json.loads(out.stdout)
+            self.relay("work", "--once", "--interval", "0")
+        self.fail(f"job {job_id} never produced a result")
+
+    def test_09_tool_job_calls_mcp_on_the_worker(self):
+        out = self.relay("submit", "--tool", "search_tools",
+                         "--arguments", '{"query": "web", "limit": 3}', "--json")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        job_id = json.loads(out.stdout)["id"]
+        self.assertEqual(json.loads(self.relay("status", "--json").stdout)["queued"], 1)
+        result = self._drain(job_id)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["tool"], "search_tools")
+        self.assertGreaterEqual(result["result"]["total"], 1)
+
+    def test_10_an_unknown_tool_is_reported_as_a_tool_error(self):
+        out = self.relay("submit", "--tool", "not_a_real_tool", "--json")
+        job_id = json.loads(out.stdout)["id"]
+        result = self._drain(job_id)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "error")
+        self.assertIn("not_a_real_tool", json.dumps(result).lower())
+
+    def test_11_submit_needs_exactly_one_of_type_or_tool(self):
+        neither = self.relay("submit", "--payload", "{}")
+        self.assertEqual(neither.returncode, 2)
+        self.assertIn("exactly one of --type", neither.stderr)
+        both = self.relay("submit", "--type", "ping", "--tool", "web_fetch", "--payload", "{}")
+        self.assertEqual(both.returncode, 2)
+        bad = self.relay("submit", "--tool", "web_fetch", "--arguments", "{oops")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("not valid JSON", bad.stderr)
+
     def test_08_submit_validates_the_payload(self):
         out = self.relay("submit", "--type", "ping", "--payload", "not json")
         self.assertEqual(out.returncode, 2)

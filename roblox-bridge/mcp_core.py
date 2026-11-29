@@ -3471,6 +3471,88 @@ TOOL_SPECS = [
         },
         "annotations": _ann("Export Roblox ScreenGui Hierarchy to Web HTML/Tailwind", read_only=True, destructive=False, idempotent=True),
     },
+    # --- Group W: Web access (executed on the bridge host, never in Studio) ---
+    {
+        "name": "web_fetch",
+        "description": (
+            "Fetch a public http(s) URL from the *bridge host* and return readable text, Markdown, raw HTML "
+            "or parsed JSON — for docs, API references, catalog pages and changelogs an agent needs but "
+            "cannot reach from its own sandbox. Refuses loopback, private, link-local and cloud-metadata "
+            "hosts, re-validates every redirect hop, caps body size and time, and needs no Studio peer. "
+            "GET/HEAD are enabled by default; POST/PUT/PATCH/DELETE require the operator to set "
+            "BRIDGE_WEB=write (or run server.py --web write)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Absolute http(s) URL to fetch."},
+                "format": {
+                    "type": "string",
+                    "enum": ["text", "markdown", "html", "json"],
+                    "default": "text",
+                    "description": "text/markdown extract readable content, html returns the raw markup, json parses the body.",
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+                    "default": "GET",
+                    "description": "HTTP method. Anything beyond GET/HEAD is refused unless the bridge runs with BRIDGE_WEB=write.",
+                },
+                "body": {"type": "string", "description": "Request body for POST/PUT/PATCH/DELETE (write mode only)."},
+                "headers": {
+                    "type": "object",
+                    "description": "Extra request headers. Only Accept, Accept-Language, Cache-Control, Content-Type, If-None-Match, If-Modified-Since, Range and User-Agent are allowed.",
+                },
+                "maxBytes": {"type": "integer", "description": "Body cap for this call, clamped to the bridge's configured maximum."},
+                "timeoutSeconds": {"type": "number", "description": "Timeout for this call, clamped to the bridge's configured maximum."},
+            },
+            "required": ["url"],
+        },
+        "annotations": _ann("Fetch a Public URL (text/Markdown/HTML/JSON)", read_only=False, destructive=False, idempotent=True),
+    },
+    {
+        "name": "web_search",
+        "description": (
+            "Search the web from the bridge host and return titles, URLs and snippets. Uses a keyed provider "
+            "when one is configured (BRAVE_SEARCH_API_KEY, TAVILY_API_KEY or SERPAPI_API_KEY) and otherwise "
+            "DuckDuckGo's HTML endpoint, which is best-effort and may rate-limit. Read-only and peer-free."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search terms."},
+                "limit": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+                "provider": {
+                    "type": "string",
+                    "enum": ["auto", "brave", "tavily", "serpapi", "duckduckgo"],
+                    "default": "auto",
+                    "description": "auto prefers a configured key and falls back to DuckDuckGo.",
+                },
+            },
+            "required": ["query"],
+        },
+        "annotations": _ann("Search the Web", read_only=True, destructive=False, idempotent=True),
+    },
+    {
+        "name": "web_download",
+        "description": (
+            "Download a public URL to the bridge's state directory (bridge_state/web_downloads/) and return "
+            "the saved path, byte count and SHA-256, ready for import_image / import_audio / import_rbxmx. "
+            "Requires BRIDGE_WEB=write, applies the same SSRF and redirect rules as web_fetch, and caps the "
+            "file at 16 MiB."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Absolute http(s) URL to download."},
+                "filename": {"type": "string", "description": "Optional file name (sanitised; an extension is inferred from the content type)."},
+                "maxBytes": {"type": "integer", "description": "Per-call cap, up to 16 MiB."},
+                "overwrite": {"type": "boolean", "default": False, "description": "Overwrite an existing file instead of saving with a numeric suffix."},
+            },
+            "required": ["url"],
+        },
+        "annotations": _ann("Download a Public File into bridge_state/", read_only=False, destructive=False, idempotent=False),
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOL_SPECS}
@@ -3484,6 +3566,9 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     "generate_dungeon_layout", "build_gameplay_mechanic", "configure_atmosphere_fx", "synthesize_sound_effect",
     "manage_plugin_and_playtest", "build_cutscene_sequence", "generate_ui_theme_pack",
     "import_ui_from_web", "build_vfx_emitter", "de_slop_audit", "spawn_kit_mesh", "operator_chat",
+    # A web fetch is a reader with GET/HEAD and a writer with everything else, so a
+    # read-only Inspector token may use the default method only.
+    "web_fetch",
     "kitbash_mesh_prop", "build_combat_hitbox", "configure_camera_rig", "generate_sfx_soundbank",
     # v6.1.0 (P5-M1) deliberately adds none of the three new tools. This set exists for
     # tools that are annotated as writers but have genuinely read-only *modes*, which a
@@ -3581,6 +3666,8 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "import_ui_from_web" and not args.get("installInStudio"):
         return True
+    if name == "web_fetch":
+        return (args.get("method") or "GET").upper() in ("GET", "HEAD")
     if name == "build_vfx_emitter" and not args.get("buildInStudio"):
         return True
     if name == "de_slop_audit" and not args.get("autoFix"):
@@ -4022,6 +4109,13 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         # This tool is advertised as offline/read-only. Never submit a
         # run_luau job as a fallback, even if a Studio peer is available.
         return run_luau_check(code=args.get("code"), path=args.get("path"))
+
+    if name in ("web_fetch", "web_search", "web_download"):
+        # Executed here, on the bridge host: the agent's own egress is irrelevant,
+        # and webtools owns every SSRF, size, redirect and method decision.
+        import webtools  # noqa: PLC0415 - keeps the import off the Studio hot path
+
+        return webtools.handle(name, args)
 
     if name == "diagnose_connection":
         return diagnose_connection_helper(client)

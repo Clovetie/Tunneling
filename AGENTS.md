@@ -40,6 +40,7 @@ This repository provides a complete, zero-dependency **Model Context Protocol (M
    - Unlike `agent_bus` broadcasts that agents might overlook, messages sent by the human operator in the Control Center Direct Live Chat are **automatically injected into the agent's very next MCP tool response** (`operatorLiveChat`). Always reply immediately via `operator_chat(action='reply', message='...')`.
 8. **Full Place Exploration, Surgical Editing, Sync & Playtesting**:
    - Multi-DataModel targeting (`dm = "edit" | "server" | "client"`), `survey_place`, `search_game_tree`, `script_read`, `multi_edit`, `script_grep`, `luau_check`, `drift_and_sync`, `manage_snapshots`, and `run_playtest_scenario`.
+9. **Web Access for Agents (`web_fetch`, `web_search`, `web_download`)**: Executed on the bridge host, so an agent whose own egress is allowlisted can still read docs and download references. Refuses loopback/private/link-local/cloud-metadata targets and re-validates every redirect hop; GET/HEAD by default, writes and downloads need `BRIDGE_WEB=write` (`--web`), and `BRIDGE_WEB_ALLOW_HOSTS` narrows egress further. See `roblox-bridge/docs/WEB.md`.
 
 ---
 
