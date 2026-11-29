@@ -188,4 +188,5 @@ gets its credentials from its own environment. `gc` bounds growth, not disclosur
 | `git push failed` during `submit` | No push credentials for the remote | `gh auth login`, an SSH key, or a PAT via a credential helper |
 | `work` prints `idle` forever | Worker is looking at a different branch/clone, or jobs are claimed by a dead worker | `status --json`, wait out the lease, `--dry-run` to test claiming |
 | `action: expired` | The job waited longer than its `--ttl` | re-submit with a larger `--ttl` |
+| `submit --wait` times out with `no result for …` | Nobody is running `work` — `--wait` waits for a worker, not for a Studio | start `work` (or drop `--wait` and poll `result`) |
 | Bridge unreachable from the worker | Wrong `BRIDGE_URL`, bridge down, or the worker is in the restricted workspace | run `work` where the bridge is; `doctor` says which |

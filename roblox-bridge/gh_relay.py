@@ -279,7 +279,12 @@ def init(args) -> int:
             raise RelayError(f"{workdir} exists and is not a git clone — pick another --workdir")
     else:
         workdir.parent.mkdir(parents=True, exist_ok=True)
-        out = _run(["git", "clone", "--quiet", args.repo, str(workdir)], workdir.parent)
+        # Shallow by default: the relay only needs the branch it owns, and a
+        # project repo can be big enough that a full clone is a silly way to
+        # host a queue.
+        clone = ["git", "clone", "--quiet", "--depth", str(args.depth)] if args.depth else \
+            ["git", "clone", "--quiet"]
+        out = _run([*clone, args.repo, str(workdir)], workdir.parent)
         if out.returncode != 0:
             raise RelayError(f"git clone {args.repo} failed:\n{(out.stderr or out.stdout).strip()[:600]}")
 
@@ -712,6 +717,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", required=True, help="Git URL or local path of the relay repository")
     p.add_argument("--branch", default=DEFAULT_BRANCH)
     p.add_argument("--workdir", help="Dedicated clone directory (default ~/.arena-relay/<name>)")
+    p.add_argument("--depth", type=int, default=1,
+                   help="Shallow clone depth for a new workdir (0 clones full history)")
     p.set_defaults(func=init)
 
     p = sub.add_parser("submit", help="enqueue a job (works from an allowlisted network)")
