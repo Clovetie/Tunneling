@@ -14,6 +14,7 @@ This repository provides a complete, zero-dependency **Model Context Protocol (M
 | `roblox-kit/systems/` | **14 production server+shared+client game systems** (`core/{data [ProfileStore], economy, format, remotes}`, `ui/kit`, `liveops/{badges, codes, group-rewards, playtime-gifts, social-prompts}`, `monetization/{gamepasses, offline-earnings, paid-random-items, receipts}`) installed via `install_dropin_system` |
 | `roblox-kit/templates/` | **6 complete 1-click UI screen & multi-script economy templates** (`full_stud_ui_suite`, `stud_shop_window`, `stud_hud_shell`, `stud_daily_rewards`, `stud_rebirth_window`, `stud_rarity_index`) installed via `install_template` |
 | `roblox-kit/prefabs/` & `models/` | **36 ready-to-spawn JSON prefabs** (`spawn_prefab`) + **20 standalone `.rbxmx` XML models and 500 licensed GLB source models** + full **`.rbxlx` place export/import** (`export_place_rbxlx` / `import_place_rbxlx`) |
+| `roblox-bridge/sandbox_up.py` · `roblox-bridge/gh_relay.py` | **Virtual Studio sandbox** (loopback bridge + mock peers, private token, no Roblox install) and a **store-and-forward job relay on a Git branch** for agents whose egress allowlist cannot reach the bridge's tunnel. `make sandbox` runs the former; `make sandbox-test` covers both. See `roblox-bridge/docs/SANDBOX.md`. |
 | `.claude/skills/` | **Bundled Roblox Studio agent skills** (automatically exposed as `skill://<name>` MCP resources) |
 | `THIRD_PARTY_LICENSES.md` | Full commercial-safe open-source attributions & license texts (CC0 1.0 Public Domain, MIT, ISC & Apache-2.0) |
 

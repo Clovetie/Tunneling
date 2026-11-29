@@ -28,6 +28,20 @@ python3 roblox-bridge/setup.py --tunnel --tunnel-protocol auto
 python3 roblox-bridge/setup.py --tunnel --tunnel-token "$CF_TUNNEL_TOKEN" --public-url https://mcp.example.com
 ```
 
+### 3. No Studio on This Machine? Virtual Sandbox or GitHub Relay
+
+```bash
+python3 roblox-bridge/sandbox_up.py                 # virtual Studio on loopback, no Roblox install
+python3 roblox-bridge/sandbox_up.py status --json   # exit 0 only when a peer is attached
+python3 roblox-bridge/gh_relay.py init --repo https://github.com/you/arena-relay
+```
+
+`sandbox_up.py` starts the bridge with a private token and a fleet of mock Studio
+peers — the agent loop, bus and MCP surface without a PC in the middle.
+`gh_relay.py` puts the job queue on a Git branch so an agent whose egress allowlist
+cannot reach a tunnel can still drive a real Studio through a worker that can.
+Both are documented in [`roblox-bridge/docs/SANDBOX.md`](roblox-bridge/docs/SANDBOX.md).
+
 ---
 
 ## Key Capabilities (`v6.1.0`)
@@ -47,7 +61,7 @@ python3 roblox-bridge/setup.py --tunnel --tunnel-token "$CF_TUNNEL_TOKEN" --publ
 
 | Directory | Contents |
 |---|---|
-| `roblox-bridge/` | MCP server (`mcp_core.py`, `mcp_server.py`), HTTP bridge & Web UI (`server.py`), tunnel supervisor (`tunnel_manager.py`), MRTR gate (`confirm_gate.py`), scoped tokens (`auth_core.py`), multi-agent bus (`bus_core.py`), metrics/SSE/SHA-256 audit log (`telemetry.py`), Studio plugin (`ArenaBridge.lua`), CLI (`arena_studio.py`, `ab.ps1`), mock Studio (`mock_studio.py`), and regression suite (`test_bridge_mcp.py`). |
+| `roblox-bridge/` | MCP server (`mcp_core.py`, `mcp_server.py`), HTTP bridge & Web UI (`server.py`), tunnel supervisor (`tunnel_manager.py`), MRTR gate (`confirm_gate.py`), scoped tokens (`auth_core.py`), multi-agent bus (`bus_core.py`), metrics/SSE/SHA-256 audit log (`telemetry.py`), Studio plugin (`ArenaBridge.lua`), CLI (`arena_studio.py`, `ab.ps1`), mock Studio (`mock_studio.py`), virtual sandbox launcher (`sandbox_up.py`), GitHub job relay (`gh_relay.py`), and regression suites (`test_bridge_mcp.py`, `test_sandbox_relay.py`). |
 | `roblox-kit/` | Verified asset registry (`4,320` files), 35 Luau gameplay/UI/utility modules, 27 server/client systems, 6 UI templates, and 36 prefabs (+ 20 `.rbxmx` models). |
 | `jobs/` | Operator benchmarks, live Studio acceptance checks, and crash-recovery drills (`live_acceptance.py`, `drill_studio_kill.py`, `measure_tunnel_latency.py`). |
 | `.claude/skills/` | Bundled Roblox Studio engineering skills exposed offline via `search_skills` / `apply_skill` and `skill://<name>`. |

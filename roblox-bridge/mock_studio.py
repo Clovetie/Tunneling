@@ -50,6 +50,10 @@ INPUT_ACTIONS_LUA = {
     "type": "SendTextInput", "move": "SendMousePosition", "wheel": "SendMouseWheel",
 }
 PLACE_ID = int(os.environ.get("MOCK_PLACE_ID", "110457957229133"))
+#: Peer id the mock registers under. Unique per process so several mocks can
+#: share one bridge (sandbox_up.py --peers N, fleet routing tests); the default
+#: stays the historical id every existing doc and test refers to.
+PEER_ID = os.environ.get("MOCK_PEER_ID", "edit-mock0001")
 
 SCRIPT_CLASSES = {"Script", "LocalScript", "ModuleScript"}
 
@@ -1512,7 +1516,7 @@ def make_http_requester(base_url: str, token: str):
 
 
 def run_mock_loop(base_url: str = BASE, token: str = TOKEN, stop_event: threading.Event = None):
-    world = MockWorld(dm="edit", peer_id="edit-mock0001")
+    world = MockWorld(dm="edit", peer_id=PEER_ID)
     req = make_http_requester(base_url, token)
     qs = urllib.parse.urlencode({
         "place": PLACE,

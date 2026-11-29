@@ -8,19 +8,27 @@ BRIDGE := roblox-bridge
 
 .DEFAULT_GOAL := help
 
-.PHONY: help test test-fast test-unit lint verify docs-check facts luau kit harness secrets ci
+.PHONY: help test test-fast test-unit sandbox-test sandbox lint verify docs-check facts luau kit harness secrets ci
 
 help:	## print these targets
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
 
-test:	## full regression suite, ~215 s (what CI runs)
+test:	## full regression suite + sandbox/relay tests, ~220 s (what CI runs)
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py
+	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
 
-test-fast:	## every test, minus the two nested self-test suite runs, ~71 s
+test-fast:	## every test, minus the two nested self-test suite runs, ~76 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --fast
+	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
 
 test-unit:	## offline classes only: no port is bound, 63 tests in ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --unit
+
+sandbox-test:	## virtual Studio launcher + GitHub relay tests only, ~6 s
+	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
+
+sandbox:	## run a virtual Studio sandbox in the foreground (no Roblox install)
+	cd $(BRIDGE) && $(PYTHON) -B sandbox_up.py
 
 lint:	## ruff, plus the blind-except ratchet
 	bash tools/check_lint.sh

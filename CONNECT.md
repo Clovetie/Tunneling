@@ -277,6 +277,30 @@ baseline → `drift_and_sync {mode:'check'}` against the local package folder.
 
 ---
 
+## 5.1 Working without the user's PC — virtual Studio and the GitHub relay
+
+Two shipped tools answer "how does a restricted agent do real work?" at different
+layers. Long form: `roblox-bridge/docs/SANDBOX.md`.
+
+**Virtual Studio (`python3 roblox-bridge/sandbox_up.py`).** Starts the bridge on
+loopback with a private token and attaches mock Studio peers. Full MCP surface, job
+queue, agent bus and audit chain; no Roblox install, no tunnel, no egress. The
+peers are a harness — `run_luau` returns a canned success and executes nothing —
+so use it to prove the agent loop and the plumbing, never as gameplay truth.
+
+**GitHub relay (`python3 roblox-bridge/gh_relay.py`).** For egress allowlists that
+cannot reach a tunnel but can reach GitHub. The job queue is files on an orphan
+Git branch: `submit` from the restricted side, `work` on a machine where the bridge
+is reachable, `result` to read the answer. `git push` is the lock — one claimer
+wins, the loser re-syncs. Expect seconds of latency, no streaming, and treat jobs
+as idempotent because a dead worker's lease expires and the job is retried.
+
+Both are opt-in and do not change the trust model: the sandbox still refuses a
+non-loopback bind without `--allow-exposed`, and relay payloads are plaintext on a
+branch that is as readable as its repository. Keep credentials out of them.
+
+---
+
 ## 6. Tunnel lifecycle
 
 - Quick tunnels (`cloudflared tunnel --url http://localhost:8077`) **die on
