@@ -44,6 +44,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from entry_prompts import ENTRY_PROMPTS, NAMES as ENTRY_PROMPT_NAMES, render as render_entry_prompt
+
 from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
     ConfirmGate,
     GateError,
@@ -5332,6 +5334,9 @@ RESOURCE_TEMPLATES = [
 ]
 
 PROMPTS = [
+    # Entry briefs first: a client that renders `prompts/list` in order puts the
+    # session starter in front of an agent before the task-specific workflows.
+    *ENTRY_PROMPTS,
     {
         "name": "survey_and_architecture",
         "title": "Survey & Map Place Architecture",
@@ -5663,6 +5668,8 @@ def complete_mcp_argument(client: BridgeClient, params: dict) -> dict:
                 except Exception:  # noqa: BLE001
                     pass
             return _rank_completion_candidates(cursors, arg_val)
+        elif pname in ENTRY_PROMPT_NAMES and arg_name == "effort":
+            return _rank_completion_candidates(["quick", "standard", "deep"], arg_val)
         elif pname == "automated_playtest_debug" and arg_name == "scenario":
             return _rank_completion_candidates([
                 "verify player spawn, HUD initialization, and zero server/client errors",
@@ -11598,7 +11605,15 @@ def _peer_lines(client) -> str:
 
 def get_mcp_prompt(name: str, arguments: dict = None, client=None) -> dict:
     arguments = arguments or {}
-    if name == "survey_and_architecture":
+    if name in ENTRY_PROMPT_NAMES:
+        # Live posture and bus lines are injected here, at render time, so a brief
+        # can never quote a state it did not read.
+        text = render_entry_prompt(
+            name, arguments,
+            policy_lines=_policy_lines(client) if client is not None else POLICY_FALLBACK,
+            bus_lines=_bus_lines(client) if client is not None else BUS_FALLBACK,
+        )
+    elif name == "survey_and_architecture":
         text = (
             "1. Call `get_studio_state` and `survey_place` to inspect the place structure, scripts, remotes, and tags.\n"
             "2. Map ServerScriptService entry scripts, ReplicatedStorage shared modules/remotes, and StarterPlayerScripts client controllers.\n"
