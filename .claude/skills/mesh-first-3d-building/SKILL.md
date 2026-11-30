@@ -16,7 +16,13 @@ description: Prioritize 3D meshes (520 bundled Kenney CC0 models, .rbxmx props, 
    - Call `spawn_kit_mesh(query="lantern" | "chest" | "tree" | "sword" | "chair" | "pillar" | "altar" | "car" | "grave", position=[x, y, z], scale=1.0)` to search the 520-model registry and spawn a detailed 3D mesh/model directly into `Workspace`!
 2. **Search All 520 3D Models by Category (`search_assets`)**:
    - Call `search_assets(assetType="model", query="...", limit=30)` across categories (`dungeon`, `furniture`, `nature`, `weapons`, `vehicles`, `graveyard`, `survival`, `pirate`, `space`, `urban`, `arcade`, `food`, `holiday`, `toon`).
-3. **Import `.rbxmx` Models & Probe Runtime `EditableMesh` (`import_rbxmx`, `mesh_capabilities`)**:
+3. **Generate, Import or Probe (`generate_mesh`, `import_rbxmx`, `mesh_capabilities`)**:
+   - `generate_mesh` makes a deterministic prop that does not exist yet — `rock`, `crystal`,
+     `tree`, `crate`, `arch`, `column`, `barrel`, `coin`, … — previews it offline as a PNG,
+     and builds real `MeshPart`s through `AssetService:CreateEditableMesh()` +
+     `CreateMeshPartAsync` in one undo step. Read `studio.status` before believing it;
+     `editable_mesh_unavailable` means the OBJ + 3D Importer path is the fallback
+     (`roblox-bridge/docs/MESH.md`).
    - Call `import_rbxmx` to inject any of the 20 pre-authored `.rbxmx` 3D prop hierarchies, or `mesh_capabilities` to check if the connected Studio build supports runtime `AssetService:CreateEditableMesh()`.
 
 ## 3. Combining Structural Parts with 3D Meshes

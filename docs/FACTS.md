@@ -15,7 +15,7 @@ plugin against a 6.1.0 one, and 20 prefabs against 36.
 | `bridgeVersion` | 6.1.0 | `server.py` VERSION |
 | `pluginVersion` | 6.1.0 | `ArenaBridge.lua` PLUGIN_VERSION |
 | `versionStamps` | ArenaBridge.lua 6.1.0, auth_core.py 6.1.0, bus_core.py 6.1.0, confirm_gate.py 6.1.0, mcp_core.py 6.1.0, mock_studio.py 6.1.0, server.py 6.1.0, telemetry.py 6.1.0, tunnel_manager.py 6.1.0 | every version literal in the release |
-| `tools` | 106 | `len(mcp_core.TOOL_SPECS)` |
+| `tools` | 107 | `len(mcp_core.TOOL_SPECS)` |
 | `resources` | 14 | `len(mcp_core.RESOURCES)` |
 | `resourceTemplates` | 3 | `len(mcp_core.RESOURCE_TEMPLATES)` |
 | `resourceUris` | studio://state, studio://peers, studio://console, studio://selection, studio://survey, studio://bus, studio://ops, studio://audit, studio://jobs, studio://studios, studio://handoff, mcp://kit/integrity, mcp://bridge/policy, mcp://server-card.json | `mcp_core.RESOURCES` |

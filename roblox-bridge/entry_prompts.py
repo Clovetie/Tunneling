@@ -187,6 +187,10 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `screenshot_gui`, `capture_viewport`.
 - 3D/QA: `render_offline`, `export_geometry`, `audit_3d_scene`, `perf_audit`,
   `build_biome`, `build_skybox`, `scatter_props`, `edit_terrain`.
+- Meshes: `generate_mesh` (deterministic props from a seed — rock, crystal, tree,
+  crate, arch… — previewed offline and built as MeshParts via EditableMesh),
+  `mesh_capabilities` (does this Studio build support that API?), `spawn_kit_mesh`,
+  `kitbash_mesh_prop`.
 - Generators: `generate_dungeon_layout`, `build_gameplay_mechanic`,
   `build_combat_hitbox`, `build_cutscene_sequence`.
 - Audits: `audit_asset_references`, `audit_localization`, `audit_onboarding_plan`,
@@ -237,9 +241,11 @@ Order matters, because every step narrows the next one.
 2. Reuse before writing. `search_skills` for the domain, then `browse_kit` /
    `search_assets` / `install_kit_module` / `install_template` / `install_dropin_system`
    / `spawn_prefab`. A shipped module that already does the job beats new code.
-3. 3D: meshes before blocks. `spawn_kit_mesh`, `spawn_prefab`, `MeshPart` /
-   `SpecialMesh`, `kitbash_mesh_prop` — `Part` primitives are a last resort, and
-   `de_slop_audit` will call out slop if you leave it.
+3. 3D: meshes before blocks. `generate_mesh` when the prop does not exist yet
+   (deterministic seed, offline preview, real MeshParts via EditableMesh — check
+   `mesh_capabilities` first), then `spawn_kit_mesh`, `spawn_prefab`,
+   `kitbash_mesh_prop`. `Part` primitives are a last resort, and `de_slop_audit`
+   will call out slop if you leave it.
 4. Scripts: `multi_edit` with `expectedHash`, `validateSyntax:true`,
    `replaceInstance:true` for anything already required. Server authority lives
    in `dm:"server"` code; `dm:"edit"` is where permanent edits belong.

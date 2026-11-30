@@ -44,6 +44,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import meshgen
 from entry_prompts import ENTRY_PROMPTS, NAMES as ENTRY_PROMPT_NAMES, render as render_entry_prompt
 
 from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
@@ -2472,6 +2473,57 @@ TOOL_SPECS = [
         "annotations": _ann("Screenshot GUI to PNG", read_only=False, destructive=False, idempotent=True),
     },
     {
+        "name": "generate_mesh",
+        "description": (
+            "Generate a deterministic low-poly 3D prop from a seed - rock, crystal, stalagmite, tree, "
+            "bush, mushroom, crate, barrel, column, arch, fence_post or coin - with no uploads, no "
+            "external assets and no internet. mode='file' writes OBJ + MTL + metadata + a preview PNG "
+            "under bridge_state/meshes/ and needs no peer; mode='studio'/'auto' builds real MeshParts "
+            "in one undo step via AssetService:CreateEditableMesh + CreateMeshPartAsync inside Studio "
+            "and reports 'editable_mesh_unavailable' honestly if that Studio build lacks the API "
+            "(the OBJ is still returned). Same kind/seed/detail/size always produces the same "
+            "geometry, quoted as geometryHash. No UVs or textures: one material and colour per part."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": list(meshgen.KINDS), "description": "Which prop to generate."},
+                "seed": {"type": "integer", "default": 1, "minimum": 0, "maximum": 2147483647,
+                         "description": "Deterministic variation seed; same seed = same mesh."},
+                "size": {"type": "number", "default": 4.0, "minimum": 0.5, "maximum": 64.0,
+                         "description": "Longest dimension in studs."},
+                "detail": {"type": "string", "enum": list(meshgen.DETAILS), "default": "medium",
+                           "description": "low/medium/high tessellation."},
+                "mode": {"type": "string", "enum": list(meshgen.MODES), "default": "auto",
+                         "description": "auto = Studio when a writable peer exists, else file; studio = require a peer; file = never touch Studio."},
+                "parent": {"type": "string", "default": "Workspace.ArenaMeshes",
+                           "description": "Studio parent path; missing folders are created."},
+                "name": {"type": "string", "description": "Model name; defaults to <Kind>_<seed>."},
+                "position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+                             "default": [0, 0, 0], "description": "World position in studs."},
+                "rotationY": {"type": "number", "default": 0, "description": "Yaw in degrees."},
+                "material": {"type": "string", "description": "Override the material (single-group kinds only)."},
+                "color": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3,
+                          "description": "Override the colour as [r, g, b] 0-255 (single-group kinds only)."},
+                "collisionFidelity": {"type": "string", "enum": list(meshgen.COLLISION_FIDELITIES), "default": "Default"},
+                "renderFidelity": {"type": "string", "enum": list(meshgen.RENDER_FIDELITIES), "default": "Automatic"},
+                "anchored": {"type": "boolean", "default": True},
+                "canCollide": {"type": "boolean", "default": True},
+                "castShadow": {"type": "boolean", "default": True},
+                "replaceExisting": {"type": "boolean", "default": True,
+                                    "description": "Delete a previous model of the same name under parent first."},
+                "saveFiles": {"type": "boolean", "default": True,
+                              "description": "Write OBJ/MTL/metadata (and the preview PNG) under bridge_state/meshes/."},
+                "preview": {"type": "boolean", "default": True, "description": "Render an inline preview PNG."},
+                "width": {"type": "integer", "default": 512, "minimum": 160, "maximum": 1280},
+                "height": {"type": "integer", "default": 384, "minimum": 120, "maximum": 960},
+                "peerId": PEER_PROP,
+            },
+            "required": ["kind"],
+        },
+        "annotations": _ann("Generate a Procedural Prop Mesh", read_only=False, destructive=False, idempotent=True),
+    },
+    {
         "name": "mesh_capabilities",
         "description": "Probe runtime MeshPart and EditableMesh API availability in the connected Studio peer. Reports Studio version, API presence, an in-memory creation attempt, and the raw result; it never assumes EditableMesh support from a version number alone.",
         "inputSchema": {"type": "object", "properties": {"peerId": PEER_PROP}},
@@ -3572,6 +3624,8 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     # read-only Inspector token may use the default method only.
     "web_fetch",
     "kitbash_mesh_prop", "build_combat_hitbox", "configure_camera_rig", "generate_sfx_soundbank",
+    # `generate_mesh` writes a MeshPart in studio mode and only files in file mode.
+    "generate_mesh",
     # v6.1.0 (P5-M1) deliberately adds none of the three new tools. This set exists for
     # tools that are annotated as writers but have genuinely read-only *modes*, which a
     # read-only Inspector token may therefore use. `audit_kit_integrity` and
@@ -3673,6 +3727,8 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
     if name == "build_vfx_emitter" and not args.get("buildInStudio"):
         return True
     if name == "de_slop_audit" and not args.get("autoFix"):
+        return True
+    if name == "generate_mesh" and str(args.get("mode") or "auto").strip().lower() == "file":
         return True
     if name == "spawn_kit_mesh" and not args.get("spawnInStudio"):
         return True
@@ -4949,6 +5005,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     if name == "perf_audit":
         return perf_audit_helper(client=client, args=args, peer_id=peer_id)
 
+    if name == "generate_mesh":
+        return generate_mesh_helper(client=client, args=args, peer_id=peer_id)
     if name == "mesh_capabilities":
         return _unwrap_job(client.submit_job("mesh_capabilities", {}, wait=25.0, dm="edit", peer_id=peer_id))
 
@@ -7965,6 +8023,260 @@ def render_offline_helper(client: BridgeClient, args: dict, peer_id: str = None,
     meta.setdefault("warnings", [])
     meta["_mcp_image_png_b64"] = _b64.b64encode(png).decode("ascii")
     return meta
+
+
+def generate_mesh_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """Generate deterministic prop geometry, then optionally build it in Studio.
+
+    The file sink always runs (unless saveFiles=false) so a session with no peer
+    still gets an OBJ, an MTL, metadata and a preview PNG. The Studio sink is one
+    `execute_luau` call whose source is syntax-checked locally before it leaves
+    the host; its result is the only evidence that a MeshPart exists.
+    """
+    import base64 as _b64
+
+    kind = str(args.get("kind") or "").strip().lower()
+    detail = str(args.get("detail") or "medium").strip().lower()
+    requested_mode = str(args.get("mode") or "auto").strip().lower()
+    if requested_mode not in meshgen.MODES:
+        raise ValueError(f"mode must be one of {meshgen.MODES}")
+    if kind not in meshgen.KINDS:
+        raise ValueError(f"kind must be one of {meshgen.KINDS}")
+    if detail not in meshgen.DETAILS:
+        raise ValueError(f"detail must be one of {meshgen.DETAILS}")
+    try:
+        seed = int(args.get("seed", 1))
+        size = float(args.get("size", 4.0))
+        rotation = float(args.get("rotationY", 0.0))
+        width = int(args.get("width", 512))
+        height = int(args.get("height", 384))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"seed/size/rotationY/width/height must be numbers: {exc}") from exc
+    if seed < 0:
+        raise ValueError("seed must be >= 0")
+    if not (-3600.0 <= rotation <= 3600.0):
+        raise ValueError("rotationY must be within -3600..3600 degrees")
+    position = args.get("position") or [0.0, 0.0, 0.0]
+    if not isinstance(position, (list, tuple)) or len(position) != 3:
+        raise ValueError("position must be [x, y, z]")
+    try:
+        position = [float(v) for v in position]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("position values must be numbers") from exc
+    color = args.get("color")
+    if color is not None:
+        if not isinstance(color, (list, tuple)) or len(color) != 3:
+            raise ValueError("color must be [r, g, b]")
+        color = [max(0, min(255, int(c))) for c in color]
+    collision_fidelity = str(args.get("collisionFidelity") or "Default")
+    render_fidelity = str(args.get("renderFidelity") or "Automatic")
+    if collision_fidelity not in meshgen.COLLISION_FIDELITIES:
+        raise ValueError(f"collisionFidelity must be one of {meshgen.COLLISION_FIDELITIES}")
+    if render_fidelity not in meshgen.RENDER_FIDELITIES:
+        raise ValueError(f"renderFidelity must be one of {meshgen.RENDER_FIDELITIES}")
+
+    groups = meshgen.build(kind, seed=seed, size=size, detail=detail,
+                           material=args.get("material"), color=color)
+    stats = meshgen.group_stats(groups)
+    digest = meshgen.geometry_hash(groups)
+
+    default_name = f"{''.join(part.capitalize() for part in kind.split('_'))}_{seed}"
+    model_name = re.sub(r"[^A-Za-z0-9_ -]+", "_", str(args.get("name") or default_name)).strip() or default_name
+    model_name = model_name[:100]
+    parent = str(args.get("parent") or "Workspace.ArenaMeshes").strip() or "Workspace.ArenaMeshes"
+    if not re.fullmatch(r"[A-Za-z0-9_%. -]+", parent):
+        raise ValueError("parent must be a dot-separated instance path")
+
+    warnings = []
+    files = {}
+    want_files = bool(args.get("saveFiles", True))
+    stem = f"{kind}-s{seed}-{detail}-{stats['vertices']}v-{digest[:8]}"
+    state_root = Path(os.environ.get("BRIDGE_STATE_DIR") or (Path(__file__).resolve().parent / "bridge_state"))
+    out_dir = state_root / "meshes"
+    if want_files:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            obj_text = meshgen.obj_text(groups, name=stem)
+            obj_path = out_dir / f"{stem}.obj"
+            mtl_path = out_dir / f"{stem}.mtl"
+            json_path = out_dir / f"{stem}.json"
+            obj_path.write_text(obj_text, encoding="utf-8")
+            mtl_path.write_text(meshgen.mtl_text(groups), encoding="utf-8")
+            files.update({
+                "obj": str(obj_path),
+                "mtl": str(mtl_path),
+                "objSha256": hashlib.sha256(obj_text.encode("utf-8")).hexdigest(),
+            })
+            meta = {
+                "schema": meshgen.SCHEMA,
+                "kind": kind, "seed": seed, "detail": detail, "size": size,
+                "units": meshgen.UNIT,
+                "model": model_name, "parent": parent,
+                "geometryHash": digest,
+                "stats": stats,
+                "groups": [
+                    {"name": g["name"], "material": g["material"], "color": g["color"],
+                     "vertices": len(g["points"]), "triangles": len(g["faces"])}
+                    for g in groups
+                ],
+                "generatedBy": "roblox-bridge/meshgen.py",
+            }
+            json_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            files["metadata"] = str(json_path)
+        except OSError as exc:
+            warnings.append(f"Could not write mesh files under {out_dir}: {exc}")
+
+    png = None
+    if bool(args.get("preview", True)):
+        png = meshgen.render_preview_png(groups, width=width, height=height)
+        if want_files and files.get("metadata"):
+            try:
+                preview_path = out_dir / f"{stem}.png"
+                preview_path.write_bytes(png)
+                files["preview"] = str(preview_path)
+            except OSError as exc:
+                warnings.append(f"Could not write the preview PNG: {exc}")
+
+    effective_mode = requested_mode
+    if requested_mode == "studio" and client is None:
+        raise ValueError("mode='studio' needs a Studio peer; use mode='auto' or 'file'")
+    if client is not None and getattr(client, "read_only", False):
+        effective_mode = "file"
+        warnings.append("This client is a read-only Inspector; the mesh was written to files and not built in Studio.")
+    elif requested_mode == "auto" and client is None:
+        effective_mode = "file"
+        warnings.append("No Studio peer was given; only files and the preview were produced.")
+
+    studio = {"attempted": False, "status": "skipped", "reason": None}
+    luau_report = None
+    if effective_mode != "file" and client is not None:
+        code = meshgen.build_luau(
+            groups, parent=parent, model_name=model_name, position=position,
+            rotation_y=rotation, anchored=bool(args.get("anchored", True)),
+            can_collide=bool(args.get("canCollide", True)),
+            cast_shadow=bool(args.get("castShadow", True)),
+            collision_fidelity=collision_fidelity, render_fidelity=render_fidelity,
+            replace_existing=bool(args.get("replaceExisting", True)),
+        )
+        check = check_luau_source(code, "generate_mesh.lua")
+        luau_report = {
+            "syntaxOk": check.get("syntaxOk"),
+            "undefinedGlobals": [g.get("symbol") for g in check.get("undefinedGlobals", [])],
+            "toolchainAvailable": check.get("toolchainAvailable"),
+            "bytes": check.get("bytes"),
+            "target": "execute_luau", "dm": "edit",
+        }
+        if check.get("syntaxOk") is False:
+            raise ValueError("generated Luau failed its own syntax check: "
+                             + "; ".join(check.get("compileErrors", [])[:3]))
+        if not check.get("toolchainAvailable"):
+            warnings.append("No local Luau toolchain: the generated builder source was not statically checked.")
+        studio["attempted"] = True
+        try:
+            result = execute_tool(client, "execute_luau", {
+                "code": code, "dm": "edit", "validateSyntax": True,
+                "timeout": 120, "peerId": peer_id,
+            })
+            value = result.get("value") if isinstance(result, dict) else None
+            if value is None and isinstance(result, dict):
+                returned = result.get("returned")
+                if isinstance(returned, str) and returned.strip().startswith("{"):
+                    try:
+                        value = json.loads(returned)
+                    except ValueError:
+                        value = None
+            if isinstance(value, dict):
+                studio = dict(value)
+                studio["attempted"] = True
+                studio.setdefault("status", "unverified_response")
+                if studio["status"] == "unverified_response":
+                    warnings.append("The Studio call returned no mesh status; treat the MeshPart as unverified.")
+            else:
+                studio = {
+                    "attempted": True,
+                    "status": "unverified_response",
+                    "detail": "execute_luau returned no structured status; the mesh is not proven in Studio.",
+                    "returned": (result or {}).get("returned") if isinstance(result, dict) else None,
+                }
+                warnings.append("The Studio call returned no structured status; treat the MeshPart as unverified.")
+        except GateError as exc:
+            # The nested execute_luau job is write-classified, so a bridge running
+            # with --require-confirm=write/all asks a human first. That is the gate
+            # working; report it as its own status instead of a generic failure.
+            studio = {"attempted": True, "status": "confirmation_required",
+                      "reason": getattr(exc, "reason", "confirm_required"),
+                      "detail": getattr(exc, "message", str(exc))}
+            warnings.append("The confirmation gate needs an operator decision before the mesh job runs; "
+                            "files and the preview were still produced.")
+        except NoPeerError as exc:
+            if requested_mode == "studio":
+                raise ValueError("Studio build failed: no Studio peer is connected") from exc
+            studio = {"attempted": True, "status": "no_peer_or_error",
+                      "detail": "no_peer: the bridge is up but no Studio peer is connected"}
+            warnings.append("No Studio peer is connected; files and the preview were still produced.")
+        except (BridgeTransportError, TimeoutError, ValueError) as exc:
+            if requested_mode == "studio":
+                raise ValueError(f"Studio build failed: {exc}") from exc
+            studio = {"attempted": True, "status": "no_peer_or_error", "detail": str(exc)}
+            warnings.append(f"Studio build was not possible ({exc}); files and preview were still produced.")
+    elif effective_mode == "file" and requested_mode != "file":
+        studio["reason"] = "forced_file_mode"
+    if studio.get("status") == "no_peer_or_error" and requested_mode != "studio":
+        effective_mode = "file"
+
+    next_steps = []
+    status = studio.get("status")
+    if status == "created":
+        next_steps.append(
+            f"Verify in Studio: select {parent}.{model_name}, or re-run `export_geometry` on it; "
+            "the whole prop is one Ctrl+Z because it ran as a single execute_luau job.")
+    elif status == "editable_mesh_unavailable":
+        next_steps.append(
+            "This Studio build lacks EditableMesh/CreateMeshPartAsync. Import the returned OBJ with "
+            "Studio's 3D Importer (File > 3D Importer) and re-parent the MeshPart under "
+            f"{parent}, or run this tool on a peer whose `mesh_capabilities` reports creation_verified.")
+    elif status == "confirmation_required":
+        next_steps.append(
+            "Approve the pending execute_luau confirmation in the dashboard (or rerun the bridge "
+            "without --require-confirm for this session), then call generate_mesh again with "
+            "mode='studio'; the OBJ is already written.")
+    elif status == "unverified_response":
+        next_steps.append(
+            "The peer answered without a mesh status, so nothing is proven in Studio. Run "
+            "`mesh_capabilities` on it; if creation is verified, retry mode='studio', otherwise "
+            "import the OBJ with the 3D Importer.")
+    elif status in ("no_peer_or_error", "failed", "partial"):
+        next_steps.append(
+            "Nothing is proven in Studio. Check `mesh_capabilities` on the target peer, then retry "
+            "mode='studio'; the OBJ is a working fallback.")
+    if files.get("obj"):
+        next_steps.append(f"OBJ: {files['obj']} (Y up, studs) — import or inspect it offline.")
+    if not next_steps:
+        next_steps.append("Files only: OBJ/MTL and the preview PNG were written; no Studio peer was touched.")
+
+    payload = {
+        "ok": True,
+        "schema": meshgen.SCHEMA,
+        "kind": kind, "seed": seed, "detail": detail, "size": size,
+        "units": meshgen.UNIT,
+        "mode": {"requested": requested_mode, "effective": effective_mode,
+                 "studioAttempted": bool(studio.get("attempted"))},
+        "model": {
+            "name": model_name, "parent": parent,
+            "position": position, "rotationY": rotation,
+            "groups": [{"name": g["name"], "material": g["material"], "color": g["color"]} for g in groups],
+        },
+        "stats": stats,
+        "geometryHash": digest,
+        "files": files,
+        "studio": studio,
+        "luau": luau_report,
+        "warnings": warnings,
+        "nextSteps": next_steps,
+    }
+    if png is not None:
+        payload["_mcp_image_png_b64"] = _b64.b64encode(png).decode("ascii")
+    return payload
 
 
 def perf_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:

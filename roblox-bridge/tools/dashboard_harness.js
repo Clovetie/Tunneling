@@ -414,7 +414,7 @@ function policyFixture(over) {
            maxBytes: 2097152, timeoutSeconds: 20, maxRedirects: 5,
            searchProviders: [], searchFallback: 'duckduckgo',
            blockPrivateNetworks: true, warning: null },
-    surface: { mcpTools: 106, mcpResources: 14, mcpResourceTemplates: 3, mcpPrompts: 10 },
+    surface: { mcpTools: 107, mcpResources: 14, mcpResourceTemplates: 3, mcpPrompts: 16 },
   };
   return Object.assign(base, over || {});
 }

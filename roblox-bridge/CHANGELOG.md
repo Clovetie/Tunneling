@@ -2,6 +2,29 @@
 
 All notable changes for the Roblox Studio bridge are documented here.
 
+## Unreleased — procedural mesh generation
+
+### Added
+- **`generate_mesh`** (tools 106 → 107). Turns a kind, seed and detail level into a
+  deterministic, closed, outward-wound low-poly prop — `rock`, `crystal`, `stalagmite`,
+  `tree`, `bush`, `mushroom`, `crate`, `barrel`, `column`, `arch`, `fence_post`, `coin` — and
+  sends it to one of two sinks:
+  - **files** (`mode='file'`, or any mode with no writable peer): Wavefront OBJ + MTL,
+    metadata JSON and a flat-shaded preview PNG under `bridge_state/meshes/`, with a
+    SHA-256 of the OBJ and a `geometryHash` of the geometry. No Studio, no network.
+  - **Studio** (`mode='studio'`/`'auto'`): one `execute_luau` job (one undo step) that
+    builds a `MeshPart` per group with `AssetService:CreateEditableMesh()` +
+    `AssetService:CreateMeshPartAsync(Content.fromObject(mesh))`, per-face normals, material,
+    colour, collision/render fidelity. The generated Luau is syntax- and undefined-global
+    checked on the bridge host *before* it is sent. A build without the API returns
+    `status: "editable_mesh_unavailable"` and the OBJ remains the fallback; a response with
+    no mesh status is reported as `unverified_response`, never as success.
+- `meshgen.py` (stdlib only) holds the geometry engine, OBJ/MTL writer, PNG preview
+  renderer and the Luau builder; `test_meshgen.py` covers closure, winding, determinism,
+  OBJ/MTL agreement, PNG structure, Luau compilation for all twelve kinds, and every
+  tool sink/fallback. Docs: `roblox-bridge/docs/MESH.md`. `make mesh-test` runs it, and it
+  is part of `make test`/`test-fast`.
+
 ## 6.1.0 — Security hardening, REST/MCP gate parity, dashboard extraction, and NightLoop removal
 
 ### Security (P0)
