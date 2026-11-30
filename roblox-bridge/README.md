@@ -1,6 +1,6 @@
-# Arena ↔ Roblox Studio MCP Server & Bridge (v6.1.0)
+# Arena ↔ Roblox Studio MCP Server & Bridge (v6.5.0)
 
-Zero-dependency **Model Context Protocol (MCP)** server (`stdio` + `Streamable HTTP`), multi-DataModel Studio local plugin (`ArenaBridge.lua` v6.1.0), live web dashboard, and CLI (`arena_studio.py` / `ab.ps1`) for connecting AI coding agents to Roblox Studio.
+Zero-dependency **Model Context Protocol (MCP)** server (`stdio` + `Streamable HTTP`), multi-DataModel Studio local plugin (`ArenaBridge.lua` v6.5.0), live web dashboard, and CLI (`arena_studio.py` / `ab.ps1`) for connecting AI coding agents to Roblox Studio.
 
 Works simultaneously across **every connection mode**:
 
@@ -38,7 +38,7 @@ Works simultaneously across **every connection mode**:
 
 ## Ecosystem Research Summary (2026 Best Practices Applied)
 
-This v6.1.0 architecture incorporates verified patterns across the 2026 Roblox MCP ecosystem:
+This v6.5.0 architecture incorporates verified patterns across the 2026 Roblox MCP ecosystem:
 
 1. **Roblox Official Built-in Studio MCP (`create.roblox.com/docs/studio/mcp`)** *(which superseded `Roblox/studio-rust-mcp-server`, archived April 2026)*:
    - Focused, low-token tool taxonomy (`get_studio_state`, `list_studios`, `search_game_tree`, `inspect_instance`, `script_read` with line ranges, atomic `multi_edit`, `script_search`, `script_grep`, DataModel-targeted `execute_luau`, `start_stop_play`, `get_console_output`) rather than 150+ overlapping micro-tools that bloat prompt context.
@@ -68,9 +68,9 @@ cd roblox-bridge
 python setup.py --write-mcp
 ```
 
-- Installs `ArenaBridge.lua` v6.1.0 into `%LOCALAPPDATA%\Roblox\Plugins` (Windows) or `~/Documents/Roblox/Plugins` (macOS) with your token pre-baked.
+- Installs `ArenaBridge.lua` v6.5.0 into `%LOCALAPPDATA%\Roblox\Plugins` (Windows) or `~/Documents/Roblox/Plugins` (macOS) with your token pre-baked.
 - Writes `.mcp.json` ready for Claude Code / Cursor / VS Code.
-- Starts `server.py` v6.1.0 on `http://127.0.0.1:8077` (Web Dashboard + REST API + `POST /mcp` Streamable HTTP).
+- Starts `server.py` v6.5.0 on `http://127.0.0.1:8077` (Web Dashboard + REST API + `POST /mcp` Streamable HTTP).
 - Add `--tunnel` if exposing to a remote cloud agent via Cloudflare Quick Tunnel, or `--install-only` if letting `mcp_server.py` self-host the embedded bridge on demand.
 
 ### Safe script edits
@@ -161,6 +161,7 @@ Use `tools/list` for the authoritative schemas and current inventory. The table 
 | **Kit Integrity & Spec Runs (3)** | `audit_kit_integrity` (registry.json vs the files on disk vs `asset-lock.json` vs `modules/Assets.lua`; offline, read-only, the same function CI asserts against), `audit_asset_references` (a place's `rbxasset://arena_assets/…` and `rbxassetid://…` references vs what the kit actually ships; offline from a supplied tree or live through a peer, read-only), `run_testez_suite` (installs a local `tests/` directory into a scratch container, runs it through `StudioTestService`, deletes the container again; confirm-gated, needs a peer) |
 | **Web Access for Agents (3)** | `web_fetch` (public URL → text/Markdown/HTML/JSON, on the bridge host; SSRF-refused, redirect hops re-validated, GET/HEAD by default), `web_search` (Brave/Tavily/SerpAPI when keyed, DuckDuckGo fallback), `web_download` (`bridge_state/web_downloads/` + SHA-256, needs `BRIDGE_WEB=write`) — see `docs/WEB.md` |
 | **Ops, Telemetry & Multi-Agent (2)** | `agent_bus` (presence, mailbox, lease-based task board, handoff export), `bridge_ops` (ops report, metrics, audit verification, live events, tunnel control) |
+| **Workflow Canvas (2)** | `workflow_board` (one snapshot of agents/tasks/lanes/edges plus the push/pull loop: `push_task`, `push_directive`, `claim`, `assign`, `pull_result`, `review`), `workflow_brief` (the same board as markdown/text/HTML for handoffs) — dashboard tab 9, `GET`/`POST /api/workflow`, see `docs/WORKFLOW.md` |
 | **3D Viewport Vision, Mesh Generation, Rendering, Physics QA, `.rbxlx`, Open Cloud & Asset Vault (25)** | `capture_viewport`, `export_geometry`, `render_offline` (also accepts exported trees without a peer), `screenshot_gui` (client-measured or derived), `perf_audit`, `generate_mesh` (deterministic prop geometry from a seed; OBJ + offline preview, real MeshParts via `AssetService:CreateEditableMesh` + `CreateMeshPartAsync` — see `docs/MESH.md`), `mesh_capabilities` (runtime API probe; version string alone is not evidence), `search_assets` (offline licensed asset registry), `audit_3d_scene`, `export_place_rbxlx`, `import_place_rbxlx`, `open_cloud_action`, `audit_ui_layout`, `install_dropin_system`, `import_audio`, `import_rbxmx`, `export_rbxmx`, `install_template`, `search_cloud_icons`, `import_image`, `import_images_batch`, `generate_procedural_image`, `browse_kit`, `install_kit_module`, `spawn_prefab` |
 
 ### Repo-Committed Skills, Assets & Modules
@@ -198,7 +199,7 @@ See [Overhaul plan](docs/OVERHAUL.md) and [Skills roadmap and continuation promp
 
 ```powershell
 .\ab.ps1 health                                             # Bridge + connected peers
-.\ab.ps1 ping                                               # Verify pluginVersion "6.1.0" & latency
+.\ab.ps1 ping                                               # Verify pluginVersion "6.5.0" & latency
 .\ab.ps1 state                                              # Full Studio state (memory, FPS, undo)
 .\ab.ps1 check .\src                                        # Offline compile + undefined-global audit
 .\ab.ps1 drift .\src ServerScriptService.App                # Exact 32-bit FNV-1a diff report
@@ -225,12 +226,12 @@ python3 roblox-bridge/test_bridge_mcp.py
 
 | File | Role |
 |---|---|
-| `setup.py` | Installs `ArenaBridge.lua` v6.1.0, recovers/manages `bridge.token`, writes `.mcp.json`, launches server/tunnel |
+| `setup.py` | Installs `ArenaBridge.lua` v6.5.0, recovers/manages `bridge.token`, writes `.mcp.json`, launches server/tunnel |
 | `mcp_server.py` | Standalone `stdio` MCP server (auto-attaches to `server.py` or starts an embedded bridge thread) |
 | `mcp_core.py` | Zero-dependency MCP protocol engine, tool schemas/handlers, resources, prompts, `luau_check`, `drift_and_sync` |
 | `server.py` | Multi-peer long-poll HTTP bridge + `/mcp` Streamable HTTP endpoint + snapshot store + live web dashboard |
-| `ArenaBridge.lua` | Roblox Studio local plugin v6.1.0 (`edit` + `server` + silent `client` RPC bridge, VirtualInput + Device Simulator + StudioTestService handlers) |
+| `ArenaBridge.lua` | Roblox Studio local plugin v6.5.0 (`edit` + `server` + silent `client` RPC bridge, VirtualInput + Device Simulator + StudioTestService handlers) |
 | `arena_studio.py` | UTF-8-safe CLI covering all bridge & MCP operations |
 | `ab.ps1` | Windows PowerShell wrapper with automatic token lookup and UTF-8 console setup |
-| `mock_studio.py` | Stateful in-memory Studio v6.1.0 simulator (including simulated Play Server/Client peers & undo/redo) |
+| `mock_studio.py` | Stateful in-memory Studio v6.5.0 simulator (including simulated Play Server/Client peers & undo/redo) |
 | `test_bridge_mcp.py` | End-to-end automated test suite |

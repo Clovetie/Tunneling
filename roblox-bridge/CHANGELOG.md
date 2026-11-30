@@ -2,9 +2,51 @@
 
 All notable changes for the Roblox Studio bridge are documented here.
 
-## Unreleased — image → mesh → skinned rig
+## 6.5.0 — Workflow canvas, push/pull agent control, image → mesh → skinned rig
 
 ### Added
+- **Workflow canvas** (dashboard tab 9, `GET`/`POST /api/workflow`, `workflow_core.py`). One
+  board for every agent and task the bus knows about:
+  - **lanes** — queued / active / blocked / needs-review / done, derived from the task
+    status and its review state, so the board and the canvas cannot disagree about what
+    "open" means;
+  - **edges** — `assigned` (agent → task), `created` and `depends_on` (task → task), drawn
+    as SVG under the cards; a dependency that is not on screen is dropped rather than
+    drawn to nowhere;
+  - **push** — `push_task` (title, detail, assignee, priority, tags, dependencies, and an
+    optional operator directive that is also sent over the chat channel), `push_directive`
+    (one agent or everyone, pinnable), `assign` and `claim`;
+  - **pull** — `pull_result` takes a finished task's result and artifacts off the board
+    (recorded as `pulledAt`/`pulledBy`, never a status change, so a pull cannot silently
+    complete work), and `review` records `approved` or `changes_requested`, which reopens
+    the task as `todo` for its assignee;
+  - **KPIs, scorecard and brief** — `scorecard` reports claimed/completed/cancelled,
+    changes requested, pulls and average/median cycle time per agent; `brief` renders the
+    whole board as markdown, plain text or a self-contained HTML page (writes are confined
+    to `bridge_state/reports/`).
+- **`workflow_board`** (tools 108 → 109) — the board, scorecard and the whole push/pull
+  loop as one MCP tool; read-only for `board`/`scorecard`, write-scoped for everything else.
+- **`workflow_brief`** (tools 109 → 110) — the board as a standup document a human can
+  paste into a handoff note.
+- `static/workflow_canvas.js` — a dependency-free canvas: drag-to-place cards remembered in
+  `localStorage`, lane filter, search, zoom/fit, pan, a 2.5 s refresh that stops when the
+  tab is hidden, an inspector that pushes, pulls, assigns, claims, approves and sends work
+  back, and a tray of pulled results. `tools/dashboard_harness.js` loads it in the stub DOM
+  and checks the layout model, escaping, wiring and lazy mount (20 checks).
+- `docs/WORKFLOW.md`; `test_workflow_core.py` (22 tests) covering the model, the push/pull
+  loop, the brief, the HTTP scopes and the MCP wiring; `make workflow-test` runs it.
+
+### Fixed
+- `import_ui_from_web` matched `<pre>` as a `<p>`: without a word boundary after the tag
+  alternation, one `<pre>` block swallowed every sibling up to the next `</p>`. The
+  dashboard page converted 127 "elements" instead of 224, and any page with a `<pre>` lost
+  most of its text. Caught when the canvas added a `<p>` after one.
+
+### Changed
+- Version 6.1.0 → 6.5.0 across the bridge, MCP server, plugin (`ArenaBridge.lua`), mock
+  Studio, auth/bus/gate/telemetry/tunnel stamps, `setup.py` and the docs. The plugin
+  version matrix gains a 6.5.0 entry and keeps 6.1.0 as `legacy_supported`.
+
 - **`image_to_mesh`** (tools 107 → 108). Rebuilds one image as a closed, skinnable Roblox
   mesh, offline and deterministically:
   - **mask** — `alpha`, background keying or luma (auto picks alpha when the image has

@@ -205,6 +205,10 @@ WHERE EVERYTHING IS — capability map, one entry call each
 - Web (runs on the bridge host): `web_search`, `web_fetch`, `web_download`.
 - Ops: `bridge_ops` (status, metrics, audit, tunnel, policy, confirmations),
   `agent_bus` (tasks and mail), `operator_chat` (the human).
+- Workflow canvas: `workflow_board` (one snapshot of agents/tasks/lanes and the
+  push/pull/review loop: `push_task`, `push_directive`, `claim`, `assign`,
+  `pull_result`, `review`), `workflow_brief` (the same board as a markdown,
+  text or HTML standup you can paste into a handoff).
 - Resources (`resources/read`): `studio://state`, `studio://peers`,
   `studio://console`, `studio://selection`, `studio://survey`, `studio://bus`,
   `studio://ops`, `studio://audit`, `studio://jobs`, `studio://studios`,
@@ -358,8 +362,12 @@ The bus is the coordination surface; Studio is the shared resource.
    task returns to `todo`. That is not permission to grab work mid-flight.
 6. Finish with `task_complete` and artifacts (paths, ids, results). If you cannot
    finish, `bus export` and post one `handoff` with state + next concrete step.
-7. Standup: `bus_standup` renders five lines — done / in progress / blocked / who
-   is idle / next claim. Use it instead of narrating.
+7. Standup: `workflow_brief` renders the board as five lanes plus a scorecard
+   (or `bus_standup` for five terse lines). Use it instead of narrating.
+8. The operator may also drive you from the dashboard's Workflow Canvas:
+   `workflow_board {"action":"board"}` is the same snapshot they see, and a task
+   pushed there is assigned exactly like `task_create` — claim it, do it, then
+   `task_complete` so it lands in their review lane.
 8. `sweep` releases stale leases; run it deliberately, not as a race tactic.
 Chat is not the bus: humans get `operator_chat`, agents get `agent_bus`. Do not
 put agent handoffs in the operator's chat, and do not put human questions on the

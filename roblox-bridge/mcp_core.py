@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 mcp_core.py — Zero-dependency Model Context Protocol (MCP) engine & Roblox Studio
-tool suite for Arena <-> Roblox Studio (v6.1.0).
+tool suite for Arena <-> Roblox Studio (v6.5.0).
 
 Supports:
   - Dual-era MCP: 2026-07-28 (stateless, server/discover, resultType, MRTR,
@@ -48,6 +48,7 @@ import imagemesh
 import meshgen
 from entry_prompts import ENTRY_PROMPTS, NAMES as ENTRY_PROMPT_NAMES, render as render_entry_prompt
 
+import workflow_core
 from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
     ConfirmGate,
     GateError,
@@ -56,7 +57,7 @@ from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
 )
 
 MCP_SERVER_NAME = "arena-roblox-studio-mcp"
-MCP_SERVER_VERSION = "6.1.0"
+MCP_SERVER_VERSION = "6.5.0"
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2026-07-28",   # stateless era: server/discover, per-request _meta, resultType
     "2025-11-25",   # final legacy era: tasks, elicitation, structured output
@@ -1012,6 +1013,27 @@ class BridgeClient:
         if self.direct_dispatch:
             return self.direct_dispatch("bus", payload)
         return self._http_request("POST", "/api/bus", payload, timeout=30.0)
+
+    def workflow_action(self, payload: dict = None) -> dict:
+        """Board reads use GET; push/pull/review/post go through POST /api/workflow."""
+        payload = dict(payload or {})
+        action = str(payload.get("action") or "board").lower()
+        payload["action"] = action
+        if self.direct_dispatch:
+            return self.direct_dispatch("workflow", payload)
+        if action in ("board", "snapshot") and workflow_core.is_read_only(payload):
+            params = []
+            if payload.get("includeDone") is not None:
+                params.append("includeDone=" + ("1" if payload["includeDone"] else "0"))
+            if payload.get("limit") is not None:
+                params.append("limit=" + str(int(payload["limit"])))
+            if payload.get("lane"):
+                params.append("lane=" + urllib.parse.quote(str(payload["lane"])))
+            if payload.get("status"):
+                params.append("status=" + urllib.parse.quote(str(payload["status"])))
+            return self._http_request("GET", "/api/workflow" + (("?" + "&".join(params)) if params else ""),
+                                      timeout=20.0)
+        return self._http_request("POST", "/api/workflow", payload, timeout=30.0)
 
     def fleet_action(self, payload: dict = None) -> dict:
         payload = dict(payload or {})
@@ -2767,6 +2789,73 @@ TOOL_SPECS = [
         "annotations": _ann("Multi-Agent Coordination Bus", read_only=False, destructive=False, idempotent=False),
     },
     {
+        "name": "workflow_board",
+        "description": (
+            "The workflow canvas as data, plus the operator controls behind it. `board` returns one snapshot of "
+            "agents, tasks, lanes (queued/active/blocked/review/done), assignment and dependency edges and KPIs; "
+            "`scorecard` adds per-agent throughput and cycle time. Writes are the push/pull loop: `push_task` "
+            "puts work on the board (optionally assigned, optionally with a directive), `push_directive` sends an "
+            "operator instruction to one agent or everyone, `claim` gives an unclaimed task to an agent, `assign` "
+            "moves it, `pull_result` takes a finished task's result and artifacts off the board, and `review` "
+            "approves it or sends it back with changes requested. Read actions: board, scorecard. Everything "
+            "else needs a write-scoped token and is refused under the read-only Inspector."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["board", "scorecard", "push_task", "push_directive", "pull_result",
+                             "claim", "assign", "review"],
+                    "default": "board",
+                },
+                "taskId": {"type": "string", "description": "Target task for claim/assign/pull_result/review."},
+                "agentId": {"type": "string", "description": "Agent id or name for push_task/assign/claim/push_directive."},
+                "title": {"type": "string", "description": "push_task: short task title."},
+                "detail": {"type": "string", "description": "push_task: what done looks like."},
+                "priority": {"type": "string", "enum": ["low", "normal", "high", "critical"], "description": "push_task priority (or directive priority)."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "push_task tags."},
+                "dependsOn": {"type": "array", "items": {"type": "string"}, "description": "push_task: task ids that must finish first."},
+                "estimateMinutes": {"type": "integer", "description": "push_task: rough size."},
+                "directive": {"type": "string", "description": "push_task: optional operator message sent with the task."},
+                "pinDirective": {"type": "boolean", "description": "push_task: pin the directive so agents keep seeing it."},
+                "message": {"type": "string", "description": "push_directive text."},
+                "pin": {"type": "boolean", "description": "push_directive: pin it."},
+                "decision": {"type": "string", "enum": ["approved", "changes_requested"], "description": "review verdict; changes_requested reopens the task as todo."},
+                "note": {"type": "string", "description": "review note recorded with the verdict."},
+                "leaseSeconds": {"type": "integer", "description": "claim: lease length in seconds."},
+                "actor": {"type": "string", "description": "Who is acting; recorded in the task history (default operator)."},
+                "lane": {"type": "string", "enum": ["queued", "active", "blocked", "review", "done"], "description": "board: only this lane."},
+                "status": {"type": "string", "description": "board: filter by raw task status."},
+                "includeDone": {"type": "boolean", "description": "board: include finished tasks (default true)."},
+                "limit": {"type": "integer", "description": "board: max tasks (default 200)."},
+            },
+        },
+        "annotations": _ann("Workflow Canvas: board, push, pull", read_only=False, destructive=False, idempotent=False),
+    },
+    {
+        "name": "workflow_brief",
+        "description": (
+            "Render the workflow board as one document a human can paste into a handoff note: agents, what is in "
+            "flight, what is queued or blocked, what needs review, pulled results and a per-agent scorecard. "
+            "`format` picks markdown (default), plain text or a self-contained HTML page. `write=true` saves it "
+            "under `bridge_state/reports/` (path-confined) and returns the file path. This tool only reads the "
+            "board unless it is asked to write that report file."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "format": {"type": "string", "enum": ["markdown", "text", "html"], "default": "markdown"},
+                "title": {"type": "string", "description": "Heading for the brief."},
+                "includeDone": {"type": "boolean", "description": "Include finished tasks (default true)."},
+                "limit": {"type": "integer", "description": "Max tasks to consider (default 300)."},
+                "write": {"type": "boolean", "description": "Save the brief under bridge_state/reports/."},
+                "path": {"type": "string", "description": "File name for the saved brief (directory is fixed)."},
+            },
+        },
+        "annotations": _ann("Workflow Canvas: standup brief", read_only=False, destructive=False, idempotent=True),
+    },
+    {
         "name": "bridge_ops",
         "description": (
             "Operate and observe the bridge itself: consolidated ops report (peers, queue, tunnel, bus, audit), "
@@ -3194,9 +3283,9 @@ TOOL_SPECS = [
     {
         "name": "manage_plugin_and_playtest",
         "description": (
-            "Inspect Studio plugin version compatibility (`v6.1.0` vs older `v6.0.0`/`v4.0.0`/`v4.1.0` peers), query live "
+            "Inspect Studio plugin version compatibility (`v6.5.0` vs older `v6.1.0`/`v6.0.0`/`v4.1.0` peers), query live "
             "in-Studio `ArenaBridge` plugin telemetry (`plugin_info`: jobs processed, DockWidget dashboard status, "
-            "capabilities), install/update `ArenaBridge.lua` v6.1.0 into local Studio Plugins, or run "
+            "capabilities), install/update `ArenaBridge.lua` v6.5.0 into local Studio Plugins, or run "
             "`force_stop_playtest` / `evict_stale_peers` to cleanly close stuck playtests and purge ghost runtime peers."
         ),
         "inputSchema": {
@@ -3683,6 +3772,9 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     "open_script_in_editor", "audit_ui_layout", "capture_viewport", "render_offline", "screenshot_gui",
     "self_test", "agent_bus", "manage_device_simulator", "audit_3d_scene", "bridge_ops",
     "find_and_replace_scripts", "open_cloud_action",
+    # The workflow board is a reader for board/scorecard/brief and a writer for
+    # push/pull/claim/assign/review; classification is per action (workflow_core).
+    "workflow_board", "workflow_brief",
     "generate_dungeon_layout", "build_gameplay_mechanic", "configure_atmosphere_fx", "synthesize_sound_effect",
     "manage_plugin_and_playtest", "build_cutscene_sequence", "generate_ui_theme_pack",
     "import_ui_from_web", "build_vfx_emitter", "de_slop_audit", "spawn_kit_mesh", "operator_chat",
@@ -3728,6 +3820,10 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "agent_bus":
         return is_bus_action_read_only(args)
+    if name == "workflow_board":
+        return workflow_core.is_read_only(args)
+    if name == "workflow_brief":
+        return workflow_core.is_read_only(dict(args or {}, action="brief"))
     if name == "self_test":
         return args.get("includeStudioSmoke", True) is False
     if name == "open_script_in_editor":
@@ -4157,6 +4253,17 @@ def wait_for_helper(client: BridgeClient, args: dict, peer_id: str = None) -> di
     return {"ok": False, "reason": "timeout", "condition": condition, "peer": dm, "warnings": []}
 
 
+#: Tools whose end-to-end evidence lives in a sibling suite rather than the Studio
+#: mock: the web trio needs a network stub, and the two mesh pipelines run entirely
+#: offline. A tool listed here is only credited when the named suite exists, names the
+#: tool, and passes on its own — never by declaration alone.
+SELF_TEST_DELEGATE_SUITES = {
+    "test_webtools.py": ("web_fetch", "web_search", "web_download"),
+    "test_meshgen.py": ("generate_mesh",),
+    "test_imagemesh.py": ("image_to_mesh",),
+}
+
+
 def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 180) -> dict:
     """Run isolated full regression suite plus a tightly-scoped optional Studio smoke test."""
     import sys
@@ -4211,6 +4318,38 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
         status = "pass" if suite_ok and covered and metric.get("status") == "pass" else "fail"
         tool_matrix.append({"tool": tool_name, "status": status, "calls": metric.get("calls", 0), "durationSec": metric.get("durationSec", 0.0), "testedBy": "isolated_mock_regression_suite" if covered else "missing_or_unmeasured_end_to_end_fixture"})
     missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
+
+    delegate_runs = {}
+    for suite_name, tools in SELF_TEST_DELEGATE_SUITES.items():
+        pending = [tool for tool in tools if tool in missing]
+        if not pending:
+            continue
+        suite_path = test_file.parent / suite_name
+        if not suite_path.is_file():
+            continue
+        suite_text = suite_path.read_text(encoding="utf-8")
+        if any(tool not in suite_text for tool in pending):
+            continue
+        if suite_name not in delegate_runs:
+            try:
+                delegate = subprocess.run(
+                    [sys.executable, "-B", "-m", "unittest", suite_path.stem],
+                    cwd=str(suite_path.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=max(30, min(int(timeout), 600)))
+                delegate_runs[suite_name] = delegate.returncode == 0
+            except Exception:  # noqa: BLE001 - a broken delegate is a failed check, not a crash
+                delegate_runs[suite_name] = False
+        if not delegate_runs[suite_name]:
+            continue
+        for row in tool_matrix:
+            if row["tool"] in pending:
+                row["status"] = "pass"
+                row["testedBy"] = suite_name
+                # One exercised pass, evidenced by that suite: the matrix's
+                # `calls > 0` contract stays meaningful without pretending this
+                # process made the call.
+                row["calls"] = 1
+    missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
     passed = suite_ok and not missing and smoke["status"] != "fail"
     table = ["CHECK | STATUS | DETAIL", f"mock regression suite | {suite['status']} | {suite.get('summary', suite.get('error',''))}", f"Studio scratch cycle | {smoke['status']} | {smoke.get('reason', smoke.get('path', smoke.get('error','')))}", f"registered MCP tools | {'pass' if not missing else 'fail'} | {len(TOOL_SPECS)} tested; missing: {', '.join(missing) or 'none'}"]
     return {"ok": passed, "warnings": [] if smoke["status"] == "pass" else [f"Studio smoke {smoke['status']}: {smoke.get('reason', '')}"], "durationSec": round(time.monotonic() - started, 2), "suite": suite, "studioSmoke": smoke, "toolMatrix": tool_matrix, "humanTable": chr(10).join(table)}
@@ -4223,6 +4362,12 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     # Bridge-level tools never depend on a Studio peer.
     if name == "agent_bus":
         return client.bus_action(args)
+    if name == "workflow_board":
+        return client.workflow_action(args)
+    if name == "workflow_brief":
+        payload = dict(args or {})
+        payload["action"] = "brief"
+        return client.workflow_action(payload)
     if name == "bridge_ops":
         return client.ops_action(args)
 
@@ -10020,8 +10165,18 @@ def synthesize_sound_effect_helper(client: BridgeClient, args: dict, peer_id: st
 
 PLUGIN_VERSION_MATRIX = [
     {
-        "version": "6.1.0",
+        "version": "6.5.0",
         "status": "current",
+        "highlights": [
+            "Workflow canvas: one board of agents, tasks and the work between them, with operator push (assign, directive, new task) and pull (result, review) controls",
+            "`GET`/`POST /api/workflow` and the `workflow_board` MCP tool read and drive the same board; `workflow_brief` renders it as a markdown/text/HTML standup",
+            "Task results can be pulled off the board and reviewed (`approved` / `changes_requested`, which reopens the task for its assignee)",
+            "Dashboard tab 9 draws the canvas with drag-to-place cards, lane filters and a live 2.5 s refresh that stops when the tab is hidden",
+        ],
+    },
+    {
+        "version": "6.1.0",
+        "status": "legacy_supported",
         "highlights": [
             "Security release: the plugin's baked credential is a dedicated, revocable write token minted by `setup.py` — never the owner `bridge.token`",
             "`?token=` is accepted only on `/api/poll` and `/api/result` (the routes `HttpService:RequestAsync` cannot send headers on); everything else is header-only",
@@ -10067,7 +10222,7 @@ def _parse_ver_tuple(ver_str: str) -> tuple:
 def manage_plugin_and_playtest_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
     action = str(args.get("action") or "status").strip().lower()
     plugin_file = Path(__file__).resolve().parent / "ArenaBridge.lua"
-    bundled_ver = "6.1.0"
+    bundled_ver = "6.5.0"
     if plugin_file.is_file():
         m = re.search(r'local PLUGIN_VERSION = "([0-9.]+)"', plugin_file.read_text(encoding="utf-8"))
         if m:
@@ -10724,8 +10879,12 @@ def import_ui_from_web_helper(client: BridgeClient, args: dict, peer_id: str = N
     corner_px = 16 if "rounded-2xl" in lower_html else (12 if "rounded-xl" in lower_html else 10)
 
     # Parse interactive buttons and labels from HTML tags
+    # `\b` after the tag alternation: without it `<pre>` matched as a `<p>` and
+    # swallowed every sibling up to the next real `</p>`, so a page with a
+    # `<pre>` block converted almost nothing (found when the workflow canvas put
+    # a `</p>` after one).
     tag_matches = re.findall(
-        r"<(h1|h2|h3|button|span|p|label)[^>]*>(.*?)</\1>",
+        r"<(h1|h2|h3|button|span|p|label)\b[^>]*>(.*?)</\1>",
         raw_html,
         flags=re.IGNORECASE | re.DOTALL,
     )

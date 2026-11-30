@@ -50,7 +50,7 @@ import secrets
 import threading
 import time
 
-GATE_VERSION = "6.1.0"
+GATE_VERSION = "6.5.0"
 GATE_MODES = ("off", "destructive", "write", "all")
 
 #: What each mode actually gates. Reported in `status()` so an operator reading

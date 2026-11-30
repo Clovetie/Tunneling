@@ -128,7 +128,7 @@ function bindDelegatedActions(){
    - `/` is honest about there being nothing to focus: the two filter inputs live in
      the Studio Kit tab, so on any other tab it says so and offers to jump, rather
      than silently focusing an unrelated field. */
-const CHORD_TARGETS = { o: 'ops' };
+const CHORD_TARGETS = { o: 'ops', w: 'workflow' };
 let KEY_CHORD = null;
 let KEY_CHORD_TIMER = null;
 
@@ -193,6 +193,9 @@ function focusDashboardSearch(){
 function refreshDashboard(){
   toast('Refreshing…');
   tick(); refreshOps(); refreshPolicy(); refreshFleet(); refreshBus();
+  if(window.WorkflowCanvas && typeof window.WorkflowCanvas.refresh === 'function'){
+    try { window.WorkflowCanvas.refresh(); } catch(_){}
+  }
   return true;
 }
 
@@ -213,7 +216,7 @@ function onDashboardKeydown(ev){
     ev.preventDefault();
     KEY_CHORD = 'g';
     KEY_CHORD_TIMER = setTimeout(() => { KEY_CHORD = null; }, 1200);
-    toast('g… — press o for the Ops tab');
+    toast('g… — press o for the Ops tab, w for the Workflow canvas');
   }
 }
 
@@ -339,11 +342,18 @@ async function runSelfTest(){
 }
 
 function showTab(name, btn){
+  const pane = document.getElementById('tab-' + name);
+  if(!pane) return toast('No tab named "' + name + '".');
   document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
-  document.getElementById('tab-' + name).classList.add('active');
-  btn.classList.add('active');
+  pane.classList.add('active');
+  if(btn) btn.classList.add('active');
   if(name === 'plugin') loadPluginDashboard();
+  // The workflow canvas owns its own polling; tell it when it is on screen so a
+  // hidden tab stops hitting /api/workflow every few seconds.
+  if(window.WorkflowCanvas && typeof window.WorkflowCanvas.activate === 'function'){
+    try { window.WorkflowCanvas.activate(name === 'workflow'); } catch(_){}
+  }
 }
 
 async function callMcp(toolName, argsObj){
@@ -733,7 +743,9 @@ function renderTips(){
     ["Zero-Drift Local Folder <-> Studio Workflow",
      "`drift_and_sync` computes identical 53-bit-safe 32-bit FNV-1a hashes in Python and Luau. Always run `mode='check'` first to inspect modified/local-only/studio-only scripts before running `mode='push'` or `mode='pull'`."],
     ["Keyboard Shortcuts (P5-U3)",
-     "`/` focuses a search field (the filters live in the Studio Kit tab, so on another tab it says so and jumps there), `r` re-reads the bridge (jobs, ops, posture, fleet, bus), and `g` then `o` opens the Ops tab. None of them fire while you are typing in a field, and none fire with Ctrl/Cmd/Alt held, so Ctrl+R is still the browser's reload."],
+     "`/` focuses a search field (the filters live in the Studio Kit tab, so on another tab it says so and jumps there), `r` re-reads the bridge (jobs, ops, posture, fleet, bus), `g` then `o` opens the Ops tab, and `g` then `w` opens the Workflow canvas. None of them fire while you are typing in a field, and none fire with Ctrl/Cmd/Alt held, so Ctrl+R is still the browser's reload."],
+    ["Workflow Canvas (tab 9) — push and pull agent work",
+     "One board of every agent and task: agents on the left, tasks in queued / active / blocked / needs-review / done lanes, with the assignment and dependency edges drawn between them. It is not a read-only picture — **push** work onto an agent (Push work, or a card's Assign / Directive controls), **pull** a finished result off the board into the tray, then Approve it or Request changes. Drag cards to place them (the layout is remembered per browser, and Auto layout puts them back). `GET`/`POST /api/workflow` and the `workflow_board` MCP tool hit the same board, so an agent and the operator see identical state."],
     ["Security Posture Panel (Ops tab)",
      "The first card in the Ops tab is `GET /api/policy` — the same `policy_report()` behind `mcp://bridge/policy` and `bridge_ops {\"action\":\"policy\"}`, so the three cannot disagree. The red banner fires only on `auth.mode == \"open\"` or `confirmGate.mode == \"off\"`; everything else is a colour-coded risk row with its fix. `riskLevel` is the worst *actionable* finding, so `ok` never hides a review or info row. If the report cannot be read the panel says UNAVAILABLE instead of keeping stale numbers, because green cards that no longer describe the bridge are worse than none."],
     ["MCP Config Per Transport (Commands tab)",

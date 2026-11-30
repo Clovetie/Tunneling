@@ -52,6 +52,7 @@
   <button class="tab-btn" data-act="showTab" data-args='["tips"]' data-act-el>6. Helpful Tips &amp; Gotchas</button>
   <button class="tab-btn" data-act="showTab" data-args='["ops"]' data-act-el>7. Ops Console &amp; Agent Bus</button>
   <button class="tab-btn" data-act="showTab" data-args='["plugin"]' data-act-el>8. Studio Plugin &amp; Playtest v6</button>
+  <button class="tab-btn" data-act="showTab" data-args='["workflow"]' data-act-el>9. Workflow Canvas</button>
 </nav>
 
 <main>
@@ -814,8 +815,128 @@
       </div>
     </div>
   </section>
+
+  <!-- ==================== TAB 9: WORKFLOW CANVAS ==================== -->
+  <section class="tab-pane" id="tab-workflow">
+    <div class="card wf-head">
+      <div class="wf-head-row">
+        <div class="wf-head-copy">
+          <h2>Workflow canvas <span class="pill small" id="wf-live-pill">live</span></h2>
+          <p class="muted small">Every agent and every task on one board. <strong>Push</strong> work onto an agent
+            (assign a card or send a directive), <strong>pull</strong> a finished result off the board, then approve it
+            or send it back. Drag cards to place them; the layout is remembered in this browser.</p>
+        </div>
+        <div class="wf-toolbar">
+          <label class="wf-field"><span>Lane</span>
+            <select id="wf-lane-filter">
+              <option value="">All lanes</option>
+              <option value="queued">Queued</option>
+              <option value="active">Active</option>
+              <option value="blocked">Blocked</option>
+              <option value="review">Needs review</option>
+              <option value="done">Done</option>
+            </select>
+          </label>
+          <label class="wf-field"><span>Find</span>
+            <input id="wf-search" type="search" placeholder="title, tag, agent" autocomplete="off">
+          </label>
+          <div class="wf-buttons">
+            <button class="sm" id="wf-zoom-out" title="Zoom out" aria-label="Zoom out">&#8722;</button>
+            <button class="sm" id="wf-zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+            <button class="sm" id="wf-fit">Fit</button>
+            <button class="sm" id="wf-relayout">Auto layout</button>
+            <button class="sm" id="wf-brief" title="Copy the board as a markdown standup brief">Copy brief</button>
+            <button class="sm" id="wf-pause" aria-pressed="false">Pause</button>
+            <button class="primary sm" id="wf-compose">Push work</button>
+          </div>
+        </div>
+      </div>
+      <div class="wf-kpis" id="wf-kpis" aria-live="polite"></div>
+    </div>
+
+    <div class="wf-body">
+      <div class="card wf-canvas-wrap">
+        <div class="wf-canvas" id="wf-canvas" tabindex="0" aria-label="Workflow canvas: agents and their tasks">
+          <div class="wf-world" id="wf-world">
+            <svg class="wf-edges" id="wf-edges" aria-hidden="true" focusable="false"></svg>
+            <div class="wf-lane-heads" id="wf-lane-heads"></div>
+            <div class="wf-cards" id="wf-cards"></div>
+          </div>
+          <div class="wf-empty" id="wf-empty" hidden>
+            <strong>Nothing on the board yet.</strong>
+            <span>Register an agent, then use <em>Push work</em> to put a task on the canvas.</span>
+          </div>
+        </div>
+        <div class="wf-statusline">
+          <span id="wf-status">Loading the board&hellip;</span>
+          <span class="muted small">Scroll to pan &middot; Ctrl+scroll to zoom &middot; drag a card to place it &middot; press <kbd>w</kbd> from anywhere</span>
+        </div>
+      </div>
+
+      <aside class="card wf-inspector" id="wf-inspector" aria-label="Selected card">
+        <div class="wf-inspect-empty" id="wf-inspect-empty">
+          <strong>Select a card</strong>
+          <span>Pick an agent or a task to inspect it, push work onto it, or pull its result.</span>
+        </div>
+        <div class="wf-inspect-body" id="wf-inspect-body" hidden></div>
+
+        <div class="wf-composer" id="wf-composer" hidden>
+          <div class="wf-composer-head">
+            <h3>Push work</h3>
+            <button class="sm" id="wf-push-cancel" aria-label="Close composer">Close</button>
+          </div>
+          <label class="wf-field"><span>Task title</span>
+            <input id="wf-push-title" placeholder="e.g. Rebuild the HUD health bar" autocomplete="off">
+          </label>
+          <label class="wf-field"><span>Detail</span>
+            <textarea id="wf-push-detail" rows="2" placeholder="What done looks like, files to touch, constraints"></textarea>
+          </label>
+          <div class="wf-row">
+            <label class="wf-field"><span>Assign to</span>
+              <select id="wf-push-agent"><option value="">Unassigned (queue)</option></select>
+            </label>
+            <label class="wf-field"><span>Priority</span>
+              <select id="wf-push-priority">
+                <option value="normal">normal</option>
+                <option value="high">high</option>
+                <option value="critical">critical</option>
+                <option value="low">low</option>
+              </select>
+            </label>
+          </div>
+          <label class="wf-field"><span>Directive (optional chat message)</span>
+            <textarea id="wf-push-directive" rows="2" placeholder="Short instruction the agent reads with the task"></textarea>
+          </label>
+          <label class="wf-check"><input type="checkbox" id="wf-push-pin"> Pin the directive</label>
+          <div class="wf-row">
+            <button class="primary sm" id="wf-push-submit">Push task</button>
+            <span class="muted small" id="wf-push-note"></span>
+          </div>
+        </div>
+
+        <div class="wf-directive" id="wf-directive" hidden>
+          <label class="wf-field"><span>Directive to <b id="wf-directive-to">everyone</b></span>
+            <textarea id="wf-directive-text" rows="2" placeholder="What should this agent do next?"></textarea>
+          </label>
+          <div class="wf-row">
+            <button class="primary sm" id="wf-directive-send">Send directive</button>
+            <label class="wf-check"><input type="checkbox" id="wf-directive-pin"> Pin</label>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <div class="card wf-tray" id="wf-tray" hidden>
+      <div class="wf-tray-head">
+        <h3>Pulled results <span class="pill small" id="wf-tray-count">0</span></h3>
+        <button class="sm" id="wf-tray-clear">Clear</button>
+      </div>
+      <div class="wf-tray-list" id="wf-tray-list"></div>
+    </div>
+  </section>
 </main>
 
 <div id="toast" class="toast">Copied to clipboard</div>
 
-<script src="/static/dashboard.js?v=__BRIDGE_VERSION__" defer></script></body></html>
+<script src="/static/dashboard.js?v=__BRIDGE_VERSION__" defer></script>
+<script src="/static/workflow_canvas.js?v=__BRIDGE_VERSION__" defer></script></body></html>

@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 
-AUTH_VERSION = "6.1.0"
+AUTH_VERSION = "6.5.0"
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "bridge_state"
 
 #: The demo credential that ships inside `ArenaBridge.lua` so an unconfigured

@@ -1412,7 +1412,7 @@ class TestV5OpsPlatform(unittest.TestCase):
     def test_ops_report_and_public_health_shape(self):
         status, health = self._req("/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(health["version"], "6.1.0")
+        self.assertEqual(health["version"], "6.5.0")
         self.assertIn("tunnel", health)
         self.assertIn("agents", health)
         status, ops = self._req("/api/ops", token=self.admin_token)
@@ -2643,7 +2643,10 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         # Dashboard/API self-test route includes the registered-tool matrix.
         if not nested_suite_reason():
             self_test_req = urllib.request.Request(f"{self.base_url}/api/self-test", headers={"X-Arena-Token": self.token})
-            with urllib.request.urlopen(self_test_req, timeout=90) as self_test_resp:
+            # v6.5: the self-test also runs the sibling suites that carry the web
+            # and mesh tools (they cannot run inside the Studio mock), so the call
+            # legitimately takes ~2 minutes.
+            with urllib.request.urlopen(self_test_req, timeout=300) as self_test_resp:
                 self_test_api = json.loads(self_test_resp.read().decode("utf-8"))
             self.assertTrue(self_test_api["ok"], msg=self_test_api["humanTable"])
             self.assertEqual(len(self_test_api["toolMatrix"]), len(TOOL_SPECS))
@@ -2689,7 +2692,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         done = self.call_tool("agent_bus", {"action": "task_complete", "taskId": task["id"], "agentId": reg["id"], "result": "ok"})
         self.assertEqual(done["status"], "done")
         ops = self.call_tool("bridge_ops", {"action": "status"})
-        self.assertEqual(ops["version"], "6.1.0")
+        self.assertEqual(ops["version"], "6.5.0")
         self.assertIn("tunnel", ops)
         metrics = self.call_tool("bridge_ops", {"action": "metrics"})
         self.assertIn("counters", metrics)
@@ -2708,7 +2711,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         peers = self.call_tool("list_studios")
         self.assertGreaterEqual(peers["onlineCount"], 1)
         ping = self.call_tool("ping_studio")
-        self.assertEqual(ping["pluginVersion"], "6.1.0")
+        self.assertEqual(ping["pluginVersion"], "6.5.0")
 
         # 2. Survey, Inspect, Search, Properties, Compare
         survey = self.call_tool("survey_place", {"includeSource": True})
@@ -3217,10 +3220,10 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
 
         plg_res = self.call_tool("manage_plugin_and_playtest", {"action": "status"})
         self.assertTrue(plg_res["ok"])
-        self.assertEqual(plg_res["bundledPluginVersion"], "6.1.0")
+        self.assertEqual(plg_res["bundledPluginVersion"], "6.5.0")
         self.assertTrue(plg_res["allPeersUpToDate"])
         self.assertIsNotNone(plg_res["livePluginTelemetry"])
-        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "6.1.0")
+        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "6.5.0")
 
         net_res = self.call_tool("audit_network_security", {
             "scripts": [{
@@ -3469,6 +3472,28 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         tmpl_res = self.call_tool("install_template", {"template": "full_stud_ui_suite"})
         self.assertEqual(len(tmpl_res["installedModules"]), 5)
         self.assertEqual(len(tmpl_res["installedScripts"]), 2)
+
+    def test_02b_workflow_canvas_tools_end_to_end(self):
+        """The canvas tools are bridge-only, so they run here without a Studio peer:
+        read the board, read the scorecard, push one task, then render the brief."""
+        board = self.call_tool("workflow_board", {"action": "board"})
+        self.assertEqual(board["schema"], "arena-workflow/1")
+        self.assertIn("lanes", board)
+        self.assertEqual(board["version"], "6.5.0")
+
+        pushed = self.call_tool("workflow_board", {
+            "action": "push_task", "title": "E2E canvas task", "priority": "high",
+            "actor": "e2e-suite",
+        })
+        self.assertEqual(pushed["action"], "push_task")
+        self.assertIn("task-" + pushed["task"]["id"], [n["id"] for n in
+                                                       self.call_tool("workflow_board", {"action": "board"})["nodes"]])
+
+        scores = self.call_tool("workflow_board", {"action": "scorecard"})
+        self.assertIn("agents", scores)
+        brief = self.call_tool("workflow_brief", {"format": "markdown", "title": "E2E brief"})
+        self.assertIn("# E2E brief", brief["markdown"])
+        self.assertIn("E2E canvas task", brief["markdown"])
 
     def test_03_mcp_stdio_ndjson_and_lsp_framing_plus_readonly_mode(self):
         env = dict(os.environ)
@@ -4203,7 +4228,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
             self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
             card = json.loads(raw)
-            self.assertEqual(card["serverInfo"]["version"], "6.1.0")
+            self.assertEqual(card["serverInfo"]["version"], "6.5.0")
             self.assertIn("2026-07-28", card["supportedVersions"])
             self.assertTrue(card["authentication"]["required"])
             self.assertTrue(card["endpoints"]["streamableHttp"].endswith("/mcp"))
@@ -4420,7 +4445,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_card, 200)
         card_body = json.loads(json.loads(raw_card)["result"]["contents"][0]["text"])
-        self.assertEqual(card_body["serverInfo"]["version"], "6.1.0")
+        self.assertEqual(card_body["serverInfo"]["version"], "6.5.0")
 
         # Malformed =?base64?...?= sentinel -> 400 + -32020
         st_bad_b64, raw_bad_b64, _ = self._raw_http(
@@ -4609,7 +4634,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         mgr_probe = TunnelManager(port=self.port, public_url=self.base_url, state_dir=state_dir)
         good_probe = mgr_probe.probe()
         self.assertTrue(good_probe["ok"])
-        self.assertEqual(good_probe["bridgeVersion"], "6.1.0")
+        self.assertEqual(good_probe["bridgeVersion"], "6.5.0")
 
     def test_setup_token_chmod_http_mcp_config_and_operator_scripts(self):
         import setup as bridge_setup
@@ -4810,7 +4835,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_dl, 200)
         self.assertIn("ArenaBridge.lua", hdrs_dl.get("Content-Disposition", ""))
-        self.assertIn('local PLUGIN_VERSION = "6.1.0"', raw_dl)
+        self.assertIn('local PLUGIN_VERSION = "6.5.0"', raw_dl)
         self.assertIn("ArenaBridgeDashboardV6", raw_dl)
         # v6.1.0 (P0-S2): the owner token must not appear anywhere in the download.
         self.assertNotIn(self.token, raw_dl)
@@ -4850,7 +4875,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertEqual(st_ps, 200)
         ps = json.loads(raw_ps)
         self.assertTrue(ps["ok"])
-        self.assertEqual(ps["bundledPluginVersion"], "6.1.0")
+        self.assertEqual(ps["bundledPluginVersion"], "6.5.0")
         self.assertGreaterEqual(ps["outdatedPeerCount"], 1)
         self.assertTrue(ps["playtestState"]["playtestActive"])
 
@@ -5364,6 +5389,7 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("/api/audit", "GET", None),
         ("/api/audit?verify=1", "GET", None),
         ("/api/bus", "GET", None),
+        ("/api/workflow", "GET", None),
         ("/api/chat", "GET", None),
         ("/api/confirmations", "GET", None),
         ("/api/events?once=1", "GET", None),
@@ -5660,6 +5686,9 @@ class TestV61SecurityHardening(unittest.TestCase):
             (neg / "static" / "dashboard.js").write_text(vulnerable, encoding="utf-8")
             shutil.copy(HERE / "static" / "index.html", neg / "static" / "index.html")
             shutil.copy(HERE / "static" / "dashboard.css", neg / "static" / "dashboard.css")
+            # v6.5: the canvas is a second script on the page; the harness refuses to
+            # load without it, so the negative control has to carry it too.
+            shutil.copy(HERE / "static" / "workflow_canvas.js", neg / "static" / "workflow_canvas.js")
             shutil.copy(HERE / "tools" / "dashboard_harness.js", neg / "tools" / "dashboard_harness.js")
             bad = subprocess.run([node, str(neg / "tools" / "dashboard_harness.js"), "--json"],
                                  capture_output=True, text=True, timeout=120, cwd=str(neg))
@@ -7873,7 +7902,7 @@ class TestV61BridgePolicyReport(unittest.TestCase):
         self.assertEqual(r["surface"]["mcpResources"], len(RESOURCES))
         self.assertEqual(r["surface"]["mcpResourceTemplates"], len(RESOURCE_TEMPLATES))
         self.assertEqual(r["surface"]["mcpPrompts"], len(PROMPTS))
-        self.assertEqual(r["version"], "6.1.0")
+        self.assertEqual(r["version"], "6.5.0")
         self.assertEqual(r["network"]["maxBodyBytes"], 32 * 1024 * 1024)
 
     def test_risks_are_ordered_worst_first_and_every_one_carries_a_fix(self):
@@ -8583,7 +8612,8 @@ class TestV61DashboardU1U3(unittest.TestCase):
         # The two guards that decide whether a shortcut is a feature or a defect.
         self.assertIn("isTypingTarget(ev.target)", js)
         self.assertIn("ev.ctrlKey || ev.metaKey || ev.altKey", js)
-        self.assertIn("const CHORD_TARGETS = { o: 'ops' }", js)
+        self.assertIn("const CHORD_TARGETS = { o: 'ops', w: 'workflow' }", js)
+        self.assertIn("`g` then `w` opens the Workflow canvas", js)
         self.assertIn("key === '/'", js)
         self.assertIn("=== 'r'", js)
         # Documented where an operator will look, and honest about the search field

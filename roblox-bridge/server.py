@@ -67,11 +67,12 @@ from mcp_core import (
 )
 from auth_core import PLACEHOLDER_TOKEN, ROLE_RANK, TokenStore, path_scope
 from bus_core import AgentBus
+import workflow_core
 from telemetry import Telemetry
 from tunnel_manager import TunnelManager
 import webtools
 
-VERSION = "6.1.0"
+VERSION = "6.5.0"
 PEER_ONLINE_WINDOW = 5.0  # play DataModel peers are transient; do not route work to stale peers
 DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB ceiling for .rbxlx / batch image uploads
 HERE = Path(__file__).resolve().parent
@@ -1734,6 +1735,8 @@ class BridgeState:
                                           body.get("level") or "info")
         if op == "bus":
             return self.bus.handle(body)
+        if op == "workflow":
+            return self.workflow_action(body)
         if op == "fleet":
             return self.fleet_action(body)
         if op == "broadcast":
@@ -2008,6 +2011,14 @@ class BridgeState:
                 "mcpPrompts": len(PROMPTS),
             },
         }
+
+    def workflow_snapshot(self, **kwargs) -> dict:
+        """The canvas model: agents, tasks, edges, lanes and KPIs, read-only."""
+        return workflow_core.build_board(self.bus, **kwargs)
+
+    def workflow_action(self, body: dict) -> dict:
+        """Push/pull/review over the workflow board. Every write goes through the bus."""
+        return workflow_core.handle(self.bus, body)
 
     def ops_report(self) -> dict:
         health = self.direct_dispatch("health", {})
@@ -3021,6 +3032,19 @@ def make_http_handler(state: BridgeState):
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
 
+            if path == "/api/workflow":
+                if not self._require(qs, "read"):
+                    return
+                try:
+                    return self._send(200, state.workflow_snapshot(
+                        include_done=(qs.get("includeDone") or ["1"])[0] not in ("0", "false", "no"),
+                        limit=self._int_qs(qs, "limit", 200, 1, 500),
+                        lane=(qs.get("lane") or [None])[0],
+                        status=(qs.get("status") or [None])[0],
+                    ))
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+
             if path == "/api/chat":
                 if not self._require(qs, "read", allow_loopback=True):
                     return
@@ -3576,6 +3600,25 @@ def make_http_handler(state: BridgeState):
                 state.telemetry.metrics.inc("bridge_bus_actions_total", 1, {"action": action})
                 return self._send(200, result)
 
+            if path == "/api/workflow":
+                read_only_action = workflow_core.is_read_only(body)
+                ctx = self._require(qs, "read" if read_only_action else "write")
+                if not ctx:
+                    return
+                if state.read_only and not read_only_action:
+                    return self._send(403, {"error": "Blocked by Read-Only Inspector mode"})
+                action = (body.get("action") or "board").lower()
+                try:
+                    result = state.workflow_action(body)
+                except KeyError as exc:
+                    return self._send(404, {"error": str(exc)})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+                state.telemetry.metrics.inc("bridge_workflow_actions_total", 1, {"action": action})
+                if not read_only_action:
+                    state.telemetry.audit.append(f"workflow.{action}", actor=ctx["label"], outcome="ok")
+                return self._send(200, result)
+
             if path == "/api/studios":
                 action = (body.get("action") or "list").lower()
                 ctx = self._require(qs, "read" if action in ("list", "status") else "write")
@@ -3771,6 +3814,7 @@ STATIC_ASSETS = {
     "index.html": ("text/html; charset=utf-8", True),
     "dashboard.css": ("text/css; charset=utf-8", True),
     "dashboard.js": ("application/javascript; charset=utf-8", True),
+    "workflow_canvas.js": ("application/javascript; charset=utf-8", True),
 }
 
 

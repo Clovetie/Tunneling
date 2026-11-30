@@ -70,6 +70,19 @@ function makeElement(tag) {
     removeAttribute(k) { delete attrs[k]; },
     appendChild(child) { this.children.push(child); return child; },
     removeChild(child) { this.children = this.children.filter(c => c !== child); return child; },
+    /* Modern DOM helpers the v6.5 workflow canvas uses to rebuild a subtree in
+       one shot. A stub that only knows appendChild would make replaceChildren
+       look like a no-op and hide exactly the kind of stale-node bug it prevents. */
+    replaceChildren(...kids) {
+      this.children = kids.filter(k => k != null);
+      return this.children[0] || null;
+    },
+    replaceChild(next, prev) {
+      const i = this.children.indexOf(prev);
+      if (i >= 0) this.children[i] = next;
+      return prev;
+    },
+    contains(node) { return node === this || this.children.indexOf(node) !== -1; },
     querySelectorAll() { return []; },
     querySelector() { return null; },
     closest() { return null; },
@@ -104,6 +117,9 @@ const document = {
     return this._els.get(id);
   },
   createElement: makeElement,
+  createElementNS: (ns, tag) => makeElement(tag),
+  createDocumentFragment: () => makeElement('#fragment'),
+  readyState: 'complete',
   querySelectorAll: () => [],
   querySelector: () => null,
   addEventListener(type) { (listeners[type] = listeners[type] || []).push(true); },
@@ -135,6 +151,9 @@ const sandbox = {
   EventSource: function () { this.close = () => {}; },
   Image: function () { return makeElement('img'); },
   performance: { now: () => 0 },
+  // `new Option(text, value)` is how the canvas fills its agent pickers.
+  Option: function (text, value) { const o = makeElement('option'); o.textContent = text; o.value = value; return o; },
+  CSS: { escape: (v) => String(v).replace(/["\\]/g, '\\$&') },
 };
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
@@ -226,6 +245,15 @@ function check(name, fn) {
 function assert(cond, msg) { if (!cond) throw new Error(msg || 'assertion failed'); }
 
 const { sandbox: ctx, bootstrap } = loadDashboard();
+
+// The workflow canvas is a second classic script on the same page, loaded after
+// dashboard.js. Evaluate it in the same realm so its `window.WorkflowCanvas`
+// export is reachable, exactly as the browser would see it.
+(function loadWorkflowCanvas() {
+  const file = path.join(STATIC, 'workflow_canvas.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: 'workflow_canvas.js' });
+  if (!ctx.WorkflowCanvas) throw new Error('workflow_canvas.js did not export window.WorkflowCanvas');
+}());
 /* The U1 risk-row check needs the same inline-handler scan the markup check uses,
    applied to generated markup instead of a file. */
 function handlersIn(html) { return inlineHandlersIn(html); }
@@ -569,9 +597,13 @@ check('U3: shortcuts never fire while typing or with a modifier held', () => {
   assert(prevented === 1, `slash did not preventDefault the browser's quick-find (prevented=${prevented})`);
   assert(/no search field/i.test(el('toast').textContent), el('toast').textContent);
   assert(ctx.CHORD_TARGETS.o === 'ops', 'g+o must open the Ops tab');
-  assert(Object.keys(ctx.CHORD_TARGETS).length === 1,
+  assert(ctx.CHORD_TARGETS.w === 'workflow', 'g+w must open the Workflow canvas');
+  assert(Object.keys(ctx.CHORD_TARGETS).length === 2,
     'an unbound chord was added without documenting it in the tips tab');
-  return '5 guard cases inert, / prevents quick-find and toasts, g+o bound to ops';
+  const tipsSrc = fs.readFileSync(path.join(STATIC, 'dashboard.js'), 'utf8');
+  assert(/`g` then `w` opens the Workflow canvas/.test(tipsSrc),
+    'the tips tab does not mention the g+w chord');
+  return '5 guard cases inert, / prevents quick-find and toasts, g+o → ops, g+w → workflow';
 });
 
 check('the page keeps its token out of URLs', () => {
@@ -583,6 +615,134 @@ check('the page keeps its token out of URLs', () => {
   assert(src.includes('?ticket='), 'EventSource must use the one-shot ticket');
   assert(!/new EventSource\([^)]*getToken\(\)/.test(src), 'EventSource is still given the raw token');
   return 'EventSource uses /api/sse-ticket + ?ticket=';
+});
+
+// ---------------------------------------------------------------------------
+// v6.5 workflow canvas: the model is pure, so it is checked directly.
+// ---------------------------------------------------------------------------
+const wf = ctx.WorkflowCanvas;
+
+function wfFixture() {
+  return {
+    schema: 'arena-workflow/1',
+    laneOrder: ['queued', 'active', 'blocked', 'review', 'done'],
+    counts: { agents: 2, agentsOnline: 2, agentsBusy: 1, queued: 1, active: 1, review: 1, done: 0, open: 2 },
+    nodes: [
+      { id: 'agent-a1', kind: 'agent', agentId: 'agent-a1', name: 'Builder', role: 'builder',
+        status: 'online', online: true, busy: true, openTasks: 2, inboxUnread: 0, ageSeconds: 2 },
+      { id: 'agent-a2', kind: 'agent', agentId: 'agent-a2', name: 'QA', role: 'qa',
+        status: 'idle', online: true, busy: false, openTasks: 0, inboxUnread: 1, ageSeconds: 5 },
+      { id: 'task-t1', kind: 'task', taskId: 'task-t1', title: 'Build the HUD', status: 'in_progress',
+        lane: 'active', priority: 'high', assignee: 'agent-a1', assigneeId: 'agent-a1',
+        assigneeName: 'Builder', createdBy: 'operator', ageSeconds: 120, tags: ['ui'],
+        blockedBy: [], artifacts: [], needsReview: false, resultPreview: '' },
+      { id: 'task-t2', kind: 'task', taskId: 'task-t2', title: 'Verify the HUD', status: 'todo',
+        lane: 'queued', priority: 'normal', assignee: 'agent-a2', assigneeId: 'agent-a2',
+        assigneeName: 'QA', createdBy: 'operator', ageSeconds: 90, tags: [],
+        blockedBy: ['task-t1'], artifacts: [], needsReview: false, resultPreview: '' },
+      { id: 'task-t3', kind: 'task', taskId: 'task-t3', title: 'Ship the HUD', status: 'done',
+        lane: 'review', priority: 'low', assignee: 'agent-a1', assigneeId: 'agent-a1',
+        assigneeName: 'Builder', createdBy: 'operator', ageSeconds: 30, tags: [],
+        blockedBy: [], artifacts: ['StarterGui.HUD'], needsReview: true, resultPreview: 'built' },
+    ],
+    edges: [
+      { id: 'assigned:task-t1', kind: 'assigned', from: 'agent-a1', to: 'task-t1' },
+      { id: 'assigned:task-t2', kind: 'assigned', from: 'agent-a2', to: 'task-t2' },
+      { id: 'depends:task-t2:task-t1', kind: 'depends_on', from: 'task-t1', to: 'task-t2' },
+      { id: 'dangling', kind: 'assigned', from: 'agent-ghost', to: 'task-t1' },
+    ],
+  };
+}
+
+check('the workflow canvas exports a versioned, pure layout model', () => {
+  assert(wf, 'window.WorkflowCanvas is missing');
+  assert(wf.VERSION === '6.5.0', `canvas version is ${wf.VERSION}`);
+  assert(typeof wf.layout === 'function' && typeof wf.esc === 'function', 'layout/esc must be exported');
+  const a = wf.layout(wfFixture());
+  const b = wf.layout(wfFixture());
+  assert(JSON.stringify(a.cards.map(c => [c.id, c.x, c.y])) ===
+         JSON.stringify(b.cards.map(c => [c.id, c.x, c.y])), 'layout is not deterministic');
+  assert(a.cards.length === 5, `expected 5 cards, got ${a.cards.length}`);
+  return `5 cards, ${a.edges.length} edges, ${a.width}×${a.height}`;
+});
+
+check('workflow layout separates agents from lanes and keeps edges honest', () => {
+  const model = wf.layout(wfFixture());
+  const agents = model.cards.filter(c => c.node.kind === 'agent');
+  const tasks = model.cards.filter(c => c.node.kind === 'task');
+  assert(agents.length === 2 && tasks.length === 3, 'fixture did not produce 2 agents + 3 tasks');
+  const agentRight = Math.max(...agents.map(c => c.x + c.w));
+  for (const t of tasks) {
+    assert(t.x > agentRight, `task ${t.id} overlaps the agent column (${t.x} <= ${agentRight})`);
+  }
+  const laneX = {};
+  tasks.forEach(t => { laneX[t.node.lane] = t.x; });
+  const laneOrder = ['queued', 'active', 'review'];
+  for (let i = 1; i < laneOrder.length; i += 1) {
+    assert(laneX[laneOrder[i - 1]] < laneX[laneOrder[i]],
+      `lane columns are out of order: ${laneOrder[i - 1]}=${laneX[laneOrder[i - 1]]}, ${laneOrder[i]}=${laneX[laneOrder[i]]}`);
+  }
+  assert(model.edges.length === 3, `a dangling edge survived layout: ${model.edges.map(e => e.id)}`);
+  assert(model.laneHeads.length === 5, 'every lane needs a header, even when empty');
+  return '3 real edges, dangling edge dropped, columns ordered queued < active < review';
+});
+
+check('workflow layout honours dragged positions and filters', () => {
+  const manual = new Map([['task-t3', { x: 1234, y: 56 }]]);
+  const model = wf.layout(wfFixture(), manual);
+  const moved = model.cards.find(c => c.id === 'task-t3');
+  assert(moved.x === 1234 && moved.y === 56, `manual position ignored: ${moved.x},${moved.y}`);
+  wf.state.lane = 'review';
+  const filtered = wf.layout(wfFixture());
+  wf.state.lane = '';
+  assert(filtered.cards.filter(c => c.node.kind === 'task').length === 1,
+    'lane filter did not reduce the board to the review lane');
+  assert(filtered.cards.filter(c => c.node.kind === 'agent').length === 2,
+    'lane filter must never hide the agents');
+  return 'drag override honoured, lane filter keeps agents';
+});
+
+check('workflow escaping and text handling are inert', () => {
+  const evil = '<img src=x onerror="alert(1)">\'&';
+  const out = wf.esc(evil);
+  // The text "onerror=" surviving is fine — it is inert once `<` is encoded.
+  // What matters is that no raw tag survives.
+  assert(!/<img/i.test(out) && !/</.test(out), `esc left live markup: ${out}`);
+  assert(out.indexOf('&lt;img') === 0, out);
+  assert(wf.esc(null) === '' && wf.esc(0) === '0', 'esc must stringify null and numbers predictably');
+  assert(wf.ageLabel(5) === '5s' && wf.ageLabel(120) === '2m' && wf.ageLabel(7200) === '2h', 'age labels drifted');
+  const src = stripComments(fs.readFileSync(path.join(STATIC, 'workflow_canvas.js'), 'utf8'));
+  assert(!/\.innerHTML\s*=/.test(src), 'the canvas assigns innerHTML; build nodes instead');
+  assert(!/insertAdjacentHTML|document\.write|eval\(/.test(src), 'the canvas uses an HTML/eval sink');
+  assert(!/[?&]token=/.test(src), 'the canvas put a token in a URL');
+  assert(/textContent/.test(src), 'the canvas should render text through textContent');
+  return 'esc, age labels, no HTML sinks, no token in URLs';
+});
+
+check('the workflow canvas is wired into the dashboard shell', () => {
+  const html = fs.readFileSync(path.join(STATIC, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(STATIC, 'dashboard.css'), 'utf8');
+  assert(/data-args='\["workflow"\]'/.test(html), 'the nav has no Workflow Canvas tab');
+  assert(/id="tab-workflow"/.test(html), 'the workflow pane is missing');
+  assert(/id="wf-canvas"/.test(html) && /id="wf-cards"/.test(html), 'the canvas host is missing');
+  const dash = html.indexOf('/static/dashboard.js');
+  const wfScript = html.indexOf('/static/workflow_canvas.js');
+  assert(dash >= 0 && wfScript > dash, 'workflow_canvas.js must load after dashboard.js');
+  assert(/\.wf-canvas\{/.test(css) && /\.wf-card\{/.test(css), 'the canvas styles are missing');
+  const js = fs.readFileSync(path.join(STATIC, 'dashboard.js'), 'utf8');
+  assert(/WorkflowCanvas\.activate\(name === 'workflow'\)/.test(js),
+    'showTab does not start/stop the canvas polling');
+  assert(html.indexOf('id="tab-workflow"') > html.indexOf('id="tab-plugin"'),
+    'the canvas tab should come after the plugin tab');
+  return 'tab, pane, script order, styles and showTab hook all present';
+});
+
+check('the canvas starts paused and only polls while visible', () => {
+  assert(wf.state.active === false, 'the canvas must not poll before its tab is opened');
+  assert(wf.state.mounted === false, 'the canvas mounted itself before activation');
+  wf.activate(false);
+  assert(wf.state.mounted === false, 'activate(false) must not mount the canvas');
+  return 'lazy mount; polling gated on state.active';
 });
 
 // ---------------------------------------------------------------------------

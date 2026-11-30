@@ -1,6 +1,6 @@
 # v5 Ops Platform — tunnels, multi-agent coordination, telemetry, scoped auth
 
-_Applies to bridge `6.1.0`._
+_Applies to bridge `6.5.0`._
 
 Everything in this document ships in `roblox-bridge/` and is **stdlib-only**
 (no pip installs). It layers on top of the v4 MCP + plugin bridge; nothing in the
@@ -377,6 +377,8 @@ peers' tasks) and the per-task **Claim / Done** buttons that post as
 | `GET /api/audit[?limit=&verify=1]` | read | audit tail / chain verification |
 | `GET /api/bus?action=…` | read | bus reads (stats, agents, inbox, tasks, feed) |
 | `POST /api/bus` | write | register, post, task_* mutations, export |
+| `GET /api/workflow[?lane=&status=&includeDone=&limit=]` | read | workflow canvas snapshot (v6.5) |
+| `POST /api/workflow` | read/write | `board`, `scorecard`, `brief` (read); `push_task`, `push_directive`, `claim`, `assign`, `pull_result`, `review` (write) |
 | `GET /api/tunnel` | read | tunnel status |
 | `POST /api/tunnel` | admin | `start` / `stop` / `restart` |
 | `GET /api/tokens` | admin | list tokens (never returns hashes) |
@@ -391,7 +393,7 @@ peers' tasks) and the per-task **Claim / Done** buttons that post as
 `GET /api/health` stays public (no place data, no secrets) so tunnels and uptime
 monitors can probe it.
 
-### 6.1 `GET /api/policy` — read this before you expose the bridge (v6.1.0, P5-M2)
+### 6.1 `GET /api/policy` — read this before you expose the bridge (v6.1, P5-M2)
 
 ```bash
 curl -sS -H "Authorization: Bearer $BRIDGE_TOKEN" http://127.0.0.1:8077/api/policy | python3 -m json.tool
@@ -469,6 +471,13 @@ rewritten by `python3 -B tools/emit_facts.py` and verified by `--check`._
   `cancelled`; the in-flight Studio job still finishes and its result is dropped.
 * **Fleet tool**: `studio_fleet` (`list`, `set_active`, `clear_active`, `label`,
   `broadcast`) plus the `studio://studios` resource.
+* **v6.5 — workflow canvas** (110 tools): `workflow_board` reads one snapshot of
+  agents/tasks/lanes/edges and drives the push/pull loop (`push_task`,
+  `push_directive`, `claim`, `assign`, `pull_result`, `review`);
+  `workflow_brief` renders the same board as markdown/text/HTML. `GET`/`POST
+  /api/workflow` back the dashboard's tab 9. Task results now carry
+  `pulledAt`/`pulledBy` and a `review` verdict; `changes_requested` reopens the
+  task as `todo`. See `docs/WORKFLOW.md`.
 * Read-scoped tokens see mutating tools as blocked, both in `tools/call` and in
   the returned `isError` payload (`reason: insufficient_scope`).
 
@@ -499,6 +508,7 @@ bridge_state/
 ├── bus.json        # agents, messages, tasks
 ├── fleet.json      # Studio pins & labels (atomic write; a bad file is kept as
 │                   #   fleet.json.corrupt-<ts> and reported as fleetLoadWarning)
+├── reports/        # `workflow_brief write=true` documents (path-confined)
 └── tunnel.json     # last known public URL
 ```
 
@@ -509,7 +519,7 @@ Override with `--state-dir` or `BRIDGE_STATE_DIR`.
 ## 9. Tests
 
 ```bash
-python3 -B roblox-bridge/test_bridge_mcp.py          # 253 tests, ~250 s
+python3 -B roblox-bridge/test_bridge_mcp.py          # 254 tests, ~250 s
 bash roblox-bridge/tools/check_globals.sh roblox-bridge   # undefined Luau globals
 python3 -B tools/verify_licences.py                  # kit asset licence manifest
 python3 roblox-bridge/image_pipeline.py --check      # committed asset manifest
@@ -821,7 +831,7 @@ script produced them.
 
 ## 12. Console troubleshooting
 
-### The Ops tab in v6.1.0: posture panel, transports, shortcuts (P5-U1..U3)
+### The Ops tab in v6.1: posture panel, transports, shortcuts (P5-U1..U3)
 
 **Security Posture is the first card in the Ops tab.** It renders `GET /api/policy` —
 the same `BridgeState.policy_report()` behind `mcp://bridge/policy` and
@@ -1072,7 +1082,7 @@ delete that" is answerable from the hash-chained log alone.
 
 ---
 
-## 14. Security model and review history (v6.1.0)
+## 14. Security model and review history (v6.1)
 
 This section exists so the next audit starts from evidence instead of repeating the last
 one. Everything here is either a default you can read in the source, a finding that was

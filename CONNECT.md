@@ -1,5 +1,18 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
+> **v6.5 note (2026-11-29):** the bridge is now `6.5.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: the **Workflow Canvas** (dashboard tab 9) draws every agent and task the
+> bus knows about — lanes, assignment and dependency edges, drag-to-place cards — and lets the
+> operator **push** work onto an agent and **pull** a finished result back for review, over
+> `GET`/`POST /api/workflow`, the `workflow_board` MCP tool and `workflow_brief` (a markdown,
+> text or HTML standup). Task results now carry `pulledAt`/`pulledBy` and an `approved` /
+> `changes_requested` verdict; "changes requested" reopens the task for its assignee. Also in
+> this release: `generate_mesh` and `image_to_mesh` are part of the surface, and
+> `import_ui_from_web` no longer reads `<pre>` as a paragraph and swallows its siblings.
+> Current surface: **110 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+>
 > **v6.1 note (2026-11-23):** the bridge is now `6.1.0`, and so is the `ArenaBridge.lua`
 > Studio plugin. Security: the confirmation gate now decides in `enqueue_job()`, so REST and MCP
 > agree; `/api/plugin/download` no longer hands out the owner token; every file-shaped tool
