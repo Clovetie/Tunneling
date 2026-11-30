@@ -191,6 +191,8 @@ the peer you actually have.
 
 ## 9. Related
 
+- `image_to_mesh` — when the source is a picture rather than a seed: silhouette
+  reconstruction plus an optional skinned humanoid rig (`docs/IMAGE_TO_MESH.md`).
 - `mesh_capabilities` — probe the peer before trusting `mode:"studio"`.
 - `spawn_kit_mesh` / `spawn_prefab` / `import_rbxmx` — when a shipped mesh already exists.
 - `scatter_props` — clone one generated model across a disk (generate first, scatter second).

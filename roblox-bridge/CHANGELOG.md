@@ -2,6 +2,42 @@
 
 All notable changes for the Roblox Studio bridge are documented here.
 
+## Unreleased — image → mesh → skinned rig
+
+### Added
+- **`image_to_mesh`** (tools 107 → 108). Rebuilds one image as a closed, skinnable Roblox
+  mesh, offline and deterministically:
+  - **mask** — `alpha`, background keying or luma (auto picks alpha when the image has
+    transparency), trimmed to the subject and mirror-symmetrised into an occupancy grid;
+  - **reconstruct** — `shape: auto|limbs|inflate|relief|loft|lathe|extrude`. `limbs`
+    (the default for upright figures) thins the silhouette to a medial axis and sweeps a
+    tapered tube along each branch with rotation-minimising frames; the plate modes puff
+    the silhouette, the revolutions cover vessels and props;
+  - **rig** — `rig: auto` gives an upright figure an 18-bone skinned humanoid skeleton
+    (Root/Hips/Spine/Chest/Neck/Head, arms and legs) with at most three inverse-distance
+    influences per vertex, normalised to 1 and restricted to the nearest bone and its
+    immediate neighbours; wide silhouettes stay static;
+  - **sinks** — files (OBJ + MTL + mask PNG + preview + manifest, no peer needed) or one
+    `execute_luau` job that builds the MeshPart, its bones (`AddBone` with the bind-pose
+    CFrame in mesh-local space), `SetVertexBones`/`SetVertexBoneWeights`, mirrored `Bone`
+    instances and an `AnimationController`/`Animator` — one Ctrl+Z for the whole result.
+    Status is `created_skinned`/`created`/`editable_mesh_unavailable`/`unverified_response`
+    /… exactly as `generate_mesh` reports it.
+- `imagemesh.py` (stdlib only) holds masking, reconstruction, rigging, the mask PNG writer
+  and the Luau builder; `image_to_mesh_tool.py` is the tool body; `test_imagemesh.py`
+  (40 tests) covers masks, closures, determinism, classification, weight invariants,
+  Luau compilation for both rigs, and every file/studio sink and fallback. Docs:
+  `roblox-bridge/docs/IMAGE_TO_MESH.md`. `make image-test` runs it; it is part of
+  `make test`/`test-fast`.
+- **Texturing is explicitly not part of this stage.** Each part gets one material and the
+  image's average colour; the manifest records an eight-colour palette and
+  `texturing.state = "deferred"` so a later UV/texture pass has an input.
+
+### Changed
+- `meshgen.render_preview_png` now tests depth with a larger-is-nearer z-buffer and lights
+  from the camera side. The old convention drew the *far* surface of a thin object and
+  shaded front faces as cavities, which only looked plausible on convex props.
+
 ## Unreleased — procedural mesh generation
 
 ### Added

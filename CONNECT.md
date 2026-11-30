@@ -11,8 +11,9 @@
 > `web_download` run on the bridge host behind an SSRF-guarded, method-gated policy
 > (`docs/WEB.md`); `generate_mesh` generates deterministic prop geometry offline and builds
 > real MeshParts through `EditableMesh` when the connected Studio build supports it
-> (`docs/MESH.md`). The dead NightLoop tree and its two
-> divergent bridge copies are gone. Current surface: **107 MCP tools**, 14 resources, 3 resource
+> (`docs/MESH.md`); `image_to_mesh` rebuilds a picture as a closed mesh with an optional
+> 18-bone skinned humanoid rig (`docs/IMAGE_TO_MESH.md`). The dead NightLoop tree and its two
+> divergent bridge copies are gone. Current surface: **108 MCP tools**, 14 resources, 3 resource
 > templates, 16 prompts, 35 bundled skills (`.claude/skills/`), 35 Luau modules, 27 drop-in
 > systems, 6 UI templates, 36 JSON prefabs (+20 `.rbxmx` models) and 4,320 licensed kit assets.
 > The dated notes below are history, and their counts are the counts of their day.

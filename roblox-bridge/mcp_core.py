@@ -44,6 +44,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import imagemesh
 import meshgen
 from entry_prompts import ENTRY_PROMPTS, NAMES as ENTRY_PROMPT_NAMES, render as render_entry_prompt
 
@@ -2524,6 +2525,71 @@ TOOL_SPECS = [
         "annotations": _ann("Generate a Procedural Prop Mesh", read_only=False, destructive=False, idempotent=True),
     },
     {
+        "name": "image_to_mesh",
+        "description": (
+            "Rebuild a single image as a solid, rigged Roblox mesh, offline and deterministically. "
+            "The image is masked (alpha, background key or luma), trimmed, symmetrised and reduced to "
+            "an occupancy grid; `shape` then reconstructs it: limbs (medial-axis tubes, the default "
+            "for upright figures), inflate/relief (puffed silhouette), loft/lathe (body of revolution) "
+            "or extrude (flat prism). `rig='auto'` gives an upright silhouette an 18-bone skinned "
+            "humanoid skeleton with at most three inverse-distance influences per vertex; wide "
+            "silhouettes stay static. mode='file' writes OBJ + MTL + the mask PNG + a preview + a "
+            "manifest under bridge_state/meshes/ and needs no peer; mode='studio'/'auto' builds a "
+            "MeshPart, its Bone instances and skin weights in one undoable execute_luau job and "
+            "reports 'editable_mesh_unavailable' honestly when that Studio build lacks the API. "
+            "This is silhouette reconstruction, not a neural image-to-3D model: expect a blocky "
+            "likeness, not a Tripo-quality asset. No UVs or textures in this stage - one material "
+            "and the image's average colour; the manifest records the palette for a later pass."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filePath": {"type": "string", "description": "Image on this host (png/jpg/bmp/gif/webp/tga)."},
+                "base64Data": {"type": "string", "description": "Base64 (or data: URL) image bytes."},
+                "imageUrl": {"type": "string", "description": "Public http(s) image URL."},
+                "repoAsset": {"type": "string", "description": "Path under assets/images/ in the kit."},
+                "proceduralPreset": {"type": "string", "description": "Generate the source image from a kit preset instead of uploading one."},
+                "shape": {"type": "string", "enum": list(imagemesh.SHAPES), "default": "auto",
+                          "description": "auto picks limbs for upright figures and inflate otherwise."},
+                "rig": {"type": "string", "enum": list(imagemesh.RIGS), "default": "auto",
+                        "description": "auto = humanoid for upright figures, static otherwise."},
+                "mask": {"type": "string", "enum": list(imagemesh.MASKS), "default": "auto",
+                         "description": "auto = alpha when the image has transparency, else background key."},
+                "threshold": {"type": "number", "default": 0.5, "minimum": 0, "maximum": 1},
+                "tolerance": {"type": "number", "default": 0.12, "minimum": 0, "maximum": 1,
+                              "description": "Background-key colour tolerance."},
+                "height": {"type": "number", "default": 6.0, "minimum": 1, "maximum": 64,
+                           "description": "Longest dimension in studs."},
+                "depth": {"type": "number", "default": 0.6, "minimum": 0.05, "maximum": 2.0,
+                          "description": "Depth as a ratio of the silhouette's median width."},
+                "detail": {"type": "string", "enum": list(imagemesh.DETAILS), "default": "medium"},
+                "maxCells": {"type": "integer", "default": 40, "minimum": 8, "maximum": imagemesh.MAX_CELLS,
+                             "description": "Silhouette grid resolution; higher keeps fingers and props sharper."},
+                "smooth": {"type": "integer", "default": 2, "minimum": 0, "maximum": 3},
+                "mode": {"type": "string", "enum": list(meshgen.MODES), "default": "auto",
+                         "description": "auto = Studio when a writable peer exists, else file; studio = require a peer; file = never touch Studio."},
+                "parent": {"type": "string", "default": "Workspace.ArenaMeshes"},
+                "name": {"type": "string", "description": "Model name; defaults to ImageMesh_<image stem>."},
+                "position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+                             "default": [0, 0, 0]},
+                "rotationY": {"type": "number", "default": 0},
+                "collisionFidelity": {"type": "string", "enum": list(meshgen.COLLISION_FIDELITIES), "default": "Default"},
+                "renderFidelity": {"type": "string", "enum": list(meshgen.RENDER_FIDELITIES), "default": "Automatic"},
+                "anchored": {"type": "boolean", "default": True},
+                "canCollide": {"type": "boolean", "default": True},
+                "castShadow": {"type": "boolean", "default": True},
+                "replaceExisting": {"type": "boolean", "default": True},
+                "saveFiles": {"type": "boolean", "default": True},
+                "width": {"type": "integer", "default": 512, "minimum": 64, "maximum": 1280,
+                          "description": "Preview width in pixels."},
+                "heightPixels": {"type": "integer", "default": 512, "minimum": 64, "maximum": 1280,
+                                 "description": "Preview height in pixels."},
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Rebuild an Image as a Rigged Mesh", read_only=False, destructive=False, idempotent=True),
+    },
+    {
         "name": "mesh_capabilities",
         "description": "Probe runtime MeshPart and EditableMesh API availability in the connected Studio peer. Reports Studio version, API presence, an in-memory creation attempt, and the raw result; it never assumes EditableMesh support from a version number alone.",
         "inputSchema": {"type": "object", "properties": {"peerId": PEER_PROP}},
@@ -3624,8 +3690,8 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     # read-only Inspector token may use the default method only.
     "web_fetch",
     "kitbash_mesh_prop", "build_combat_hitbox", "configure_camera_rig", "generate_sfx_soundbank",
-    # `generate_mesh` writes a MeshPart in studio mode and only files in file mode.
-    "generate_mesh",
+    # `generate_mesh`/`image_to_mesh` write a MeshPart in studio mode and only files in file mode.
+    "generate_mesh", "image_to_mesh",
     # v6.1.0 (P5-M1) deliberately adds none of the three new tools. This set exists for
     # tools that are annotated as writers but have genuinely read-only *modes*, which a
     # read-only Inspector token may therefore use. `audit_kit_integrity` and
@@ -3728,7 +3794,7 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "de_slop_audit" and not args.get("autoFix"):
         return True
-    if name == "generate_mesh" and str(args.get("mode") or "auto").strip().lower() == "file":
+    if name in ("generate_mesh", "image_to_mesh") and str(args.get("mode") or "auto").strip().lower() == "file":
         return True
     if name == "spawn_kit_mesh" and not args.get("spawnInStudio"):
         return True
@@ -5007,6 +5073,9 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
     if name == "generate_mesh":
         return generate_mesh_helper(client=client, args=args, peer_id=peer_id)
+    if name == "image_to_mesh":
+        from image_to_mesh_tool import image_to_mesh_helper
+        return image_to_mesh_helper(client=client, args=args, peer_id=peer_id)
     if name == "mesh_capabilities":
         return _unwrap_job(client.submit_job("mesh_capabilities", {}, wait=25.0, dm="edit", peer_id=peer_id))
 

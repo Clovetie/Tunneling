@@ -189,8 +189,10 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `build_biome`, `build_skybox`, `scatter_props`, `edit_terrain`.
 - Meshes: `generate_mesh` (deterministic props from a seed — rock, crystal, tree,
   crate, arch… — previewed offline and built as MeshParts via EditableMesh),
-  `mesh_capabilities` (does this Studio build support that API?), `spawn_kit_mesh`,
-  `kitbash_mesh_prop`.
+  `image_to_mesh` (rebuild a picture as a closed mesh, optionally with an 18-bone
+  skinned humanoid rig — silhouette reconstruction, not a neural image-to-3D model,
+  and no texturing yet), `mesh_capabilities` (does this Studio build support that
+  API?), `spawn_kit_mesh`, `kitbash_mesh_prop`.
 - Generators: `generate_dungeon_layout`, `build_gameplay_mechanic`,
   `build_combat_hitbox`, `build_cutscene_sequence`.
 - Audits: `audit_asset_references`, `audit_localization`, `audit_onboarding_plan`,

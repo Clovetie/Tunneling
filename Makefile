@@ -8,7 +8,7 @@ BRIDGE := roblox-bridge
 
 .DEFAULT_GOAL := help
 
-.PHONY: help test test-fast test-unit sandbox-test sandbox web-test prompt-test mesh-test lint verify docs-check facts luau kit harness secrets ci
+.PHONY: help test test-fast test-unit sandbox-test sandbox web-test prompt-test mesh-test image-test lint verify docs-check facts luau kit harness secrets ci
 
 help:	## print these targets
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -19,13 +19,15 @@ test:	## full regression suite + sandbox/relay + web + entry-prompt tests, ~225 
 	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
 	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
 	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
+	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
 
-test-fast:	## every test, minus the two nested self-test suite runs, ~80 s
+test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --fast
 	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
 	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
 	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
 	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
+	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
 
 test-unit:	## offline classes only: no port is bound, 63 tests in ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --unit
@@ -41,7 +43,9 @@ prompt-test:	## the six entry briefs: rendering, live state, chat contract, ~0.2
 
 mesh-test:	## procedural mesh generation: geometry, OBJ, PNG, Luau, sinks, ~4 s
 	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
-	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
+
+image-test:	## image -> silhouette -> mesh -> skinned rig -> Luau, ~28 s
+	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
 
 sandbox:	## run a virtual Studio sandbox in the foreground (no Roblox install)
 	cd $(BRIDGE) && $(PYTHON) -B sandbox_up.py

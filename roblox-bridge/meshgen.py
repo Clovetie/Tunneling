@@ -854,9 +854,11 @@ def render_preview_png(groups, width=512, height=384, azimuth=-38.0, elevation=2
         row = bytes(int(top[k] + (bottom[k] - top[k]) * t) for k in range(3))
         canvas[y * w * 3:(y + 1) * w * 3] = row * w
 
-    depth = [float("inf")] * (w * h)
-    key = _normalize((-0.42, 0.62, -0.66))
-    fill = _normalize((0.58, 0.12, -0.40))
+    # Camera looks down -Z, so a *larger* z is nearer. The key light sits behind the
+    # viewer's shoulder (+Z), otherwise every front face renders as a dark cavity.
+    depth = [float("-inf")] * (w * h)
+    key = _normalize((-0.42, 0.62, 0.66))
+    fill = _normalize((0.58, 0.12, 0.40))
     for pts, color, normal in tris:
         screen = [((w / 2.0 + (p[0] - cx) * scale),
                    (h / 2.0 - (p[1] - cy) * scale),
@@ -893,7 +895,7 @@ def render_preview_png(groups, width=512, height=384, azimuth=-38.0, elevation=2
                     continue
                 z = w0 * screen[0][2] + w1 * screen[1][2] + w2 * screen[2][2]
                 index = base + px
-                if z < depth[index]:
+                if z > depth[index]:
                     depth[index] = z
                     canvas[index * 3:index * 3 + 3] = rgb
 
