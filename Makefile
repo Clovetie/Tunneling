@@ -1,0 +1,83 @@
+# Local commands, identical to the strings CI runs (P4-D6.2). `make ci` is the whole
+# gate. Nothing here needs a Studio peer or a network service; `lint` needs ruff, a
+# lint-time dependency (tools/check_lint.sh prints the install command and exits 2
+# rather than passing silently when it is missing).
+
+PYTHON ?= python3
+BRIDGE := roblox-bridge
+
+.DEFAULT_GOAL := help
+
+.PHONY: help test test-fast test-unit sandbox-test sandbox web-test prompt-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness secrets ci
+
+help:	## print these targets
+	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
+
+test:	## full regression suite + sandbox/relay + web + entry-prompt tests, ~225 s (what CI runs)
+	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py
+	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
+	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
+	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
+	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
+	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
+	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
+
+test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
+	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --fast
+	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
+	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
+	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
+	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
+	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
+	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
+
+test-unit:	## offline classes only: no port is bound, 63 tests in ~2 s
+	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --unit
+
+sandbox-test:	## virtual Studio launcher + GitHub relay tests only, ~6 s
+	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
+
+web-test:	## web tools only: policy, SSRF guards, redirects, downloads, ~2 s
+	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
+
+prompt-test:	## the six entry briefs: rendering, live state, chat contract, ~0.2 s
+	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
+
+mesh-test:	## procedural mesh generation: geometry, OBJ, PNG, Luau, sinks, ~4 s
+	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
+
+image-test:	## image -> silhouette -> mesh -> skinned rig -> Luau, ~28 s
+	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
+
+workflow-test:	## workflow canvas: board model, push/pull/review, brief, HTTP, MCP, ~2 s
+	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
+
+sandbox:	## run a virtual Studio sandbox in the foreground (no Roblox install)
+	cd $(BRIDGE) && $(PYTHON) -B sandbox_up.py
+
+lint:	## ruff, plus the blind-except ratchet
+	bash tools/check_lint.sh
+
+verify:	## kit asset licence manifest
+	$(PYTHON) -B tools/verify_licences.py
+
+docs-check:	## docs/FACTS.md and every doc claim agree with the tree
+	$(PYTHON) -B tools/emit_facts.py --check
+
+facts:	## regenerate docs/FACTS.md
+	$(PYTHON) -B tools/emit_facts.py
+
+luau:	## undefined-global scan over the bridge and the kit's Luau
+	bash $(BRIDGE)/tools/check_globals.sh $(BRIDGE)
+	bash $(BRIDGE)/tools/check_globals.sh roblox-kit
+
+kit:	## committed asset manifest matches the tree (writes nothing)
+	$(PYTHON) $(BRIDGE)/image_pipeline.py --check
+
+harness:	## dashboard XSS/CSP contract (needs node)
+	node $(BRIDGE)/tools/dashboard_harness.js
+
+secrets:	## nothing credential-shaped is tracked
+	bash tools/check_secrets.sh
+
+ci: luau lint verify kit docs-check harness secrets test	## every gate, in CI order

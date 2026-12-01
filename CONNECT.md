@@ -1,9 +1,40 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
+> **v6.5 note (2026-11-29):** the bridge is now `6.5.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: the **Workflow Canvas** (dashboard tab 9) draws every agent and task the
+> bus knows about — lanes, assignment and dependency edges, drag-to-place cards — and lets the
+> operator **push** work onto an agent and **pull** a finished result back for review, over
+> `GET`/`POST /api/workflow`, the `workflow_board` MCP tool and `workflow_brief` (a markdown,
+> text or HTML standup). Task results now carry `pulledAt`/`pulledBy` and an `approved` /
+> `changes_requested` verdict; "changes requested" reopens the task for its assignee. Also in
+> this release: `generate_mesh` and `image_to_mesh` are part of the surface, and
+> `import_ui_from_web` no longer reads `<pre>` as a paragraph and swallows its siblings.
+> Current surface: **110 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+>
+> **v6.1 note (2026-11-23):** the bridge is now `6.1.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. Security: the confirmation gate now decides in `enqueue_job()`, so REST and MCP
+> agree; `/api/plugin/download` no longer hands out the owner token; every file-shaped tool
+> argument is confined to the repo or an import root; the dashboard moved out of Python into
+> `static/` with a real CSP. Reliability: peer crash loops are capped, `fleet.json` is written
+> atomically and quarantined when unreadable, chunked and oversized bodies are refused instead of
+> silently becoming empty, and snapshot restore reports per-script results. Tooling: `bash
+> tools/check_lint.sh` (ruff plus a blind-except ratchet). Web: `web_fetch` / `web_search` /
+> `web_download` run on the bridge host behind an SSRF-guarded, method-gated policy
+> (`docs/WEB.md`); `generate_mesh` generates deterministic prop geometry offline and builds
+> real MeshParts through `EditableMesh` when the connected Studio build supports it
+> (`docs/MESH.md`); `image_to_mesh` rebuilds a picture as a closed mesh with an optional
+> 18-bone skinned humanoid rig (`docs/IMAGE_TO_MESH.md`). The dead NightLoop tree and its two
+> divergent bridge copies are gone. Current surface: **108 MCP tools**, 14 resources, 3 resource
+> templates, 16 prompts, 35 bundled skills (`.claude/skills/`), 35 Luau modules, 27 drop-in
+> systems, 6 UI templates, 36 JSON prefabs (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+> The dated notes below are history, and their counts are the counts of their day.
+>
 > **v6.0 note (2026-11-13):** the bridge and `ArenaBridge.lua` Studio plugin are now `6.0.0`: adds the in-Studio
 > `ArenaBridgeDashboardV6` `DockWidgetPluginGui` panel, bulletproof playtest closing (`EndTest` + `LeaveTest` fallback,
 > `__ArenaTestRunner_*` cleanup, dual `edit`+`server` stop routing, and `/api/poll?goodbye=1` instant ghost-peer
-> eviction), **95 MCP tools** (including `import_ui_from_web` for importing UI from the Web & Dashboard,
+> eviction), **103 MCP tools** (including `import_ui_from_web` for importing UI from the Web & Dashboard,
 > `de_slop_audit` for eliminating `—` em-dashes and text dumps, `spawn_kit_mesh` for 3D Mesh Priority over blocky
 > primitives, `build_vfx_emitter` for `:Emit(n)` particle bursts, and `operator_chat` for Direct Operator ↔ Agent
 > Live Chat push-injected into every tool call), 16 bundled skills (`.claude/skills/`), 29 Luau modules (`VFXManager`),
@@ -41,13 +72,19 @@ to bottom, before touching anything connection-related. **Do not re-derive any
 of this** — every fact below was paid for with real debugging time and, where
 marked, verified against Roblox's official documentation.
 
-Credentials live in `SESSION.md` (repo root). They never live here.
+Credentials live in `roblox-bridge/bridge.token` on the operator's machine
+(mode 0600, gitignored). They never live in a tracked file — not here, and not
+in a session journal: the old root `SESSION.md` was deleted in v6.1.0 because a
+tracked file describing live credentials is a leak waiting to happen. Rotate with
+`python setup.py --rotate`.
 
 ---
 
 ## 0. The 30-second version
 
-1. Get `BRIDGE_URL` + `TOK` from `SESSION.md`.
+1. Get `BRIDGE_URL` from the operator (or `bridge_state/tunnel.json` /
+   `GET /api/state` for the last known URL) and `TOK` from
+   `roblox-bridge/bridge.token`.
 2. One call: `curl -s -m 15 "$BRIDGE_URL/api/state?token=$TOK"`
 3. Branch on the result:
    - **200, `studio_connected: true`** → connected. Work.
@@ -58,8 +95,7 @@ Credentials live in `SESSION.md` (repo root). They never live here.
      the tunnel (§5). **Do not fight it. Switch to HANDS MODE (§4).**
      Spend no more than ~5 minutes re-verifying this.
    - **TLS works but 404 / 502 / timeout** → the tunnel is dead (§6). Ask the
-     user to re-run `python setup.py --tunnel` and paste the new URL; update
-     `SESSION.md`.
+     user to re-run `python setup.py --tunnel` and paste the new URL.
    - **`{"error":"unauthorized"}`** → wrong token. The user's
      `roblox-bridge/bridge.token` is canonical.
 4. In HANDS MODE the user runs `.\ab.ps1 <command>` on their own PC — the
@@ -143,7 +179,7 @@ Server endpoints (all take `?token=*** the token):
 | `POST /api/jobs` | enqueue `{type, payload, note, wait}`; **blocks up to `wait` s (max 120)** and returns the job. Success: read `.result` — for `run_luau` the returned value is `.result.returned` (a string; if your Luau returns JSON, `jq` it). Failure: `.error`. |
 | `GET /api/jobs/<id>` · `GET /api/jobs` | job detail / history |
 
-Job types (full payloads in `nightloop/AGENTS.md`):
+Job types (full payloads in `roblox-bridge/docs/OPS.md`):
 `ping` · `run_luau` · `read_script` · `read_scripts` · `write_script` ·
 `build` · `delete` · `inspect` · `set_properties` · `selection` · `survey` ·
 `console`.
@@ -226,8 +262,8 @@ BRIDGE_TOKEN or put a bridge.token file next to ab.ps1.`
 ```
 
 Expect: `health` → `ok: true`, `studio_connected: true`; `ping` → `[ok]` with
-place/placeId/studio and (plugin v2) `"pluginVersion": "2.0"`; baseline → the
-JSON in `jobs/baseline_survey.lua`'s header (diff it against `nightloop/src`).
+place/placeId/studio and `pluginVersion` matching `roblox-bridge/ArenaBridge.lua`;
+baseline → `drift_and_sync {mode:'check'}` against the local package folder.
 
 ---
 
@@ -259,6 +295,30 @@ JSON in `jobs/baseline_survey.lua`'s header (diff it against `nightloop/src`).
 
 ---
 
+## 5.1 Working without the user's PC — virtual Studio and the GitHub relay
+
+Two shipped tools answer "how does a restricted agent do real work?" at different
+layers. Long form: `roblox-bridge/docs/SANDBOX.md`.
+
+**Virtual Studio (`python3 roblox-bridge/sandbox_up.py`).** Starts the bridge on
+loopback with a private token and attaches mock Studio peers. Full MCP surface, job
+queue, agent bus and audit chain; no Roblox install, no tunnel, no egress. The
+peers are a harness — `run_luau` returns a canned success and executes nothing —
+so use it to prove the agent loop and the plumbing, never as gameplay truth.
+
+**GitHub relay (`python3 roblox-bridge/gh_relay.py`).** For egress allowlists that
+cannot reach a tunnel but can reach GitHub. The job queue is files on an orphan
+Git branch: `submit` from the restricted side, `work` on a machine where the bridge
+is reachable, `result` to read the answer. `git push` is the lock — one claimer
+wins, the loser re-syncs. Expect seconds of latency, no streaming, and treat jobs
+as idempotent because a dead worker's lease expires and the job is retried.
+
+Both are opt-in and do not change the trust model: the sandbox still refuses a
+non-loopback bind without `--allow-exposed`, and relay payloads are plaintext on a
+branch that is as readable as its repository. Keep credentials out of them.
+
+---
+
 ## 6. Tunnel lifecycle
 
 - Quick tunnels (`cloudflared tunnel --url http://localhost:8077`) **die on
@@ -270,8 +330,7 @@ JSON in `jobs/baseline_survey.lua`'s header (diff it against `nightloop/src`).
   cd <their real roblox-bridge path>
   python setup.py --tunnel
   ```
-  Then paste the new `https://<words>.trycloudflare.com` URL to the agent →
-  update `SESSION.md`.
+  Then paste the new `https://<words>.trycloudflare.com` URL to the agent.
 - **Always give real paths.** A placeholder `cd path\to\roblox-bridge` was
   literally typed once.
 - `winget install cloudflared` does not update an already-open shell's PATH —
@@ -286,8 +345,8 @@ JSON in `jobs/baseline_survey.lua`'s header (diff it against `nightloop/src`).
 Install: `python setup.py --install-only` — re-bakes URL+token from
 `bridge.token` and installs to `%LOCALAPPDATA%\Roblox\Plugins\ArenaBridge.lua`
 (full `python setup.py --tunnel` does the same plus starts server+tunnel).
-Keep `roblox-bridge/ArenaBridge.lua` and `nightloop/bridge/ArenaBridge.lua`
-**in sync** (they were identical; diff before pushing).
+`roblox-bridge/ArenaBridge.lua` is the only copy of the plugin — the
+NightLoop bridge mirror is gone (v6.1.0), so there is nothing left to drift.
 
 **Token trap (bitten 2026-10-08):** `setup.py` run in a folder that has **no
 `bridge.token`** silently generates a *fresh* token, writes it there, and
@@ -330,22 +389,22 @@ Behaviour notes:
 
 ## 8. First five minutes — checklist for a new agent
 
-1. Read `SESSION.md` → this file → `nightloop/AGENTS.md` (workflow + traps).
+1. Read this file → `roblox-bridge/docs/OPS.md` → `AGENTS.md` (workflow + traps).
 2. `curl -s -m 15 "$BRIDGE_URL/api/state?token=$TOK"` → branch per §0.
 3. HANDS MODE: run the verification triad with the user (§4), get output.
-4. Baseline: compare `jobs/baseline_survey.lua` output against
-   `nightloop/src` — drift is the first thing to fix.
+4. Baseline: `drift_and_sync {mode:'check', localDir:'roblox-kit/modules',
+   studioRoot:'ServerScriptService.GameSystems'}` — drift is the first thing to fix.
 5. Every push follows the AGENTS.md workflow: write → `tools/luau-compile
    --binary` → `tools/check_globals.sh` → push → verify with `run_luau`
    returning JSON. Run `bash tools/fix-perms.sh` before the toolchain
-   (workspace snapshots drop the exec bits). **Toolchain gotcha (verified
-   2026-10-07):** the checked-in `luau-compile`/`luau-analyze` binaries
-   predate Luau's bitwise operators — `~`, `|`, `&` fail local compilation
-   (they work fine in Studio). Avoid bitwise ops in jobs (table-based XOR
-   pattern: `jobs/drift_audit.lua`) or refresh the binaries from a machine
-   with internet (GitHub release assets redirect to
-   `objects.githubusercontent.com`, which is not on the sandbox egress
-   allowlist).
+   (workspace snapshots drop the exec bits). **Toolchain gotcha (updated
+   2026-12-01):** the bundled `luau-compile`/`luau-analyze` are official
+   Luau 0.744, rebuilt from the tagged source that day (the prebuilt
+   `luau-ubuntu.zip` release asset redirects off the sandbox egress
+   allowlist). Open-source Luau — through at least 0.748 — still has no
+   bitwise operator tokens in its lexer, so `~`, `|`, `&` fail local
+   compilation (they work fine in Studio). Keep avoiding bitwise ops in
+   jobs (table-based XOR pattern: `jobs/drift_audit.lua`).
 6. **Studio's Luau rounds large multiplies through double — decompose 32-bit
    hashes in jobs.** `(h * 16777619) % 2^32` with `h < 2^32` gives products
    ~3.6e16..7.2e16 (> 2^53): Studio rounds them to the nearest double before
@@ -358,9 +417,10 @@ Behaviour notes:
    `h = (h * 147 + h * 256 + (h % 256) * 16777216) % 4294967296` (intermediates
    < 2^41, exact in double). Rule of thumb: in any job, keep multiply products
    < 2^53.
-7. After work: update `SESSION.md` state; if the session is done, the user
-   rotates the token (`python setup.py --rotate`) and stops the local server
-   (or tunnel, if one is ever back).
+7. After work: if the session is done, the user rotates the token
+   (`python setup.py --rotate`) and stops the local server (or tunnel, if one is
+   ever back). Nothing in the repo records session state — `bridge_state/` is
+   gitignored runtime state, and the audit log is the record of what happened.
 
 ---
 
@@ -368,14 +428,12 @@ Behaviour notes:
 
 | path | what |
 |---|---|
-| `SESSION.md` (root) | live credentials + session state. **Tracked in this repo** (contrary to its own old header) — rotate the token when the session ends. |
 | `CONNECT.md` (root) | this file. |
-| `roblox-bridge/` | the user's working bridge dir: `server.py`, `setup.py`, `arena_studio.py`, `ArenaBridge.lua` (canonical), `ab.ps1` (HANDS MODE helper), `bridge.token`, `tools/` (luau binaries + `check_globals.sh` + `fix-perms.sh`). |
-| `roblox-bridge/tools/.selftest` | — (scratch, deleted after use) |
-| `nightloop/bridge/` | export-repo copy of the bridge (`ArenaBridge.lua`, `server.py`, `setup.py`, `arena_studio.py`, `ab.ps1`) — keep in sync with `roblox-bridge/`. |
-| `nightloop/src/` | the NightLoop game package (Rojo tree in `default.project.json` → `ServerScriptService.NightLoop` + `StarterPlayerScripts`). |
-| `jobs/` | paste-ready Luau jobs for HANDS MODE (`baseline_survey.lua` …). |
-| `nightloop/AGENTS.md` | workflow, traps, dead ends, security, entity status. |
+| `roblox-bridge/` | the bridge: `server.py`, `mcp_core.py`, `setup.py`, `arena_studio.py`, `ArenaBridge.lua` (the one canonical plugin), `ab.ps1` (HANDS MODE helper), `bridge.token`, `static/` (dashboard), `docs/OPS.md`, `tools/` (luau binaries + `check_globals.sh` + `fix-perms.sh` + `dashboard_harness.js`). |
+| `roblox-bridge/bridge_state/` | gitignored runtime state: `tokens.json`, `audit.jsonl`, `bus.json`, `fleet.json`, `tunnel.json`. |
+| `roblox-kit/` | the asset/module kit the bridge serves (`modules/`, `systems/`, `prefabs/`, `assets/` + `assets/asset-lock.json`). |
+| `jobs/` | paste-ready operator jobs for HANDS MODE (`live_acceptance.py`, `drill_studio_kill.py`, `measure_tunnel_latency.py`). |
+| `AGENTS.md` | workflow, traps, dead ends, security. |
 
 One-time HANDS MODE setup the user pastes into their `roblox-bridge` terminal
 (the agent should only have to ask for this once per machine):
@@ -425,9 +483,9 @@ mkdir jobs -ErrorAction SilentlyContinue
 
 ## 11. Historical v3.0 Upgrade Snapshot — Full MCP Server + Multi-DataModel Routing + Zero-Drift Sync (2026-10-23)
 
-> Historical v3.0 notes below describe that earlier state. The current v4.0.0 work is in `roblox-bridge/`; the `nightloop/bridge/` mirror was not synchronized as part of this upgrade.
+> Historical v3.0 notes below describe that earlier state. Everything current lives in `roblox-bridge/`; the NightLoop tree and its bridge mirror were deleted in v6.1.0.
 
-At that time, `roblox-bridge/` and `nightloop/bridge/` were upgraded identically to **v3.0** (`PLUGIN_VERSION = "3.0"`, `SERVER_VERSION = "3.0.0"`, zero external pip dependencies):
+At that time, `roblox-bridge/` (and the mirror that no longer exists) was upgraded to **v3.0** (`PLUGIN_VERSION = "3.0"`, `SERVER_VERSION = "3.0.0"`, zero external pip dependencies):
 
 ### What was added & fixed in v3.0
 

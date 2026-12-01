@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-test_bridge_mcp.py — Comprehensive automated test suite for the v6.0.0
+test_bridge_mcp.py — Comprehensive automated test suite for the v6.1.0
 Arena <-> Roblox Studio Bridge, CLI, and MCP Server (stdio + Streamable HTTP).
 
 Tests:
@@ -22,11 +22,12 @@ Tests:
      - Attributes & Tags (`manage_attributes`, `manage_tags`)
      - World (`manage_selection`, `manage_camera`, `undo_redo` real tree rollback!, `edit_terrain`,
        `insert_asset` script-stripping protection)
-     - Drift, Package Sync & Snapshots (`drift_and_sync` push/check/pull on real `nightloop/src`, `manage_snapshots` restore)
+     - Drift, Package Sync & Snapshots (`drift_and_sync` push/check/pull on a real Luau package folder, `manage_snapshots` restore)
   7. Read-Only Inspector mode server-side enforcement (both MCP tools/call AND REST `/api/jobs`)
   8. CLI (`arena_studio.py`) end-to-end execution including UTF-8 non-ASCII characters (`—`, `·`)
 """
 
+import hashlib
 import json
 import os
 import re
@@ -57,14 +58,46 @@ def record_tool_metric(name: str, elapsed: float, passed: bool = True):
 
 sys.path.insert(0, str(HERE))
 
-from mcp_core import BridgeClient, TOOL_SPECS, execute_tool, fnv1a_32, fnv1a_hex, run_luau_check  # noqa: E402
+from mcp_core import (  # noqa: E402
+    KIT_INTEGRITY_FALLBACK, PEER_FALLBACK, POLICY_FALLBACK, PROMPTS, RESOURCES,
+    RESOURCE_TEMPLATES, BridgeClient, MCPDispatcher, TOOL_SPECS, UnsafePathError,
+    apply_skill_helper, audit_kit_integrity_report, execute_tool, fnv1a_32,
+    fnv1a_hex, get_mcp_prompt, read_mcp_resource, run_luau_check,
+    search_skills_helper, skill_references_helper,
+)
 from mock_studio import run_mock_loop  # noqa: E402
 from scene_auditor import audit_3d_hierarchy  # noqa: E402
 from ui_linter import audit_tree_on_viewport, run_multi_viewport_audit  # noqa: E402
 from viewport_renderer import _blit_scaled_rgba, render_scene_png  # noqa: E402
+from image_pipeline import decode_png_rgba  # noqa: E402
+from rbxmx_pipeline import parse_rbxmx_to_tree, serialize_tree_to_rbxmx  # noqa: E402
 from server import BridgeState, create_http_server  # noqa: E402
 import server as bridge_server  # noqa: E402
 import setup as bridge_setup  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Dashboard sources (v6.1.0, P4-D1)
+# ---------------------------------------------------------------------------
+# `dashboard_html()` used to inline ~3,000 lines of HTML/CSS/JS, so a test could
+# assert on the whole page in one string. The dashboard now lives in
+# `roblox-bridge/static/` and the served page only references it, so assertions
+# about behaviour read the three files and assertions about the served document
+# read `dashboard_html()`.
+
+DASHBOARD_SOURCES = ("index.html", "dashboard.css", "dashboard.js")
+
+
+def dashboard_source(name: str) -> str:
+    """One static dashboard file, with the version placeholder substituted."""
+    return (bridge_server.STATIC_DIR / name).read_text(encoding="utf-8").replace(
+        "__BRIDGE_VERSION__", bridge_server.VERSION
+    )
+
+
+def dashboard_bundle() -> str:
+    """All three static sources concatenated, for whole-page assertions."""
+    return "\n".join(dashboard_source(n) for n in DASHBOARD_SOURCES)
 
 
 class TestSkillDiscovery(unittest.TestCase):
@@ -669,11 +702,13 @@ class TestLocalizationAudit(unittest.TestCase):
 
 class TestConnectionDiagnostics(unittest.TestCase):
     def test_registry_only_reports_versions_and_redacts_untrusted_fields(self):
-        from mcp_core import diagnose_connection_helper, is_tool_call_read_only
+        from mcp_core import MCP_SERVER_VERSION, diagnose_connection_helper, is_tool_call_read_only
         client = mock.Mock()
         client.direct_dispatch = None
         client.read_only = True
-        client.health.return_value = {"ok": True, "version": "6.0.0", "authMode": "scoped", "read_only": False, "queuePaused": True}
+        # Derive the version from the module under test instead of hardcoding it:
+        # a release bump must not turn this into a false "older plugin" failure.
+        client.health.return_value = {"ok": True, "version": MCP_SERVER_VERSION, "authMode": "scoped", "read_only": False, "queuePaused": True}
         client.peers.return_value = {"peers": [
             {"online": True, "dm": "edit", "pluginVersion": "4.1", "peerId": "secret-peer"},
             {"online": True, "dm": "server", "hasClient": True, "pluginVersion": "2.0"},
@@ -693,7 +728,7 @@ class TestConnectionDiagnostics(unittest.TestCase):
         self.assertTrue({"older_plugin_reported", "unknown_plugin_version", "queue_paused"} <= codes)
         self.assertNotIn("secret", json.dumps(result))
         client.submit_job.assert_not_called()
-        client.peers.return_value = {"peers": [{"online": True, "dm": "edit", "pluginVersion": "6.0.0"}]}
+        client.peers.return_value = {"peers": [{"online": True, "dm": "edit", "pluginVersion": MCP_SERVER_VERSION}]}
         self.assertNotIn("older_plugin_reported", [x["code"] for x in diagnose_connection_helper(client)["checks"]])
         client.health.return_value["authMode"] = "open"
         self.assertEqual(diagnose_connection_helper(client)["readAccess"], "open")
@@ -901,7 +936,10 @@ class TestV5OpsPlatform(unittest.TestCase):
         from confirm_gate import ConfirmGate
         a = self.state.tokens.create("same-label", role="write", rate_limit=100, burst=100)
         b = self.state.tokens.create("same-label", role="write", rate_limit=100, burst=100)
-        gate = ConfirmGate(mode="write")
+        # Opted in deliberately: this test isolates *principal binding*, and the
+        # default refusal of client answers would otherwise mask it (that policy
+        # has its own test).
+        gate = ConfirmGate(mode="write", trust_client_answers=True)
         previous = self.state.mcp_dispatcher.gate
         self.state.mcp_dispatcher.gate = gate
         self.addCleanup(setattr, self.state.mcp_dispatcher, "gate", previous)
@@ -962,9 +1000,22 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertEqual(boot["bridgeDir"], "")
             for path in ("/api/agent-guide", "/api/jobs/" + job["id"]):
                 self.assertEqual(request(path, headers)[0], 401, (headers, path))
+        # v6.1.0 (P0-S2): being on loopback is no longer a credential. An
+        # unauthenticated local request still boots (200, so the dashboard can
+        # render its token banner) but gets no token; an admin one does.
         for headers in ({}, {"Origin": self.base, "Sec-Fetch-Site": "same-origin"}):
-            self.assertEqual(request("/api/local-boot", headers)[1]["token"], self.admin_token)
+            code, boot = request("/api/local-boot", headers)
+            self.assertEqual(code, 200)
+            self.assertTrue(boot["local"])
+            self.assertEqual(boot["token"], "")
+            self.assertTrue(boot["tokenWithheld"])
+            # Read-only discovery endpoints keep the loopback convenience (they
+            # carry no credential); the credential itself is what stopped being
+            # handed out.
             self.assertEqual(request("/api/agent-guide", headers)[0], 200)
+            authed = dict(headers, **{"X-Arena-Token": self.admin_token})
+            self.assertEqual(request("/api/local-boot", authed)[1]["token"], self.admin_token)
+            self.assertEqual(request("/api/agent-guide", authed)[0], 200)
 
     def test_kit_assets_cannot_escape_to_sibling_prefix_directory(self):
         from pathlib import Path
@@ -1107,6 +1158,140 @@ class TestV5OpsPlatform(unittest.TestCase):
         self.assertIn("timeout", state.jobs[stuck["id"]]["error"])
         self.assertTrue(stuck_evt.is_set())
 
+    def test_a_peer_crash_loop_is_capped_counted_and_audited(self):
+        """P1-B1: a payload that reliably kills the peer was requeued forever.
+
+        The orphan path incremented `attempts` and never compared it with
+        anything, so a `run_luau` that hard-crashed the place came back on every
+        sweep, each time consuming another peer, and every requeue looked like
+        progress in the queue view. The cap is `max(2, maxRetries + 2)` claims.
+        """
+        state = self.state
+        state.clear_queue()
+        job, evt = state.enqueue_job("run_luau", payload={"code": "while true do end"},
+                                     note="crashy", max_retries=1)
+        peer = state.record_poll({"peer": ["peer-crashy"], "dm": ["edit"], "place": ["p"],
+                                  "placeId": ["1"]})
+        cap = 3  # maxRetries(1) + 2
+        claims = 0
+        requeues = 0
+        result = {}
+        for _ in range(8):
+            # The peer comes back, takes the job, and dies: re-register it (which
+            # is what a reconnecting Studio does), claim, age the claim past the
+            # orphan threshold, then drop it offline and let the reaper look.
+            peer = state.record_poll({"peer": ["peer-crashy"], "dm": ["edit"], "place": ["p"],
+                                      "placeId": ["1"]})
+            claimed = state.poll_for_job(peer, wait_seconds=0.05)
+            if not claimed:
+                break
+            self.assertEqual(claimed["id"], job["id"])
+            claims += 1
+            with state.lock:
+                state.jobs[job["id"]]["claimed"] = time.time() - 60
+                for pid in list(state.peers):
+                    state.peers[pid]["lastPoll"] = 0
+            result = state.reap_jobs()
+            if state.jobs[job["id"]]["status"] == "error":
+                break
+            requeues += result.get("recovered", 0)
+
+        final = state.jobs[job["id"]]
+        self.assertEqual(final["status"], "error", f"the crash loop was not capped: {final}")
+        self.assertIn("peer_crash_loop", final["error"])
+        self.assertIn(str(cap), final["error"], "the message must say what the cap was")
+        self.assertFalse(final["ok"])
+        self.assertEqual(claims, cap, f"expected exactly {cap} peer claims, saw {claims}")
+        self.assertEqual(final["attempts"], cap, "`attempts` must count claims, nothing else")
+        self.assertEqual(final["requeues"], cap - 1, "one fewer recovery than claims")
+        self.assertTrue(evt.is_set(), "a waiter must be woken when the job fails")
+        self.assertEqual(result.get("crashLoops"), 1, result)
+        self.assertIn("job.crash_loop",
+                      [e["action"] for e in state.telemetry.audit.tail(60)["entries"]])
+        kinds = [e["kind"] for e in state.telemetry.events.since(0, 200).get("events") or []]
+        self.assertIn("job.crash_loop", kinds)
+
+        # A job with no retries configured still gets the floor of 2 claims, so a
+        # single flaky peer does not fail work that could have succeeded.
+        state.clear_queue()
+        plain, _ = state.enqueue_job("ping", note="no-retries")
+        for expected_status in ("queued", "error"):
+            peer = state.record_poll({"peer": ["peer-crashy"], "dm": ["edit"], "place": ["p"],
+                                      "placeId": ["1"]})
+            self.assertIsNotNone(state.poll_for_job(peer, wait_seconds=0.05),
+                                 "the floor of 2 claims was not offered")
+            with state.lock:
+                state.jobs[plain["id"]]["claimed"] = time.time() - 60
+                for pid in list(state.peers):
+                    state.peers[pid]["lastPoll"] = 0
+            state.reap_jobs()
+            self.assertEqual(state.jobs[plain["id"]]["status"], expected_status)
+        self.assertEqual(state.jobs[plain["id"]]["attempts"], 2)
+        self.assertIn("peer_crash_loop", state.jobs[plain["id"]]["error"])
+        state.clear_queue()
+
+    def test_fleet_state_survives_a_corrupt_file_and_a_crash_mid_write(self):
+        """P1-B4: `_save_fleet` used `write_text` on the live path, so a crash
+        mid-write left a truncated `fleet.json` that `_load_fleet` swallowed with
+        `except (OSError, ValueError): return` — pins and labels silently reset,
+        no diagnostic anywhere, and the next save overwrote the evidence."""
+        with tempfile.TemporaryDirectory(prefix="arena-v61-fleet-") as tmp:
+            state_dir = Path(tmp)
+
+            def state_with(**kw):
+                st = bridge_server.BridgeState(token="fleet-token", state_dir=state_dir, **kw)
+                self.addCleanup(st._reaper_stop.set)
+                return st
+
+            good = state_with()
+            good.studio_pin = "peer-A"
+            good.peer_labels = {"peer-A": "main place"}
+            good._save_fleet()
+            self.assertEqual(json.loads((state_dir / "fleet.json").read_text(encoding="utf-8")),
+                             {"pinned": "peer-A", "labels": {"peer-A": "main place"}})
+
+            reloaded = state_with()
+            self.assertEqual(reloaded.studio_pin, "peer-A")
+            self.assertEqual(reloaded.peer_labels, {"peer-A": "main place"})
+            self.assertIsNone(reloaded.fleet_load_warning)
+            self.assertIsNone(reloaded.fleet_snapshot()["fleetLoadWarning"])
+
+            # Exactly what a crash mid-write leaves behind.
+            truncated = '{"pinned": "peer-A", "lab'
+            (state_dir / "fleet.json").write_text(truncated, encoding="utf-8")
+            broken = state_with()
+            self.assertIsNone(broken.studio_pin, "defaults are used")
+            self.assertEqual(broken.peer_labels, {})
+            self.assertIn("unreadable", broken.fleet_load_warning or "")
+            self.assertIn("fleet.json", broken.fleet_snapshot()["fleetLoadWarning"] or "")
+            kept = sorted(state_dir.glob("fleet.json.corrupt-*"))
+            self.assertEqual(len(kept), 1, "the corrupt bytes must be kept, not overwritten")
+            self.assertEqual(kept[0].read_text(encoding="utf-8"), truncated)
+            self.assertFalse((state_dir / "fleet.json").exists(),
+                             "the unreadable file is moved aside, so the next save starts clean")
+            kinds = [e["kind"] for e in broken.telemetry.events.since(0, 200).get("events") or []]
+            self.assertIn("fleet.load_failed", kinds)
+
+            # A non-object payload is refused too, rather than half-applied.
+            (state_dir / "fleet.json").write_text("[1, 2, 3]", encoding="utf-8")
+            wrong_shape = state_with()
+            self.assertIn("expected a JSON object", wrong_shape.fleet_load_warning or "")
+            self.assertIsNone(wrong_shape.studio_pin)
+
+            # And the atomic write itself: a stale temp file from an interrupted
+            # save is never mistaken for the live one, and a successful save
+            # leaves no temp file behind.
+            (state_dir / "fleet.json").unlink(missing_ok=True)  # already quarantined above
+            (state_dir / "fleet.json.tmp").write_text("{ partial", encoding="utf-8")
+            after = state_with()
+            self.assertIsNone(after.fleet_load_warning, "a stale .tmp is not the live file")
+            after.studio_pin = "peer-B"
+            after._save_fleet()
+            self.assertEqual(json.loads((state_dir / "fleet.json").read_text(encoding="utf-8"))["pinned"],
+                             "peer-B")
+            self.assertFalse((state_dir / "fleet.json.tmp").exists(),
+                             "os.replace consumed the temp file")
+
     # -- observability ------------------------------------------------------
 
     def test_metrics_events_and_tamper_evident_audit(self):
@@ -1227,7 +1412,7 @@ class TestV5OpsPlatform(unittest.TestCase):
     def test_ops_report_and_public_health_shape(self):
         status, health = self._req("/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(health["version"], "6.0.0")
+        self.assertEqual(health["version"], "6.5.0")
         self.assertIn("tunnel", health)
         self.assertIn("agents", health)
         status, ops = self._req("/api/ops", token=self.admin_token)
@@ -1292,7 +1477,8 @@ class TestV5OpsPlatform(unittest.TestCase):
     def test_mcp_prompts_render_live_bus_state(self):
         from mcp_core import PROMPTS, get_mcp_prompt
         names = [p["name"] for p in PROMPTS]
-        self.assertEqual(len(PROMPTS), 7)
+        # No literal count: `tools/emit_facts.py --check` owns the number in prose, and
+        # TestV61M3Prompts owns the invariant that every advertised prompt renders.
         for name in ("multi_agent_handoff", "bus_standup", "task_triage"):
             self.assertIn(name, names)
 
@@ -1348,23 +1534,29 @@ class TestV5OpsPlatform(unittest.TestCase):
         self.assertEqual(shown["name"], "studio.example.com")
 
     def test_dashboard_ops_tab_is_responsive_and_eventsource_reconnects(self):
-        from server import dashboard_html
+        # v6.1.0 (P4-D1): the page is a shell that references /static/; the
+        # behaviour lives in dashboard.css and dashboard.js.
         html = bridge_server.dashboard_html()
-        self.assertIn("copyMcpConfig", html)
-        self.assertIn("Copy MCP config (tunnel)", html)
-        self.assertIn("@media(max-width:720px)", html)
-        self.assertIn("grid-template-columns:repeat(2,minmax(0,1fr))", html)
-        self.assertIn("Reconnecting (${Math.round(wait/1000)}s)", html)
-        self.assertIn("EV_DELAY * 2", html)
-        self.assertIn("overflow-x:hidden", html)
+        self.assertIn('<link rel="stylesheet" href="/static/dashboard.css?v=', html)
+        self.assertIn('<script src="/static/dashboard.js?v=', html)
+        self.assertNotIn("__BRIDGE_VERSION__", html)
+        # No inline script or handler can survive a `script-src 'self'` CSP, so
+        # none may be emitted: this is what keeps P0-S3 from regressing.
+        self.assertNotRegex(html, r"<script(?![^>]*\bsrc=)")
+        self.assertNotRegex(html, r"\son[a-z]+\s*=")
 
-        script = re.search(r"<script>(.*?)</script>", html, re.S)
-        self.assertIsNotNone(script)
+        bundle = dashboard_bundle()
+        for needle in ("copyMcpConfig", "Copy config: HTTP tunnel", "@media(max-width:720px)",
+                       "grid-template-columns:repeat(2,minmax(0,1fr))",
+                       "Reconnecting (${Math.round(wait/1000)}s)", "EV_DELAY * 2",
+                       "overflow-x:hidden"):
+            self.assertIn(needle, bundle, needle)
+
         node = shutil.which("node")
         if node:
             path = os.path.join(self.tmp, "dashboard.js")
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write(script.group(1))
+                fh.write(dashboard_source("dashboard.js"))
             checked = subprocess.run([node, "--check", path], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
 
@@ -1374,20 +1566,36 @@ class TestV5OpsPlatform(unittest.TestCase):
         script = os.path.join(repo, "jobs", "measure_tunnel_latency.py")
 
         class FakeBridge(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                length = int(self.headers.get("Content-Length") or 0)
-                self.rfile.read(length)
-                if self.headers.get("Authorization") != "Bearer good-token":
-                    body = b'{"error":"unauthorized"}'
-                    self.send_response(401)
-                else:
-                    body = json.dumps({"id": "job-1", "status": "done", "result": {"ok": True}}).encode()
-                    time.sleep(0.005)
-                    self.send_response(200)
+            def _send(self, code, body):
+                self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_GET(self):
+                # The peer pre-flight: an authoritative "one peer here", so the script
+                # measures instead of reporting that there is nothing to time.
+                if self.path.split("?")[0] == "/api/peers":
+                    self._send(200, json.dumps({"peers": [{"peerId": "fake", "online": True}]}).encode())
+                else:
+                    self._send(404, b'{"error":"not found"}')
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length)
+                if self.headers.get("Authorization") != "Bearer good-token":
+                    self._send(401, b'{"error":"unauthorized"}')
+                    return
+                time.sleep(0.005)
+                if self.path.split("?")[0] == "/mcp":
+                    tool = (json.loads(raw).get("params") or {}).get("name")
+                    self._send(200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+                        "content": [{"type": "text", "text": f"{tool}: ok"}],
+                        "isError": False,
+                        "structuredContent": {"ok": True}}}).encode())
+                else:
+                    self._send(200, json.dumps({"id": "job-1", "status": "done", "result": {"ok": True}}).encode())
 
             def log_message(self, *args):
                 pass
@@ -1402,10 +1610,64 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertIn("| Tool |", ok.stdout)
             self.assertIn("ping_studio", ok.stdout)
 
+            # Same script, MCP transport: it must benchmark the /mcp round trip too, not
+            # only POST /api/jobs. (This coverage used to live against a real bridge with
+            # no Studio peer, where the "measurement" was the bridge's own refusal.)
+            mcp = subprocess.run([sys.executable, script, "--url", f"local={base}", "--token", "good-token",
+                                  "--transport", "mcp", "--tools", "get_studio_state",
+                                  "--runs", "2", "--warmup", "0", "--markdown"],
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(mcp.returncode, 0, mcp.stdout + mcp.stderr)
+            self.assertIn("get_studio_state", mcp.stdout)
+            self.assertIn("| Tool |", mcp.stdout)
+
             denied = subprocess.run([sys.executable, script, "--url", f"local={base}", "--token", "nope",
                                      "--runs", "2"], capture_output=True, text=True, timeout=120)
             self.assertEqual(denied.returncode, 2)
             self.assertIn("token rejected", denied.stderr)
+
+            # v6.1.0 (P3-T7): a target that outlives its wait window comes back "queued"
+            # with no error, which used to be recorded as a latency sample - so the tool
+            # printed p50 == --timeout, errors 0, exit 0 for a bridge with nothing
+            # connected. Only a "done" job counts now.
+            class StalledBridge(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    body = json.dumps({"peers": [{"peerId": "ghost", "online": True}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    self.rfile.read(length)
+                    body = json.dumps({"id": "job-9", "status": "queued"}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            stalled = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StalledBridge)
+            threading.Thread(target=stalled.serve_forever, daemon=True).start()
+            stall_base = f"http://127.0.0.1:{stalled.server_address[1]}"
+            try:
+                queued = subprocess.run([sys.executable, script, "--url", f"local={stall_base}",
+                                         "--tools", "ping_studio", "--runs", "1", "--warmup", "0"],
+                                        capture_output=True, text=True, timeout=120)
+                self.assertEqual(queued.returncode, 4, queued.stdout + queued.stderr)
+                self.assertIn("every request failed", queued.stderr)
+                self.assertIn("still queued", queued.stderr + queued.stdout)
+                # ... and nothing on stdout at all: a zero-measurement run used to print
+                # a table anyway, which is what gets pasted into docs/OPS.md as a budget.
+                self.assertEqual(queued.stdout.strip(), "")
+            finally:
+                stalled.shutdown()
+                stalled.server_close()
         finally:
             fake.shutdown()
             fake.server_close()
@@ -1426,6 +1688,20 @@ class TestV5OpsPlatform(unittest.TestCase):
             capture_output=True, text=True, timeout=120)
         self.assertEqual(drill.returncode, 3)
         self.assertIn("no Studio peer", drill.stderr)
+
+        # v6.1.0 (P3-T7): the third surviving operator job, which documents its own exit
+        # codes (0 measured, 2 token rejected, 3 no Studio peer, 4 every request failed).
+        latency = subprocess.run(
+            # One tool, one run, no warm-up and a short per-job wait: with no peer the
+            # script still waits out --timeout (default 60s) per attempt, and 3 tools x
+            # 3 attempts would outlast this test by an order of magnitude.
+            [sys.executable, os.path.join(repo, "jobs", "measure_tunnel_latency.py"),
+             "--url", self.base, "--token", self.admin_token, "--tools", "ping_studio",
+             "--runs", "1", "--warmup", "0", "--timeout", "5"],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(latency.returncode, 3, latency.stdout + latency.stderr)
+        self.assertIn("no Studio peer", latency.stderr)
+        self.assertIn("nothing to time", latency.stderr)
 
     # -- v5.2: maintenance pause, automatic sweeper, ops resources -----------
 
@@ -1470,7 +1746,6 @@ class TestV5OpsPlatform(unittest.TestCase):
         bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": ghost["id"]})
         bus.agents[ghost["id"]]["lastSeen"] = time.time() - 5000
 
-        before = self.state.metrics_snapshot()["counters"]
         swept = self.state.auto_sweep()
         self.assertEqual(swept["tasksReaped"], 1)
         self.assertEqual(bus.tasks[task["id"]]["status"], "todo")
@@ -1505,10 +1780,11 @@ class TestV5OpsPlatform(unittest.TestCase):
     def test_bridge_ops_control_actions_and_ops_resources(self):
         from mcp_core import MCPDispatcher, RESOURCES
         uris = [r["uri"] for r in RESOURCES]
-        self.assertEqual(len(uris), 12)
-        self.assertIn("mcp://server-card.json", uris)
-        self.assertIn("studio://jobs", uris)
-        self.assertIn("studio://handoff", uris)
+        for expected in ("mcp://server-card.json", "studio://jobs", "studio://handoff",
+                         # v6.1.0 (P5-M2): the kit cross-check and the posture report.
+                         "mcp://kit/integrity", "mcp://bridge/policy"):
+            self.assertIn(expected, uris)
+        self.assertEqual(len(uris), len(set(uris)), "a resource URI is registered twice")
 
         dispatcher = MCPDispatcher(self.state.mcp_client)
         paused = dispatcher.handle_payload({
@@ -1810,13 +2086,15 @@ class TestV5OpsPlatform(unittest.TestCase):
         self.assertEqual(tools["result"]["tools"][0]["execution"]["taskSupport"], "optional")
 
     def test_dashboard_fleet_strip_motion_and_health_fields(self):
-        html = self.state.dashboard_html() if hasattr(self.state, "dashboard_html") else None
-        if html is None:
-            from server import dashboard_html
-            html = bridge_server.dashboard_html()
+        # The markup, the styles and the behaviour live in three files now
+        # (P4-D1), so the whole-page assertions read the bundle.
+        html = bridge_server.dashboard_html()
+        for needle in ("fleet-bar", "fleet-chips"):
+            self.assertIn(needle, html)
+        bundle = dashboard_bundle()
         for needle in ("fleet-bar", "fleet-chips", "studio-card", "broadcastPing",
                        "prefers-reduced-motion", "animateValue", "paneIn", "brand"):
-            self.assertIn(needle, html)
+            self.assertIn(needle, bundle, needle)
         status, health = self._req("/api/health")
         self.assertEqual(status, 200)
         self.assertIn("studios", health)
@@ -1831,18 +2109,47 @@ class TestV5OpsPlatform(unittest.TestCase):
         instead of silently keeping stale numbers."""
         html = bridge_server.dashboard_html()
         self.assertIn("auth-banner", html)
-        self.assertIn("saveToken", html)
-        self.assertIn("apiFetch", html)
-        self.assertIn("PAGE_VERSION", html)
         self.assertNotIn("__BRIDGE_VERSION__", html)
-        self.assertIn(f'PAGE_VERSION = "{bridge_server.VERSION}"', html)
+        bundle = dashboard_bundle()
+        self.assertIn("saveToken", bundle)
+        self.assertIn("apiFetch", bundle)
+        self.assertIn("PAGE_VERSION", bundle)
+        self.assertIn(f'PAGE_VERSION = "{bridge_server.VERSION}"', bundle)
 
-        # Loopback: the token is handed out so the page authenticates itself.
+        # P5-U1: the posture panel is part of the *served* document, not only the
+        # static file, so an operator who opens the console sees it with no build
+        # step. Its data comes from /api/policy — which, as this same test shows,
+        # refuses a page opened through a tunnel or LAN address — so the panel has
+        # to degrade to an explicit UNAVAILABLE state instead of keeping numbers
+        # from a report it could not read.
+        self.assertIn('id="policy-banner"', html)
+        self.assertIn('data-act="refreshPolicy"', html)
+        self.assertIn("policyUnavailable", bundle)
+        self.assertIn("nothing below is a measurement", bundle)
+        posture_proxied = urllib.request.Request(
+            self.base + "/api/policy", headers={"CF-Connecting-IP": "203.0.113.9"})
+        with self.assertRaises(urllib.error.HTTPError) as posture_denied:
+            urllib.request.urlopen(posture_proxied, timeout=15)
+        self.assertEqual(posture_denied.exception.code, 401)
+
+        # v6.1.0 (P0-S2): loopback no longer means "here is the owner token".
+        # An unauthenticated page still boots (so it can render the banner) but
+        # gets no credential; an admin caller does.
         req = urllib.request.Request(self.base + "/api/local-boot")
         with urllib.request.urlopen(req, timeout=15) as resp:
             boot = json.loads(resp.read().decode())
         self.assertTrue(boot["local"])
-        self.assertEqual(boot["token"], self.admin_token)
+        self.assertEqual(boot["token"], "")
+        self.assertTrue(boot["tokenRequired"])
+        self.assertTrue(boot["tokenWithheld"])
+        self.assertFalse(boot["authenticated"])
+        admin_req = urllib.request.Request(
+            self.base + "/api/local-boot",
+            headers={"X-Arena-Token": self.admin_token})
+        with urllib.request.urlopen(admin_req, timeout=15) as resp:
+            boot_admin = json.loads(resp.read().decode())
+        self.assertEqual(boot_admin["token"], self.admin_token)
+        self.assertTrue(boot_admin["authenticated"])
 
         # Tunnel / LAN: a forwarded client address is never loopback.
         proxied = urllib.request.Request(self.base + "/api/local-boot",
@@ -1866,13 +2173,39 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertEqual(resp.status, 200)
 
     def test_dashboard_asset_library_and_kit_endpoints(self):
-        html = bridge_server.dashboard_html()
-        self.assertIn("/api/kit/catalog?category=all&format=full", html)
-        self.assertIn("format: 'full'", html)
-        self.assertIn("previewDungeonLayout", html)
-        self.assertIn("runMechanicBuilder", html)
+        bundle = dashboard_bundle()
+        self.assertIn("/api/kit/catalog?category=all&format=full", bundle)
+        self.assertIn("format: 'full'", bundle)
+        self.assertIn("previewDungeonLayout", bundle)
+        self.assertIn("runMechanicBuilder", bundle)
 
-        st_cat, cat = self._req("/api/kit/catalog?category=all&format=full")
+        # v6.1.0 (P0-S6): kit *source* needs `read`; the CC0 *metadata* index the
+        # gallery renders from stays public. `format=full` on a category is a
+        # listing (name/path/bytes), so it is the public half of that split.
+        st_open, open_cat = self._req("/api/kit/catalog?category=all&format=full")
+        self.assertEqual(st_open, 200, "the dashboard gallery must render before it has a token")
+        self.assertGreaterEqual(len(open_cat.get("images") or []), 3700)
+        self.assertGreaterEqual(len(open_cat.get("models") or []), 520)
+        self.assertGreaterEqual(len(open_cat.get("audio") or []), 45)
+        self.assertGreaterEqual(len(open_cat.get("modules") or []), 25)
+        self.assertGreaterEqual(len(open_cat.get("systems") or []), 20)
+        self.assertGreaterEqual(len(open_cat.get("prefabs") or []), 26)
+        self.assertEqual(len(open_cat.get("proceduralPresets") or []), 38)
+        self.assertEqual(len(open_cat.get("audioSynthSpecs") or []), 12)
+        self.assertNotIn("--!strict", json.dumps(open_cat)[:200000],
+                         "a public listing must not carry Luau source")
+
+        # The source half of the split stays behind `read`.
+        st_src, src_body = self._req("/api/kit/catalog?category=modules&item=NetworkGuard")
+        self.assertEqual(st_src, 401)
+        self.assertNotIn("NetworkGuard", json.dumps(src_body))
+        st_item, item = self._req("/api/kit/catalog?category=modules&item=NetworkGuard",
+                                  token=self.admin_token)
+        self.assertEqual(st_item, 200)
+        self.assertGreater(len(item.get("content") or ""), 500)
+
+        st_cat, cat = self._req("/api/kit/catalog?category=all&format=full",
+                                token=self.admin_token)
         self.assertEqual(st_cat, 200)
         self.assertGreaterEqual(len(cat.get("images") or []), 3700)
         self.assertGreaterEqual(len(cat.get("models") or []), 520)
@@ -2154,6 +2487,22 @@ class TestV4RegressionFixtures(unittest.TestCase):
         self.assertTrue(any(x["code"] == "Z_FIGHTING_COPLANAR" for x in audit_3d_hierarchy(overlap)["issues"]))
 
 
+def nested_suite_reason() -> str:
+    """Why the two blocks that re-run this whole suite in a child are being skipped.
+
+    `self_test` (the MCP tool) and `GET /api/self-test` each spawn
+    `python3 -B test_bridge_mcp.py` and wait for it: ~100 s apiece, so ~200 s of the
+    215 s full run is nested suite time. A child skips them so the recursion
+    terminates; `--fast` skips them for the inner loop (P4-D6.3). Both still run in
+    CI, where the full suite is the default. Returns "" when they should run.
+    """
+    if os.environ.get("ARENA_SELF_TEST_CHILD"):
+        return "child of a nested self-test run"
+    if os.environ.get("ARENA_FAST_SUITE"):
+        return "--fast: nested self-test suite skipped"
+    return ""
+
+
 class TestSetupTokenRecovery(unittest.TestCase):
     def test_recovers_token_from_installed_plugin(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2292,24 +2641,43 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
             self.assertIn("readOnlyHint", t["annotations"])
 
         # Dashboard/API self-test route includes the registered-tool matrix.
-        if not os.environ.get("ARENA_SELF_TEST_CHILD"):
+        if not nested_suite_reason():
             self_test_req = urllib.request.Request(f"{self.base_url}/api/self-test", headers={"X-Arena-Token": self.token})
-            with urllib.request.urlopen(self_test_req, timeout=90) as self_test_resp:
+            # v6.5: the self-test also runs the sibling suites that carry the web
+            # and mesh tools (they cannot run inside the Studio mock), so the call
+            # legitimately takes ~2 minutes.
+            with urllib.request.urlopen(self_test_req, timeout=300) as self_test_resp:
                 self_test_api = json.loads(self_test_resp.read().decode("utf-8"))
             self.assertTrue(self_test_api["ok"], msg=self_test_api["humanTable"])
             self.assertEqual(len(self_test_api["toolMatrix"]), len(TOOL_SPECS))
             self.assertTrue(all("durationSec" in row and row["calls"] > 0 for row in self_test_api["toolMatrix"]))
 
-        # JSON-RPC batch call works cleanly
-        st_b, batch_resp, _ = self.mcp_http([
+        # v6.1.0 (P0-S2): a credential in a query string is refused everywhere
+        # except the SSE stream, so `?token=` on /mcp no longer authenticates —
+        # it used to be one of the accepted auth modes and leaked into proxy and
+        # access logs. The batch itself is header-authenticated.
+        batch = [
             {"jsonrpc": "2.0", "id": "b1", "method": "ping"},
             {"jsonrpc": "2.0", "id": "b2", "method": "resources/list"},
             {"jsonrpc": "2.0", "id": "b3", "method": "prompts/list"},
-        ], auth_mode="query")
+        ]
+        with self.assertRaises(urllib.error.HTTPError) as query_auth:
+            self.mcp_http(batch, auth_mode="query")
+        self.assertEqual(query_auth.exception.code, 401)
+
+        # JSON-RPC batch call works cleanly
+        st_b, batch_resp, _ = self.mcp_http(batch)
         self.assertEqual(st_b, 200)
         self.assertEqual(len(batch_resp), 3)
-        self.assertEqual(len(batch_resp[1]["result"]["resources"]), 12)
-        self.assertEqual(len(batch_resp[2]["result"]["prompts"]), 7)
+        # Unpaginated, so the whole catalogue comes back in one call. Compared against
+        # RESOURCES rather than a literal: this asserts the transport, and the literal count
+        # is `tools/emit_facts.py --check`'s job against the docs.
+        listed_uris = [r["uri"] for r in batch_resp[1]["result"]["resources"]]
+        self.assertEqual(len(listed_uris), len(RESOURCES))
+        self.assertEqual(listed_uris, [r["uri"] for r in RESOURCES])
+        self.assertIn("mcp://kit/integrity", listed_uris)
+        self.assertIn("mcp://bridge/policy", listed_uris)
+        self.assertEqual(len(batch_resp[2]["result"]["prompts"]), len(PROMPTS))
 
     def test_02_all_core_studio_tools_end_to_end(self):
         # 0. v5 bridge-level tools (no Studio peer required)
@@ -2324,7 +2692,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         done = self.call_tool("agent_bus", {"action": "task_complete", "taskId": task["id"], "agentId": reg["id"], "result": "ok"})
         self.assertEqual(done["status"], "done")
         ops = self.call_tool("bridge_ops", {"action": "status"})
-        self.assertEqual(ops["version"], "6.0.0")
+        self.assertEqual(ops["version"], "6.5.0")
         self.assertIn("tunnel", ops)
         metrics = self.call_tool("bridge_ops", {"action": "metrics"})
         self.assertIn("counters", metrics)
@@ -2343,7 +2711,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         peers = self.call_tool("list_studios")
         self.assertGreaterEqual(peers["onlineCount"], 1)
         ping = self.call_tool("ping_studio")
-        self.assertEqual(ping["pluginVersion"], "6.0.0")
+        self.assertEqual(ping["pluginVersion"], "6.5.0")
 
         # 2. Survey, Inspect, Search, Properties, Compare
         survey = self.call_tool("survey_place", {"includeSource": True})
@@ -2573,11 +2941,20 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
             self.assertIn("Commands &amp; MCP Config", dash_html)
             self.assertIn("Helpful Tips &amp; Gotchas", dash_html)
 
+        # v6.1.0 (P0-S2): the boot payload is still served to an unauthenticated
+        # local page (so the dashboard can render and ask for a token), but the
+        # owner credential is only disclosed to an admin caller.
         with urllib.request.urlopen(f"{self.base_url}/api/local-boot", timeout=5) as boot_resp:
             boot_data = json.loads(boot_resp.read().decode("utf-8"))
             self.assertTrue(boot_data["local"])
-            self.assertEqual(boot_data["token"], self.token)
+            self.assertEqual(boot_data["token"], "")
+            self.assertTrue(boot_data["tokenWithheld"])
             self.assertEqual(len(boot_data["tools"]), len(TOOL_SPECS))
+        boot_req = urllib.request.Request(
+            f"{self.base_url}/api/local-boot",
+            headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(boot_req, timeout=5) as boot_resp2:
+            self.assertEqual(json.loads(boot_resp2.read().decode("utf-8"))["token"], self.token)
 
         with urllib.request.urlopen(f"{self.base_url}/api/agent-guide", timeout=5) as guide_resp:
             guide_data = json.loads(guide_resp.read().decode("utf-8"))
@@ -2843,10 +3220,10 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
 
         plg_res = self.call_tool("manage_plugin_and_playtest", {"action": "status"})
         self.assertTrue(plg_res["ok"])
-        self.assertEqual(plg_res["bundledPluginVersion"], "6.0.0")
+        self.assertEqual(plg_res["bundledPluginVersion"], "6.5.0")
         self.assertTrue(plg_res["allPeersUpToDate"])
         self.assertIsNotNone(plg_res["livePluginTelemetry"])
-        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "6.0.0")
+        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "6.5.0")
 
         net_res = self.call_tool("audit_network_security", {
             "scripts": [{
@@ -2962,8 +3339,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
             cloud_passed = True
         finally:
             record_tool_metric("open_cloud_action", time.monotonic() - cloud_started, cloud_passed)
-        import os as _os
-        if not _os.environ.get("ARENA_SELF_TEST_CHILD"):
+        if not nested_suite_reason():
             self_test = self.call_tool("self_test", {"includeStudioSmoke": False, "timeout": 120})
             self.assertTrue(self_test["ok"], msg=json.dumps(self_test.get("suite"), indent=2))
             self.assertEqual(len(self_test["toolMatrix"]), len(TOOL_SPECS))
@@ -3000,6 +3376,31 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         scene_fixed = self.call_tool("audit_3d_scene", {"path": "Workspace", "autoFixUnanchored": True, "snapFloating": True})
         self.assertEqual(scene_fixed["errorCount"], 0)
         self.assertGreaterEqual(scene_fixed["autoFixedUnanchored"], 1)
+
+        # P5-M1's three tools, called by name through the instrumented HTTP path: `self_test`
+        # builds its coverage matrix from `call_tool("...")` literals plus recorded metrics,
+        # so a tool exercised only by its own test class counts as untested.
+        kit_audit = self.call_tool("audit_kit_integrity", {})
+        self.assertTrue(kit_audit["ok"], json.dumps(kit_audit["errors"])[:400])
+        self.assertEqual(kit_audit["checked"]["registryRows"], 4320)
+        self.assertEqual(kit_audit["lockDriftTotal"], 0)
+
+        ref_audit = self.call_tool("audit_asset_references", {"path": "Workspace"})
+        self.assertEqual(ref_audit["errors"], [])
+        self.assertTrue(ref_audit["scanned"]["liveTree"])
+        self.assertTrue(ref_audit["scanned"]["liveScripts"])
+        self.assertEqual(ref_audit["scanned"]["root"], "Workspace")
+
+        suite = self.call_tool("run_testez_suite", {
+            "testsDir": "roblox-kit/systems/mechanics/checkpoint-respawn/tests"})
+        self.assertEqual(suite["installed"], 1)
+        self.assertEqual(suite["specs"], ["CheckpointOrder"])
+        self.assertTrue(suite["ok"], json.dumps(suite["session"])[:400])
+        self.assertTrue(suite["containerRemoved"])
+        self.assertEqual(suite["shimGapsTotal"], 0)
+        # It writes into the place and then undoes it: nothing may be left behind.
+        storage = self.call_tool("inspect_instance", {"path": "ServerStorage", "depth": 1})
+        self.assertNotIn("ArenaTestSuites", json.dumps(storage.get("children", [])))
 
         # Full .rbxlx Place XML export + re-import round-trip
         with tempfile.TemporaryDirectory() as rbxlx_tmp:
@@ -3071,6 +3472,28 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         tmpl_res = self.call_tool("install_template", {"template": "full_stud_ui_suite"})
         self.assertEqual(len(tmpl_res["installedModules"]), 5)
         self.assertEqual(len(tmpl_res["installedScripts"]), 2)
+
+    def test_02b_workflow_canvas_tools_end_to_end(self):
+        """The canvas tools are bridge-only, so they run here without a Studio peer:
+        read the board, read the scorecard, push one task, then render the brief."""
+        board = self.call_tool("workflow_board", {"action": "board"})
+        self.assertEqual(board["schema"], "arena-workflow/1")
+        self.assertIn("lanes", board)
+        self.assertEqual(board["version"], "6.5.0")
+
+        pushed = self.call_tool("workflow_board", {
+            "action": "push_task", "title": "E2E canvas task", "priority": "high",
+            "actor": "e2e-suite",
+        })
+        self.assertEqual(pushed["action"], "push_task")
+        self.assertIn("task-" + pushed["task"]["id"], [n["id"] for n in
+                                                       self.call_tool("workflow_board", {"action": "board"})["nodes"]])
+
+        scores = self.call_tool("workflow_board", {"action": "scorecard"})
+        self.assertIn("agents", scores)
+        brief = self.call_tool("workflow_brief", {"format": "markdown", "title": "E2E brief"})
+        self.assertIn("# E2E brief", brief["markdown"])
+        self.assertIn("E2E canvas task", brief["markdown"])
 
     def test_03_mcp_stdio_ndjson_and_lsp_framing_plus_readonly_mode(self):
         env = dict(os.environ)
@@ -3233,6 +3656,14 @@ class TestV54ConfirmationGate(unittest.TestCase):
                 break
             threading.Event().wait(0.05)
         cls.dispatcher = cls.state.mcp_dispatcher
+        # v6.1.0 (P0-S1): a client's own `inputResponses` no longer satisfies the
+        # gate unless the operator opts in — the elicitation capability arrives in
+        # per-request `_meta` that the caller writes, so accepting it by default
+        # let an agent approve its own destructive call. This class tests the
+        # in-band MRTR mechanism itself, so it opts in. The default (refuse) and
+        # the reason the caller sees are pinned by
+        # TestV61SecurityHardening.test_a_client_cannot_answer_its_own_confirmation.
+        cls.state.confirm_gate.trust_client_answers = True
         cls.modern = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
         cls.caps = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                     "io.modelcontextprotocol/clientCapabilities": {
@@ -3383,8 +3814,18 @@ class TestV54ConfirmationGate(unittest.TestCase):
         state = self.dispatcher.gate.parse_state(res["requestState"])
         self.assertEqual(state["aud"], "tools/call")
         self.assertAlmostEqual(state["exp"], state["iat"] + 120, places=0)
+        # Tamper with the tag's FIRST character, not its last two. `requestState` is
+        # `<body>.<tag>` with an unpadded base64url tag over a 16-byte HMAC, so the final
+        # two characters jointly encode one byte: rewriting them as "aa" reproduced the
+        # original digest for roughly 1 tag in 273 (any tag ending "aQ"), which made this
+        # assertion pass for nothing on those runs. The first character owns the top six
+        # bits of byte 0, so flipping it always yields a different digest — and the
+        # assertNotEqual keeps the test honest if the encoding ever changes underneath it.
+        body, tag = res["requestState"].rsplit(".", 1)
+        tampered = body + "." + ("A" if tag[0] != "A" else "B") + tag[1:]
+        self.assertNotEqual(tampered, res["requestState"])
         with self.assertRaises(Exception) as ctx:
-            self.dispatcher.gate.parse_state(res["requestState"][:-2] + "aa")
+            self.dispatcher.gate.parse_state(tampered)
         self.assertEqual(ctx.exception.reason, "bad_signature")
 
     def test_an_approval_belongs_to_the_principal_it_was_issued_to(self):
@@ -3787,7 +4228,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
             self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
             card = json.loads(raw)
-            self.assertEqual(card["serverInfo"]["version"], "6.0.0")
+            self.assertEqual(card["serverInfo"]["version"], "6.5.0")
             self.assertIn("2026-07-28", card["supportedVersions"])
             self.assertTrue(card["authentication"]["required"])
             self.assertTrue(card["endpoints"]["streamableHttp"].endswith("/mcp"))
@@ -3867,6 +4308,114 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_413, 413)
 
+    def test_chunked_and_expect_100_continue_bodies_are_refused_not_emptied(self):
+        """P1-B5: `_read_body_raw` returned `b""` whenever Content-Length was
+        missing, so a chunked POST reached the routes as `{}` — a confusing 400 on
+        some routes and a *silent no-op* on others. And `Expect: 100-continue` was
+        answered `100` unconditionally, so an oversized body was uploaded in full
+        before the cap rejected it."""
+        def raw_request(head: bytes, body: bytes = b"") -> str:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=15) as sock:
+                sock.sendall(head + body)
+                blobs = []
+                while True:
+                    try:
+                        blob = sock.recv(65536)
+                    except (TimeoutError, OSError):
+                        break
+                    if not blob:
+                        break
+                    blobs.append(blob)
+                return b"".join(blobs).decode("utf-8", "replace")
+
+        auth = f"Authorization: Bearer {self.token}\r\n".encode("ascii")
+
+        # 1. A chunked body is refused with 411 and a message that names it.
+        head = (b"POST /api/jobs HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth +
+                b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n")
+        chunk = b'{"type":"ping","note":"chunked-probe"}'
+        reply = raw_request(head, b"%x\r\n%s\r\n0\r\n\r\n" % (len(chunk), chunk))
+        self.assertIn("411", reply.split("\r\n", 1)[0], reply[:240])
+        self.assertIn("chunked", reply)
+        with self.state.lock:
+            self.assertEqual([j for j in self.state.jobs.values()
+                              if j.get("note") == "chunked-probe"], [],
+                             "a chunked body must never become a silent no-op job")
+
+        # 2. `Expect: 100-continue` over the cap is refused before the body.
+        oversized = json.dumps({"jsonrpc": "2.0", "id": "big", "method": "ping",
+                                "pad": "x" * 9000}).encode("utf-8")
+        head = (b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth +
+                b"Content-Type: application/json\r\nExpect: 100-continue\r\n" +
+                b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(oversized))
+        reply = raw_request(head, oversized)
+        self.assertIn("413", reply.split("\r\n", 1)[0], reply[:240])
+
+        # 3. Under the cap the interim 100 still arrives, then the real answer.
+        payload = json.dumps({"jsonrpc": "2.0", "id": "e100", "method": "ping"}).encode("utf-8")
+        head = (b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth +
+                b"Content-Type: application/json\r\nExpect: 100-continue\r\n" +
+                b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(payload))
+        reply = raw_request(head, payload)
+        self.assertIn("100 Continue", reply.split("\r\n", 1)[0], reply[:240])
+        self.assertIn("HTTP/1.1 200", reply, reply[:300])
+
+        # 4. A malformed Content-Length with Expect is a 400, not a guess.
+        head = (b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth +
+                b"Expect: 100-continue\r\nContent-Length: twelve\r\n"
+                b"Connection: close\r\n\r\n")
+        reply = raw_request(head)
+        self.assertIn("400", reply.split("\r\n", 1)[0], reply[:240])
+
+    def test_concurrent_requests_are_bounded_and_refused_with_503(self):
+        """P1-B5: `ThreadingHTTPServer` spawned a thread per connection with no
+        ceiling. Saturation is now refused immediately instead of growing without
+        bound — and the live server really is the bounded one."""
+        httpd = self.httpd
+        self.assertIsInstance(httpd, bridge_server.BoundedThreadingHTTPServer)
+        self.assertGreaterEqual(httpd.max_concurrent, 4)
+
+        class FakeSocket:
+            """Stands in for an accepted connection: `shutdown_request` closes it."""
+
+            def __init__(self):
+                self.sent = b""
+                self.closed = False
+
+            def sendall(self, blob):
+                self.sent += blob
+
+            def shutdown(self, _how):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        drained = 0
+        try:
+            for _ in range(httpd.max_concurrent):
+                self.assertTrue(httpd._inflight.acquire(blocking=False),
+                                "the permit count does not match max_concurrent")
+                drained += 1
+            sock = FakeSocket()
+            before = httpd.rejected_connections
+            httpd.process_request(sock, ("203.0.113.7", 4242))
+            self.assertEqual(httpd.rejected_connections, before + 1)
+            self.assertIn(b"503 Service Unavailable", sock.sent)
+            self.assertIn(b"Retry-After: 1", sock.sent)
+            self.assertIn(b"concurrent-request limit", sock.sent)
+            self.assertTrue(sock.closed, "a refused connection must be closed, not left half-open")
+            kinds = [e["kind"] for e in self.state.telemetry.events.since(0, 200).get("events") or []]
+            self.assertIn("http.saturated", kinds)
+        finally:
+            for _ in range(drained):
+                httpd._inflight.release()
+
+        # And with a permit free, a real request is served again.
+        st, _, _ = self._raw_http("/api/health")
+        self.assertEqual(st, 200)
+
     def test_sep2243_base64_headers_stateless_405_and_version_errors(self):
         from mcp_core import decode_mcp_header_value, encode_mcp_header_value
 
@@ -3896,7 +4445,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_card, 200)
         card_body = json.loads(json.loads(raw_card)["result"]["contents"][0]["text"])
-        self.assertEqual(card_body["serverInfo"]["version"], "6.0.0")
+        self.assertEqual(card_body["serverInfo"]["version"], "6.5.0")
 
         # Malformed =?base64?...?= sentinel -> 400 + -32020
         st_bad_b64, raw_bad_b64, _ = self._raw_http(
@@ -4085,7 +4634,148 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         mgr_probe = TunnelManager(port=self.port, public_url=self.base_url, state_dir=state_dir)
         good_probe = mgr_probe.probe()
         self.assertTrue(good_probe["ok"])
-        self.assertEqual(good_probe["bridgeVersion"], "6.0.0")
+        self.assertEqual(good_probe["bridgeVersion"], "6.5.0")
+
+    def test_tunnel_latency_window_url_history_and_jitter(self):
+        from tunnel_manager import TunnelManager, URL_HISTORY_LIMIT, LATENCY_WINDOW
+
+        # Nearest-rank p50/p95 over a rolling window, plus min/avg/max.
+        mgr = TunnelManager(port=self.port, state_dir=self.tmp, probe_on_connect=False)
+        for ms in (30.0, 10.0, 40.0, 20.0, 100.0):
+            mgr._record_latency_unlocked(ms)
+        stats = mgr.status()["health"]["latency"]
+        self.assertEqual(stats["samples"], 5)
+        self.assertEqual(stats["minMs"], 10.0)
+        self.assertEqual(stats["avgMs"], 40.0)
+        self.assertEqual(stats["p50Ms"], 30.0)
+        self.assertEqual(stats["p95Ms"], 100.0)
+        self.assertEqual(stats["maxMs"], 100.0)
+
+        # The window is bounded.
+        for _ in range(LATENCY_WINDOW + 5):
+            mgr._record_latency_unlocked(1.0)
+        self.assertEqual(mgr.status()["health"]["latency"]["samples"], LATENCY_WINDOW)
+
+        # Adopting a new public URL feeds the persisted, capped history.
+        for i in range(URL_HISTORY_LIMIT + 3):
+            mgr._set_url(f"https://quick-{i}.trycloudflare.com")
+        hist = mgr.status()["urlHistory"]
+        self.assertEqual(len(hist), URL_HISTORY_LIMIT)
+        self.assertEqual(hist[-1]["url"], f"https://quick-{URL_HISTORY_LIMIT + 2}.trycloudflare.com")
+        for entry in hist:
+            self.assertEqual(entry["count"], 1)
+            self.assertIn("firstSeen", entry)
+            self.assertIn("lastSeen", entry)
+        mgr.stop()
+
+        # A fresh supervisor recovers the history from tunnel.json.
+        reloaded = TunnelManager(port=self.port, state_dir=self.tmp, probe_on_connect=False)
+        recovered = reloaded.status()["urlHistory"]
+        self.assertEqual(len(recovered), URL_HISTORY_LIMIT)
+        self.assertEqual(recovered[-1]["url"], f"https://quick-{URL_HISTORY_LIMIT + 2}.trycloudflare.com")
+        reloaded.stop()
+
+        # The history action reports the same view plus the health snapshot.
+        view = mgr.handle({"action": "history"})
+        self.assertEqual(view["urlHistory"], mgr.status()["urlHistory"])
+        self.assertIn("health", view)
+        self.assertIn("lastKnownUrl", view)
+        self.assertIn("urlChanges", view)
+
+        # Restart backoff is decorrelated by +/-25% (never exceeding the cap).
+        jittered = TunnelManager(port=self.port, state_dir=self.tmp, max_backoff=30.0,
+                                 probe_on_connect=False)
+        for _ in range(300):
+            value = jittered._jittered_backoff(8.0)
+            self.assertGreaterEqual(value, 6.0)
+            self.assertLessEqual(value, 10.0)
+        self.assertLessEqual(jittered._jittered_backoff(1000.0), 30.0)
+
+    def test_tunnel_named_edge_registration_records_history(self):
+        from tunnel_manager import TunnelManager
+
+        fake = os.path.join(self.tmp, "fake-named-cf")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\n"
+                "import time\n"
+                "print('INF Registered tunnel connection connIndex=0 location=fra protocol=http2', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+        os.chmod(fake, 0o755)
+        token = "eyJhIjoiY2Y4ZjQxY2EiLCJ0IjoiYWJjZGVmIn0="
+        mgr = TunnelManager(port=self.port, binary=fake, flavor="cloudflared",
+                            named_token=token, name="mcp.example.com",
+                            state_dir=self.tmp, probe_on_connect=False)
+        try:
+            mgr.start()
+            deadline = time.time() + 8.0
+            while time.time() < deadline and mgr.status()["state"] != "online":
+                time.sleep(0.1)
+            status = mgr.status()
+            self.assertEqual(status["state"], "online")
+            self.assertEqual(status["publicUrl"], "https://mcp.example.com")
+            hist = status["urlHistory"]
+            self.assertEqual([e["url"] for e in hist], ["https://mcp.example.com"])
+            # Named-tunnel adoption goes through the same persist path as
+            # scraped URLs, so tunnel.json carries the history too.
+            saved = json.loads((Path(self.tmp) / "tunnel.json").read_text(encoding="utf-8"))
+            self.assertEqual([e["url"] for e in saved.get("urlHistory", [])],
+                             ["https://mcp.example.com"])
+        finally:
+            mgr.stop()
+
+    def test_tunnel_named_token_is_redacted_from_logs(self):
+        from tunnel_manager import TunnelManager
+        token = "eyJhIjoiY2Y4ZjQxY2EiLCJ0IjoiYWJjZGVmIn0="
+        mgr = TunnelManager(port=self.port, flavor="cloudflared", named_token=token,
+                            state_dir=self.tmp, probe_on_connect=False)
+        mgr._append_log_unlocked(f"INF registered tunnel connector with token {token}")
+        mgr._append_log_unlocked(f"INF received request to start tunnel {token}")
+        mgr._append_log_unlocked("INF unrelated line, no credentials here")
+        joined = "\n".join(mgr.status()["logTail"])
+        self.assertNotIn(token, joined)
+        self.assertEqual(joined.count("[redacted-token]"), 2)
+        self.assertIn("unrelated line", joined)
+
+    def test_tunnel_probe_version_match_history_over_http_and_readonly_mcp(self):
+        import mcp_core
+        from tunnel_manager import TunnelManager
+
+        mgr = TunnelManager(port=self.port, public_url=self.base_url, state_dir=self.tmp,
+                            probe_on_connect=False)
+        snapshot = mgr.probe()
+        self.assertTrue(snapshot["ok"])
+        self.assertEqual(snapshot["probes"], 1)
+        self.assertTrue(snapshot["versionMatch"])
+        self.assertIsNotNone(snapshot["lastOkAt"])
+        self.assertEqual(snapshot["latency"]["samples"], 1)
+
+        # GET /api/tunnel flows the new fields to dashboards.
+        st, raw, _ = self._raw_http("/api/tunnel",
+                                    headers={"Authorization": f"Bearer {self.read_token}"})
+        self.assertEqual(st, 200)
+        payload = json.loads(raw)
+        self.assertIn("urlHistory", payload)
+        self.assertIn("latency", payload["health"])
+
+        # POST {"action": "history"} needs only the read scope.
+        st_h, raw_h, _ = self._raw_http(
+            "/api/tunnel",
+            method="POST",
+            body=json.dumps({"action": "history"}),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {self.read_token}"},
+        )
+        self.assertEqual(st_h, 200)
+        hist_payload = json.loads(raw_h)
+        self.assertIn("urlHistory", hist_payload)
+        self.assertIn("health", hist_payload)
+
+        # tunnel_history is advertised on bridge_ops and treated as read-only.
+        spec = next(s for s in mcp_core.TOOL_SPECS if s["name"] == "bridge_ops")
+        self.assertIn("tunnel_history", spec["inputSchema"]["properties"]["action"]["enum"])
+        self.assertTrue(mcp_core.is_tool_call_read_only("bridge_ops", {"action": "tunnel_history"}))
 
     def test_setup_token_chmod_http_mcp_config_and_operator_scripts(self):
         import setup as bridge_setup
@@ -4130,7 +4820,11 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         spec.loader.exec_module(drill_mod)
         self.assertEqual(drill_mod.reaped_total(self.base_url, self.token), 3)
 
-        # Verify measure_tunnel_latency.py --transport mcp benchmarks real /mcp calls
+        # Verify measure_tunnel_latency.py refuses to invent a measurement: this bridge has
+        # no Studio peer, and before v6.1.0 the MCP transport still exited 0 with a latency
+        # table, because the bridge's own "no peer" reply was timed as if Studio had
+        # answered. The benchmarking of a *successful* /mcp call is covered against a fake
+        # bridge in TestV5OpsPlatform.test_latency_script_measures_percentiles_and_reports_auth_errors.
         lat_script = HERE.parent / "jobs" / "measure_tunnel_latency.py"
         lat_run = subprocess.run(
             [
@@ -4154,8 +4848,10 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             text=True,
             timeout=30,
         )
-        self.assertEqual(lat_run.returncode, 0, lat_run.stderr)
-        self.assertIn("get_studio_state", lat_run.stdout)
+        self.assertEqual(lat_run.returncode, 3, lat_run.stdout + lat_run.stderr)
+        self.assertIn("no Studio peer", lat_run.stderr)
+        self.assertIn("nothing to time", lat_run.stderr)
+        self.assertNotIn("| Tool |", lat_run.stdout)
 
     def test_viewport_3d_string_properties_zbuffer_and_preview_endpoint(self):
         from image_pipeline import decode_any_to_rgba
@@ -4262,7 +4958,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertTrue(any(iss["code"] == "UNANCHORED_PART" for iss in audit_rep["issues"]))
 
         # 5. Dashboard /api/kit/viewport-preview endpoint serves live & showcase 3D viewports
-        for src in ("studio:Workspace", "showcase:starter_village", "showcase:horror_nightloop", "dungeon:seeded", "prefab:world_safe_room_shelter"):
+        for src in ("studio:Workspace", "showcase:starter_village", "showcase:horror_cabin", "showcase:horror_nightloop", "dungeon:seeded", "prefab:world_safe_room_shelter"):
             code, raw_body, _ = self._raw_http(f"/api/kit/viewport-preview?source={src}&preset=iso_ne&width=360&height=220")
             body = json.loads(raw_body)
             self.assertEqual(code, 200, src)
@@ -4272,16 +4968,37 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             self.assertIn("audit", body, src)
 
     def test_v6_plugin_dashboard_and_playtest_stop_reliability(self):
-        # 1. Verify /api/plugin/download serves pre-baked ArenaBridge.lua v6.0.0 with token & DockWidget UI
+        # 1. Verify /api/plugin/download serves pre-baked ArenaBridge.lua v6.1.0 with a
+        #    *dedicated* token (never the owner credential) & DockWidget UI.
         st_dl, raw_dl, hdrs_dl = self._raw_http(
             "/api/plugin/download",
             headers={"Authorization": f"Bearer {self.token}"},
         )
         self.assertEqual(st_dl, 200)
         self.assertIn("ArenaBridge.lua", hdrs_dl.get("Content-Disposition", ""))
-        self.assertIn('local PLUGIN_VERSION = "6.0.0"', raw_dl)
+        self.assertIn('local PLUGIN_VERSION = "6.5.0"', raw_dl)
         self.assertIn("ArenaBridgeDashboardV6", raw_dl)
-        self.assertIn(self.token, raw_dl)
+        # v6.1.0 (P0-S2): the owner token must not appear anywhere in the download.
+        self.assertNotIn(self.token, raw_dl)
+        baked = re.search(r'local BRIDGE_TOKEN = "([^"]*)"', raw_dl)
+        self.assertIsNotNone(baked, "the plugin must still carry a usable credential")
+        self.assertTrue(baked.group(1).startswith("arb_"), baked.group(1)[:12])
+        # ...and that credential is a real, separately-revocable write token.
+        st_probe, _, _ = self._raw_http(
+            "/api/poll?peer=probe-peer&dm=edit&place=TestPlace&placeId=99&pv=6.1.0&wait=0",
+            headers={"Authorization": f"Bearer {baked.group(1)}"},
+        )
+        self.assertEqual(st_probe, 200, "the minted plugin token must authenticate")
+        minted = [r for r in self.state.tokens.list()["tokens"]
+                  if r["label"].startswith("plugin-download:")]
+        self.assertEqual(len(minted), 1)
+        self.assertEqual(minted[0]["role"], "write")
+        # A read-scoped token cannot download the plugin at all.
+        st_ro, raw_ro, _ = self._raw_http(
+            "/api/plugin/download", headers={"Authorization": f"Bearer {self.read_token}"}
+        )
+        self.assertEqual(st_ro, 403)
+        self.assertNotIn(self.token, raw_ro)
 
         # 2. Simulate an outdated v4.0.0 edit peer + a live server play peer, verify /api/plugin-status detects it
         self._raw_http(
@@ -4299,7 +5016,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertEqual(st_ps, 200)
         ps = json.loads(raw_ps)
         self.assertTrue(ps["ok"])
-        self.assertEqual(ps["bundledPluginVersion"], "6.0.0")
+        self.assertEqual(ps["bundledPluginVersion"], "6.5.0")
         self.assertGreaterEqual(ps["outdatedPeerCount"], 1)
         self.assertTrue(ps["playtestState"]["playtestActive"])
 
@@ -4336,7 +5053,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertGreaterEqual(fs_body["evictedPeers"], 1)
 
     def test_direct_live_chat_web_ui_deslop_and_mesh_priority(self):
-        from mcp_core import search_skills_helper, apply_skill_helper, skill_references_helper
+        from mcp_core import apply_skill_helper, skill_references_helper
         # 1. Verify all 10 new skills and their reference docs are discoverable & readable
         for sk_name, ref_path in (
             ("vfx-and-particles", "references/vfx-libraries-and-flipbooks.md"),
@@ -4461,8 +5178,3673 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertIn("<button", exp_body["html"])
 
 
+class TestV61SecurityHardening(unittest.TestCase):
+    """v6.1.0 P0: the six findings from `handoff/NEXT-AGENT-6.1.md` §2.
+
+    Every assertion here was written against a *reproduced* failure (the §11
+    snippets), so each one names the bug it closes. Several are paired with a
+    negative control — the same check run against the pre-6.1.0 behaviour — so a
+    passing test cannot be vacuous.
+    """
+
+    OWNER = "owner-secret-6.1.0"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="arena-v61-")
+        cls.httpd, cls.state = create_http_server(
+            host="127.0.0.1", port=0, token=cls.OWNER, state_dir=cls.tmp,
+            require_confirm="all", confirm_ttl_seconds=120,
+        )
+        cls.port = cls.httpd.server_address[1]
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.read_token = cls.state.tokens.create("reader", role="read", rate_limit=500, burst=500)["token"]
+        cls.write_token = cls.state.tokens.create("writer", role="write", rate_limit=500, burst=500)["token"]
+        cls.admin_token = cls.state.tokens.create("admin", role="admin", rate_limit=500, burst=500)["token"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.state._reaper_stop.set()
+        cls.state.tunnel.stop()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self):
+        gate = self.state.confirm_gate
+        with gate._lock:
+            gate._pending.clear()
+            gate._allowances.clear()
+            gate._decisions.clear()
+            gate._consumed.clear()
+
+    # -- helpers --------------------------------------------------------------
+
+    def raw(self, path, method="GET", body=None, token=None, extra_headers=None, timeout=15):
+        """(status, raw_text, headers) — never raises on an HTTP error status."""
+        headers = dict(extra_headers or {})
+        data = None
+        if body is not None:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+            headers.setdefault("Content-Type", "application/json")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace"), dict(resp.headers)
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", "replace"), dict(exc.headers)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            return -1, f"transport error: {exc}", {}
+
+    #: What a hostile web page looks like to `_is_local_convenience_request()`.
+    #: Sending it switches off the loopback read allowance, so whatever comes
+    #: back was granted by a credential — never by "you are on localhost".
+    CROSS_SITE = {"Sec-Fetch-Site": "cross-site"}
+
+    @staticmethod
+    def jsonrpc_envelope(body):
+        """Parse an MCP response, whether the server chose JSON or SSE.
+
+        `/mcp` answers `application/json` for a single `tools/call`, but the
+        Streamable HTTP transport is allowed to answer the same request as
+        `text/event-stream`, and a real client sends an Accept header that
+        permits both. Read the verdict either way instead of pinning the wire
+        format, so this suite tests the gate and not the framing.
+        """
+        text = (body or "").lstrip()
+        if text.startswith("{"):
+            return json.loads(text)
+        for line in body.splitlines():
+            line = line.strip()
+            if line.startswith("data:"):
+                payload = line[5:].strip()
+                if payload and payload != "[DONE]":
+                    try:
+                        return json.loads(payload)
+                    except ValueError:
+                        continue
+        raise AssertionError(f"no JSON-RPC envelope in response: {body[:240]!r}")
+
+    def approve(self, request_id):
+        """Answer a pending confirmation the way an operator does."""
+        status, body, _ = self.raw(
+            "/api/confirmations", method="POST", token=self.admin_token,
+            body={"action": "approve", "requestId": request_id, "note": "test-operator"},
+        )
+        self.assertEqual(status, 200, body)
+        self.assertTrue(json.loads(body)["ok"], body)
+
+    # -----------------------------------------------------------------------
+    # P0-S1 / P3-T1 — the gate covers both transports, identically
+    # -----------------------------------------------------------------------
+
+    #: (job kind, payload) pairs that are destructive or arbitrary-code
+    #: execution, and the MCP tool that must reach the same verdict.
+    GATED_WORK = [
+        ("run_luau", {"code": "print('pwned over REST')"}),
+        ("delete", {"paths": ["Workspace.Baseplate"]}),
+        ("write_script", {"parent": "ServerStorage", "name": "X", "className": "Script",
+                          "source": "return 1"}),
+        # `build_tree` takes an *array* of nodes — a bare dict is a -32602 at the
+        # MCP door, which would make the two-transport comparison vacuous.
+        ("build", {"tree": [{"name": "X", "className": "Folder"}]}),
+        ("playtest", {"action": "start_play"}),
+        ("virtual_input", {"steps": [{"action": "keydown", "key": "e"}]}),
+    ]
+
+    def test_rest_enqueue_cannot_bypass_the_confirmation_gate(self):
+        """Pre-6.1.0: `POST /api/jobs {"type":"run_luau"}` returned 201 with the
+        gate on, because `--require-confirm` only wrapped `tools/call`."""
+        for kind, payload in self.GATED_WORK:
+            status, body, _ = self.raw("/api/jobs", method="POST", token=self.write_token,
+                                       body={"type": kind, "payload": payload})
+            self.assertEqual(status, 403, f"{kind} was enqueued over REST: {body[:200]}")
+            detail = json.loads(body)
+            self.assertTrue(str(detail.get("requestId", "")).startswith("cfm-"),
+                            f"{kind}: 403 must carry the pending requestId, got {detail}")
+            self.assertIn("confirmation", detail["error"], detail["error"])
+            with self.state.lock:
+                self.assertEqual(len(self.state.jobs), 0, f"{kind} reached the queue")
+
+    def test_both_transports_reach_the_same_verdict_for_the_same_work(self):
+        """One decision, two doors: `/mcp` `tools/call` and `POST /api/jobs` must
+        agree for every gated tool, and both must unblock on one approval."""
+        from mcp_core import TOOL_MAP, job_tool_name, job_kind_is_read_only
+
+        modern = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+        pairs = 0
+        for kind, payload in self.GATED_WORK:
+            tool = job_tool_name(kind)
+            self.assertIsNotNone(tool, f"{kind} has no tool mapping — it would fail closed silently")
+            self.assertIn(tool, TOOL_MAP, f"{tool} is not a registered tool")
+            self.assertFalse(job_kind_is_read_only(kind, payload), f"{kind} must count as a write")
+
+            # Door 1: MCP.
+            rpc = {"jsonrpc": "2.0", "id": f"mcp-{kind}", "method": "tools/call", "_meta": dict(modern),
+                   "params": {"name": tool, "arguments": payload}}
+            mcp_status, mcp_body, _ = self.raw("/mcp", method="POST", token=self.write_token,
+                                               body=rpc,
+                                               extra_headers={"Accept": "application/json, text/event-stream"})
+            self.assertEqual(mcp_status, 200, mcp_body[:300])
+            envelope = self.jsonrpc_envelope(mcp_body)
+            # A JSON-RPC `error` means the payload never reached the gate (bad
+            # arguments, unknown tool), which would make this comparison vacuous.
+            self.assertIn("result", envelope,
+                          f"{kind}: /mcp answered {envelope.get('error') or envelope}")
+            result = envelope["result"]
+            self.assertEqual(result.get("resultType"), "input_required", f"{tool}: {str(result)[:220]}")
+            self.assertEqual(result["structuredContent"]["reason"], "confirmation_required")
+            mcp_request = result["structuredContent"]["requestId"]
+
+            # Door 2: REST. Same kind+payload ⇒ an independent request, but the
+            # same verdict and the same tool name in the message.
+            rest_status, rest_body, _ = self.raw("/api/jobs", method="POST", token=self.write_token,
+                                                 body={"type": kind, "payload": payload})
+            self.assertEqual(rest_status, 403, rest_body[:300])
+            rest_detail = json.loads(rest_body)
+            self.assertIn(tool, rest_detail["error"], rest_detail["error"])
+            pairs += 1
+
+            # One operator approval unblocks the REST retry...
+            self.approve(rest_detail["requestId"])
+            status, body, _ = self.raw(
+                "/api/jobs", method="POST", token=self.write_token,
+                body={"type": kind, "payload": payload,
+                      "confirmation": {"requestId": rest_detail["requestId"]}},
+            )
+            self.assertIn(status, (200, 201), f"{kind} did not enqueue after approval: {body[:220]}")
+            with self.state.lock:
+                self.state.jobs.clear()
+                self.state.pending.clear()
+                self.state.history.clear()
+
+            # ...and the MCP call carries its own signed state, which the gate
+            # honours without a second operator round-trip.
+            retry = dict(rpc)
+            retry["id"] = f"mcp-{kind}-retry"
+            retry["params"] = dict(rpc["params"], requestState=result["requestState"],
+                                   inputResponses={"confirm": {"action": "accept",
+                                                               "content": {"decision": "approve"}}})
+            self.approve(mcp_request)
+            st2, body2, _ = self.raw("/mcp", method="POST", token=self.write_token, body=retry,
+                                     extra_headers={"Accept": "application/json, text/event-stream"})
+            self.assertEqual(st2, 200, body2[:300])
+            res2 = json.loads(body2)["result"]
+            self.assertNotEqual(res2.get("resultType"), "input_required", f"{tool} stayed gated: {str(res2)[:220]}")
+            with self.state.lock:
+                self.state.jobs.clear()
+                self.state.pending.clear()
+                self.state.history.clear()
+
+        self.assertEqual(pairs, len(self.GATED_WORK))
+
+    def test_arbitrary_code_execution_is_in_the_curated_destructive_set(self):
+        """`execute_luau` and `probe` carry `destructiveHint: true` but were not
+        members of `CONFIRM_GATED_TOOLS`, so mode `destructive` let them through."""
+        from mcp_core import CONFIRM_GATED_TOOLS, TOOL_MAP, job_tool_name
+        # P5-M2 added `require_fresh`: destructiveHint true, its own description says "may
+        # need confirmation", and it can run a probe - the same class of risk. `write` and
+        # `all` modes already gated it; `destructive` keys on this list and let it through.
+        for name in ("run_luau", "execute_luau", "probe", "require_fresh"):
+            self.assertIn(name, CONFIRM_GATED_TOOLS, name)
+        for name in ("execute_luau", "probe", "require_fresh"):
+            self.assertTrue(TOOL_MAP[name]["annotations"]["destructiveHint"], name)
+        # Negative control in the mode the curated set actually governs. The
+        # fixture server runs `--require-confirm=all`, where `requires()` answers
+        # True for everything, so asserting "a read is free" against it would be
+        # vacuous — build the destructive gate the way `BridgeState.__init__`
+        # does and check that one.
+        from confirm_gate import ConfirmGate
+        destructive = ConfirmGate(mode="destructive", secret="unit-test-secret",
+                                  destructive_tools=CONFIRM_GATED_TOOLS)
+        for name in ("run_luau", "execute_luau", "probe", "require_fresh"):
+            # `run_luau` is a job *kind*; the tool it dispatches to is
+            # `execute_luau`, and the gate keys on tool names.
+            tool = job_tool_name(name) or name
+            self.assertTrue(destructive.requires(tool, TOOL_MAP[tool]["annotations"], {"code": "print(1)"}),
+                            f"{name} slips through `--require-confirm=destructive`")
+        for name in ("ping_studio", "get_studio_state", "script_read"):
+            self.assertFalse(destructive.requires(name, TOOL_MAP[name]["annotations"], {}),
+                             f"{name} is a read and must not need a human in `destructive` mode")
+
+    def test_read_only_oracle_stays_the_single_source_of_truth(self):
+        """The REST path must ask `is_tool_call_read_only`, not a job-type list,
+        so an argument-level read (`action: "get"`) stays free in `write` mode."""
+        from mcp_core import is_tool_call_read_only, job_kind_is_read_only, job_tool_name
+        cases = [
+            ("attributes", {"action": "get", "paths": ["Workspace"]}, True),
+            ("attributes", {"action": "set", "paths": ["Workspace"], "attributes": {"a": 1}}, False),
+            ("camera", {"action": "get"}, True),
+            ("camera", {"action": "set", "fov": 80}, False),
+            ("history", {"action": "status"}, True),
+            ("history", {"action": "undo"}, False),
+            ("playtest", {"action": "status"}, True),
+            ("playtest", {"action": "start_play"}, False),
+            ("tags", {"action": "list_all"}, True),
+            ("tags", {"action": "add", "paths": ["Workspace"], "tag": "T"}, False),
+            ("device_simulator", {"action": "status"}, True),
+            ("device_simulator", {"action": "set_device", "device": "iPhone"}, False),
+            ("run_luau", {"code": "return 1"}, False),
+            ("ping", {}, True),
+            ("studio_state", {}, True),
+            ("get_tree", {"path": "StarterGui"}, True),
+            ("hash_scripts", {"root": "game"}, True),
+        ]
+        for kind, payload, expected in cases:
+            self.assertEqual(job_kind_is_read_only(kind, payload), expected, (kind, payload))
+            tool = job_tool_name(kind)
+            if tool:
+                self.assertEqual(is_tool_call_read_only(tool, payload), expected, (tool, payload))
+        # Unmapped kinds fail closed: a brand-new job type is a write until
+        # somebody says otherwise.
+        self.assertFalse(job_kind_is_read_only("brand_new_kind", {}))
+        self.assertIsNone(job_tool_name("brand_new_kind"))
+
+    def test_a_rest_caller_cannot_claim_the_dispatcher_cleared_the_gate(self):
+        """`gateCleared` is set only from the in-process call context; a body
+        field of the same name must not be able to skip the gate."""
+        status, body, _ = self.raw("/api/jobs", method="POST", token=self.write_token,
+                                   body={"type": "run_luau", "payload": {"code": "print(1)"},
+                                         "gateCleared": True, "principal": "owner"})
+        self.assertEqual(status, 403, body[:220])
+        self.assertIn("requestId", json.loads(body))
+        with self.state.lock:
+            self.assertEqual(len(self.state.jobs), 0)
+
+    def test_a_client_cannot_answer_its_own_confirmation(self):
+        """A human in the loop means a human, not the caller.
+
+        `elicitation_capable` is derived from per-request `_meta`
+        (`io.modelcontextprotocol/clientCapabilities`) — a field the *caller*
+        writes. Accepting `inputResponses` from a caller that declared the
+        capability let a prompt-injected agent approve its own `execute_luau`
+        with two extra JSON fields, which made the whole gate decoration.
+        """
+        from mcp_core import META_CLIENT_CAPABILITIES
+        modern = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                  META_CLIENT_CAPABILITIES: {"elicitation": {}}}
+        code = "print('self-approved')"
+
+        def call(msg_id, **extra_params):
+            rpc = {"jsonrpc": "2.0", "id": msg_id, "method": "tools/call", "_meta": dict(modern),
+                   "params": dict({"name": "execute_luau", "arguments": {"code": code}}, **extra_params)}
+            status, body, _ = self.raw("/mcp", method="POST", token=self.write_token, body=rpc)
+            self.assertEqual(status, 200, body[:240])
+            envelope = self.jsonrpc_envelope(body)
+            self.assertIn("result", envelope, envelope.get("error"))
+            return envelope["result"]
+
+        first = call("self-1")
+        self.assertEqual(first["resultType"], "input_required", str(first)[:240])
+        state_token = first.get("requestState")
+        self.assertTrue(state_token, "a modern client is handed a requestState to echo")
+        request_id = first["structuredContent"]["requestId"]
+
+        # The bypass attempt: echo the state, declare elicitation, answer yes.
+        second = call("self-2", requestState=state_token,
+                      inputResponses={"confirm": {"decision": "approve"}})
+        self.assertEqual(second["resultType"], "input_required",
+                         f"the client approved its own call: {str(second)[:240]}")
+        self.assertEqual(second["structuredContent"]["reason"], "client_answers_disabled")
+        self.assertEqual(second["structuredContent"]["requestId"], request_id,
+                         "the original request must stay pending, not be re-minted")
+        self.assertIn("operator", json.dumps(second).lower())
+        with self.state.lock:
+            self.assertEqual(len(self.state.jobs), 0, "self-approved work reached the queue")
+
+        # The same request unblocks the moment a human answers it out-of-band.
+        self.approve(request_id)
+        status, body, _ = self.raw("/api/jobs", method="POST", token=self.write_token,
+                                   body={"type": "run_luau", "payload": {"code": code},
+                                         "confirmation": {"requestId": request_id}})
+        self.assertEqual(status, 201, body[:240])
+
+        # And the opt-in is real: an operator who runs a host that genuinely
+        # elicits keeps the in-band flow by setting the documented variable.
+        with self.state.lock:
+            self.state.jobs.clear()
+            self.state.history.clear()
+        with mock.patch.object(self.state.confirm_gate, "trust_client_answers", True):
+            trusted_first = call("self-3")
+            self.assertEqual(trusted_first["resultType"], "input_required")
+            trusted_second = call("self-4", requestState=trusted_first["requestState"],
+                                  inputResponses={"confirm": {"decision": "approve"}})
+            self.assertNotEqual(trusted_second.get("resultType"), "input_required",
+                                f"the opt-in did not restore the in-band flow: {str(trusted_second)[:240]}")
+            self.assertNotIn("confirmation_required", json.dumps(trusted_second))
+
+    # -----------------------------------------------------------------------
+    # P0-S2 / P3-T2 — no credential disclosure to a limited caller
+    # -----------------------------------------------------------------------
+
+    #: Every route the bridge serves, with a method and a body that reaches the
+    #: handler. Table-driven so a route added later is covered by construction —
+    #: `test_route_table_matches_the_server_source` fails if one is missing.
+    ROUTES = [
+        ("/", "GET", None),
+        ("/api/agent-guide", "GET", None),
+        ("/api/audit", "GET", None),
+        ("/api/audit?verify=1", "GET", None),
+        ("/api/bus", "GET", None),
+        ("/api/workflow", "GET", None),
+        ("/api/chat", "GET", None),
+        ("/api/confirmations", "GET", None),
+        ("/api/events?once=1", "GET", None),
+        ("/api/health", "GET", None),
+        ("/api/jobs", "GET", None),
+        ("/api/kit/assets", "GET", None),
+        ("/api/kit/catalog?category=modules", "GET", None),
+        ("/api/kit/catalog?category=modules&item=NetworkGuard", "GET", None),
+        ("/api/kit/cloud-icons?query=shield&limit=3", "GET", None),
+        # Smallest render the handler accepts: the sweep visits every route as
+        # anonymous, read and write, and this one draws a PNG each time.
+        ("/api/kit/viewport-preview?width=240&height=160", "GET", None),
+        ("/api/local-boot", "GET", None),
+        ("/api/metrics", "GET", None),
+        ("/api/ops", "GET", None),
+        ("/api/peers", "GET", None),
+        ("/api/policy", "GET", None),
+        ("/api/plugin-status", "GET", None),
+        ("/api/plugin/download", "GET", None),
+        # The plugin's long-poll. `wait=0` keeps the sweep from blocking and
+        # `goodbye=1` makes the write-scoped visit unregister its probe peer
+        # instead of leaving a fake Studio behind for the next test.
+        ("/api/poll?peer=route-sweep&dm=edit&place=Sweep&placeId=1&pv=6.1.0&wait=0&goodbye=1",
+         "GET", None),
+        ("/api/self-test?includeStudioSmoke=false", "GET", None),
+        ("/api/snapshots", "GET", None),
+        ("/api/sse-ticket", "GET", None),
+        ("/api/state", "GET", None),
+        ("/api/studios", "GET", None),
+        ("/api/subscriptions", "GET", None),
+        ("/api/tunnel", "GET", None),
+        ("/.well-known/mcp/server-card.json", "GET", None),
+        ("/static/dashboard.js", "GET", None),
+        ("/static/index.html", "GET", None),
+        ("/api/bus", "POST", {"action": "status"}),
+        ("/api/chat", "POST", {"action": "poll"}),
+        ("/api/confirmations", "POST", {"action": "status"}),
+        ("/api/jobs", "POST", {"type": "ping"}),
+        ("/api/mcp/events", "POST", {"kind": "route_sweep", "detail": {"probe": True}}),
+        ("/api/playtest/force-stop", "POST", {"action": "evict_only", "reason": "route_sweep"}),
+        ("/api/queue/clear", "POST", {}),
+        ("/api/result", "POST", {"id": "route-sweep-nope", "ok": False, "error": "probe"}),
+        ("/api/snapshots", "POST", {"action": "list"}),
+        ("/api/studios", "POST", {"action": "list"}),
+        ("/api/subscriptions/close", "POST", {"id": "sub-none"}),
+        ("/api/tokens", "POST", {"action": "list"}),
+        ("/api/tunnel", "POST", {"action": "status"}),
+        ("/api/ui/export-web", "POST", {"tree": {"name": "Workspace"}}),
+        ("/api/ui/import-web", "POST", {"preset": "rpg_hud", "installInStudio": False}),
+        ("/mcp", "POST", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    ]
+
+    def test_route_table_matches_the_server_source(self):
+        """Guard for the sweep below: every `/api/*` and `/static/*` route the
+        server dispatches must appear in `ROUTES`, so a new route cannot escape
+        the disclosure check by being unlisted."""
+        src = (HERE / "server.py").read_text(encoding="utf-8")
+        literal = set(re.findall(r'if path == "(/[A-Za-z0-9._/\-]+)"', src))
+        literal |= set(re.findall(r'if path\.startswith\("(/[A-Za-z0-9._/\-]+)"\)', src))
+        # Prefix routes are covered by one representative member each.
+        prefix_roots = {"/api/jobs/", "/api/snapshots/", "/api/kit/image/", "/api/kit/audio/",
+                        "/api/kit/model/", "/api/kit/thumbnail/", "/api/kit/procedural/",
+                        "/api/kit/synth-audio/", "/static/"}
+        covered = set()
+        for path, _method, _body in self.ROUTES:
+            clean = path.split("?", 1)[0]
+            covered.add(clean)
+            for root in prefix_roots:
+                if clean.startswith(root):
+                    covered.add(root)
+        missing = sorted(p for p in literal
+                         if p not in covered
+                         and not any(p.startswith(root) for root in prefix_roots)
+                         and p not in prefix_roots)
+        self.assertEqual(missing, [], f"add these routes to TestV61SecurityHardening.ROUTES: {missing}")
+
+    def test_no_limited_caller_ever_sees_the_owner_credential(self):
+        """Sweep every route as (a) nobody, (b) read, (c) write. The owner token
+        must not appear in a body or a header for any of them. Pre-6.1.0,
+        `/api/plugin/download` and `/api/local-boot` both leaked it."""
+        offenders = []
+        for path, method, body in self.ROUTES:
+            for label, token in (("anonymous", None), ("read", self.read_token),
+                                 ("write", self.write_token)):
+                status, text, headers = self.raw(path, method=method, body=body, token=token)
+                if status == -1:
+                    continue  # refused at the transport level: nothing leaked
+                haystacks = [text] + [f"{k}: {v}" for k, v in headers.items()]
+                for hay in haystacks:
+                    if self.OWNER in hay:
+                        offenders.append((label, method, path, hay[:160]))
+        self.assertEqual(offenders, [], f"owner credential disclosed: {offenders}")
+
+    def test_plugin_download_is_admin_only_and_bakes_a_dedicated_token(self):
+        """Pre-6.1.0: read-scoped, and it baked `state.token` into the Lua."""
+        for label, token, want in (("anonymous", None, 401), ("read", self.read_token, 403),
+                                   ("write", self.write_token, 403), ("admin", self.admin_token, 200)):
+            status, body, headers = self.raw("/api/plugin/download", token=token)
+            self.assertEqual(status, want, f"{label}: {body[:160]}")
+            if want != 200:
+                self.assertNotIn(self.OWNER, body)
+                continue
+            self.assertIn("ArenaBridge.lua", headers.get("Content-Disposition", ""))
+            baked = re.search(r'local BRIDGE_TOKEN = "([^"]*)"', body)
+            self.assertIsNotNone(baked, "the download must still carry a usable credential")
+            self.assertNotEqual(baked.group(1), self.OWNER, "the owner token was baked into the plugin")
+            self.assertTrue(baked.group(1).startswith("arb_"), baked.group(1)[:12])
+            # It is a real, separately revocable write token.
+            rows = [r for r in self.state.tokens.list()["tokens"]
+                    if r["label"].startswith("plugin-download:")]
+            self.assertTrue(rows, "the mint must be recorded")
+            self.assertEqual(rows[-1]["role"], "write")
+            self.assertIsNotNone(rows[-1]["expires"], "the minted token must expire")
+            st, _, _ = self.raw("/api/poll?peer=mint-probe&dm=edit&place=P&placeId=1&pv=6.1.0&wait=0",
+                                token=baked.group(1))
+            self.assertEqual(st, 200, "the baked token must actually authenticate")
+            audit = json.dumps(self.state.telemetry.audit.tail(40))
+            self.assertIn("plugin-download", audit, "the mint must be auditable")
+
+    def test_local_boot_withholds_the_credential_from_a_limited_caller(self):
+        """Pre-6.1.0: any loopback request got `"token": "<owner>"`."""
+        for label, token in (("anonymous", None), ("read", self.read_token), ("write", self.write_token)):
+            status, body, _ = self.raw("/api/local-boot", token=token)
+            self.assertEqual(status, 200, f"{label}: the boot payload itself is not secret")
+            data = json.loads(body)
+            self.assertEqual(data["token"], "", f"{label} was handed a credential")
+            self.assertTrue(data["tokenRequired"])
+            self.assertTrue(data["tokenWithheld"], f"{label} should be told why")
+            self.assertEqual(len(data["tools"]), len(TOOL_SPECS), "the tool list must still render")
+        status, body, _ = self.raw("/api/local-boot", token=self.admin_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["token"], self.OWNER,
+                         "an admin caller may still self-fill the dashboard")
+
+    def test_query_string_credentials_are_refused_outside_the_plugin_routes(self):
+        """`?token=` leaked into proxy logs, browser history and Referer. It is
+        now accepted only where a header is impossible (the plugin's poll/result
+        and the ticketed SSE stream).
+
+        The loopback read allowance is switched off first, or a 200 proves
+        nothing about the query token: `_is_local_convenience_request()` hands an
+        anonymous localhost caller `read` on discovery routes. `Sec-Fetch-Site:
+        cross-site` is precisely how that helper recognises a hostile web page
+        talking to localhost, so with it sent, any 200 below can only have come
+        from the credential in the URL.
+        """
+        for path in ("/api/state", "/api/ops", "/api/jobs", "/api/tokens"):
+            status, body, _ = self.raw(f"{path}?token={urllib.parse.quote(self.OWNER)}",
+                                       extra_headers=self.CROSS_SITE)
+            self.assertIn(status, (401, 403), f"{path} still accepts ?token=: {status} {body[:140]}")
+            self.assertNotIn(self.OWNER, body)
+            # The same credential in a header still works from the same origin,
+            # so the rejection above is about *where* the secret travelled and
+            # not about the secret being wrong.
+            ok_status, ok_body, _ = self.raw(path, token=self.OWNER, extra_headers=self.CROSS_SITE)
+            self.assertEqual(ok_status, 200, f"{path} must accept a header credential: {ok_body[:160]}")
+
+        # `/api/local-boot` answers 200 for everybody by design — the dashboard
+        # has to render before it has a token — so the assertion is that the
+        # credential in the URL buys nothing.
+        status, body, _ = self.raw(f"/api/local-boot?token={urllib.parse.quote(self.OWNER)}",
+                                   extra_headers=self.CROSS_SITE)
+        self.assertEqual(status, 200, body[:160])
+        boot = json.loads(body)
+        self.assertEqual(boot["token"], "", "a URL credential must not unlock the owner token")
+        self.assertFalse(boot["authenticated"], "the query token was accepted")
+        self.assertTrue(boot["tokenWithheld"])
+
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        status, body, _ = self.raw(f"/mcp?token={urllib.parse.quote(self.OWNER)}", method="POST", body=rpc,
+                                   extra_headers={"Accept": "application/json, text/event-stream",
+                                                  **self.CROSS_SITE})
+        self.assertEqual(status, 401, f"/mcp still accepts ?token=: {body[:160]}")
+        # The plugin routes keep working with a query token (RequestAsync cannot
+        # be relied on to send headers across Studio versions).
+        for path in ("/api/poll?peer=qt-probe&dm=edit&place=P&placeId=1&pv=6.1.0&wait=0",
+                     "/api/result"):
+            status, body, _ = self.raw(f"{path}&token={urllib.parse.quote(self.write_token)}"
+                                       if "?" in path else f"{path}?token={urllib.parse.quote(self.write_token)}",
+                                       method="POST" if path == "/api/result" else "GET",
+                                       body={"id": "nope", "ok": False, "error": "probe"}
+                                       if path == "/api/result" else None)
+            self.assertNotIn(status, (401, 403), f"{path} must keep accepting the plugin's query token: {body[:160]}")
+
+    def test_sse_ticket_is_single_use_and_cannot_reach_another_route(self):
+        """The dashboard's `EventSource` cannot set a header, so it redeems a
+        one-shot ticket instead of putting the owner token in the URL."""
+        status, body, _ = self.raw("/api/sse-ticket", token=self.read_token)
+        self.assertEqual(status, 200, body[:200])
+        ticket = json.loads(body)["ticket"]
+        self.assertGreaterEqual(len(ticket), 24, "the ticket must be unguessable")
+        st1, _, _ = self.raw(f"/api/events?once=1&ticket={urllib.parse.quote(ticket)}")
+        self.assertEqual(st1, 200, "the ticket must authenticate the stream once")
+        st2, _, _ = self.raw(f"/api/events?once=1&ticket={urllib.parse.quote(ticket)}")
+        self.assertEqual(st2, 401, "the ticket must be single-use")
+        for path in ("/api/state", "/api/ops", "/api/tokens", "/api/plugin/download"):
+            st, _, _ = self.raw(f"{path}?ticket={urllib.parse.quote(ticket)}")
+            self.assertIn(st, (401, 403), f"{path} accepted an SSE ticket")
+        # Minting a ticket needs a credential in the first place.
+        st, _, _ = self.raw("/api/sse-ticket")
+        self.assertIn(st, (401, 403), "an anonymous caller must not be able to mint a ticket")
+        self.assertFalse(self.state.consume_sse_ticket(""), "an empty ticket must not validate")
+        self.assertFalse(self.state.consume_sse_ticket("not-a-ticket"))
+
+    # -----------------------------------------------------------------------
+    # P0-S3 — dashboard XSS and clickjacking
+    # -----------------------------------------------------------------------
+
+    def test_dashboard_and_static_assets_send_a_strict_csp(self):
+        for path, ctype in (("/", "text/html"), ("/static/index.html", "text/html"),
+                            ("/static/dashboard.js", "application/javascript"),
+                            ("/static/dashboard.css", "text/css")):
+            status, _body, headers = self.raw(path)
+            self.assertEqual(status, 200, path)
+            csp = headers.get("Content-Security-Policy", "")
+            self.assertTrue(csp, f"{path} sent no Content-Security-Policy")
+            self.assertIn("default-src 'self'", csp)
+            self.assertIn("script-src 'self'", csp)
+            self.assertNotIn("unsafe-inline", csp.split("script-src")[1].split(";")[0],
+                             f"{path}: script-src must not allow inline script")
+            self.assertIn("frame-ancestors 'none'", csp)
+            self.assertEqual(headers.get("X-Frame-Options"), "DENY", path)
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff", path)
+            self.assertEqual(headers.get("Referrer-Policy"), "no-referrer", path)
+            self.assertEqual(ctype, headers.get("Content-Type", "").split(";")[0].strip(), path)
+
+    def test_served_page_has_no_inline_script_or_handler(self):
+        """The CSP above is only honest if the page obeys it. Pre-6.1.0 the page
+        carried ~133 `onclick="fn('${esc(x)}')"` sites and one inline <script>."""
+        status, html, _ = self.raw("/")
+        self.assertEqual(status, 200)
+        self.assertNotRegex(html, r"<script(?![^>]*\bsrc=)", "an inline <script> would be CSP-blocked")
+        self.assertNotRegex(html, r"\son[a-z]+\s*=", "an inline handler would be CSP-blocked")
+        self.assertIn('<link rel="stylesheet" href="/static/dashboard.css?v=', html)
+        self.assertIn('<script src="/static/dashboard.js?v=', html)
+        self.assertIn(f"v{bridge_server.VERSION}", html)
+        self.assertNotIn("__BRIDGE_VERSION__", html)
+        self.assertGreater(html.count("data-act="), 100, "the delegated surface should be intact")
+
+    def test_static_route_serves_only_whitelisted_assets(self):
+        for path in ("/static/dashboard.js", "/static/dashboard.css", "/static/index.html"):
+            status, body, headers = self.raw(path)
+            self.assertEqual(status, 200, path)
+            self.assertGreater(len(body), 1000, path)
+            self.assertNotIn("__BRIDGE_VERSION__", body, f"{path} must be version-stamped")
+            self.assertIn("max-age", headers.get("Cache-Control", ""))
+        for path in ("/static/../../server.py", "/static/..%2fserver.py", "/static/bridge.token",
+                     "/static/nope.js", "/static/", "/static/index.html/../../mcp_core.py"):
+            status, body, _ = self.raw(path)
+            self.assertEqual(status, 404, f"{path} returned {status}")
+            self.assertNotIn("def make_http_handler", body, f"{path} served Python source")
+            self.assertNotIn(self.OWNER, body)
+
+    def test_dashboard_harness_proves_escaping_and_delegation(self):
+        """`tools/dashboard_harness.js` loads the real dashboard module in a stub
+        DOM and asserts `esc()`/`studioCard()`/`actData()` behaviour. Run with a
+        negative control so a green harness cannot be vacuous."""
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed; the harness cannot run")
+        good = subprocess.run([node, str(HERE / "tools" / "dashboard_harness.js"), "--json"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(good.returncode, 0, good.stdout[-3000:] + good.stderr[-1500:])
+        report = json.loads(good.stdout)
+        self.assertTrue(report["ok"])
+        names = {row["name"] for row in report["checks"]}
+        for needle in ("esc escapes the full attribute-breaking set",
+                       "studioCard renders hostile peer/place data as inert markup",
+                       "static/index.html has no inline handlers and no inline script",
+                       "every data-act resolves and every data-args parses"):
+            self.assertIn(needle, names)
+
+        # Negative control: restore the pre-6.1.0 `esc` and inline pin button in a
+        # throwaway copy and confirm the harness fails on it.
+        js = (HERE / "static" / "dashboard.js").read_text(encoding="utf-8")
+        # Swap the escaper's character class rather than a whole line, so the
+        # control keeps applying if the line is ever reformatted.
+        hardened_class = '/[&<>"\'`]/g'
+        self.assertIn(hardened_class, js,
+                      "the hardened esc() character class changed; update this negative control")
+        vulnerable = js.replace(hardened_class, "/[&<>]/g", 1)
+        vulnerable = vulnerable.replace(
+            "c => ESC_MAP[c]", "c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])", 1)
+        delegated_pin = "${actData('pinStudio', s.peerId)}"
+        self.assertIn(delegated_pin, vulnerable,
+                      "the pin button is no longer delegated; update this negative control")
+        vulnerable = vulnerable.replace(
+            delegated_pin, "onclick='pinStudio(${esc(JSON.stringify(s.peerId))})'", 1)
+        self.assertNotEqual(vulnerable, js, "the negative control did not apply; the harness is untested")
+        with tempfile.TemporaryDirectory(prefix="arena-v61-negctl-") as neg:
+            neg = Path(neg)
+            (neg / "static").mkdir()
+            (neg / "tools").mkdir()
+            (neg / "static" / "dashboard.js").write_text(vulnerable, encoding="utf-8")
+            shutil.copy(HERE / "static" / "index.html", neg / "static" / "index.html")
+            shutil.copy(HERE / "static" / "dashboard.css", neg / "static" / "dashboard.css")
+            # v6.5: the canvas is a second script on the page; the harness refuses to
+            # load without it, so the negative control has to carry it too.
+            shutil.copy(HERE / "static" / "workflow_canvas.js", neg / "static" / "workflow_canvas.js")
+            shutil.copy(HERE / "tools" / "dashboard_harness.js", neg / "tools" / "dashboard_harness.js")
+            bad = subprocess.run([node, str(neg / "tools" / "dashboard_harness.js"), "--json"],
+                                 capture_output=True, text=True, timeout=120, cwd=str(neg))
+            self.assertEqual(bad.returncode, 1, "the harness passed on vulnerable code — it proves nothing")
+            neg_report = json.loads(bad.stdout)
+            failed = {row["name"] for row in neg_report["checks"] if row["status"] == "fail"}
+            self.assertIn("esc escapes the full attribute-breaking set", failed)
+            self.assertIn("studioCard renders hostile peer/place data as inert markup", failed)
+
+    # -----------------------------------------------------------------------
+    # P0-S4 / P3-T3 — path traversal, arbitrary writes, SSRF
+    # -----------------------------------------------------------------------
+
+    def test_repo_asset_and_save_paths_cannot_leave_their_root(self):
+        """Pre-6.1.0: `repoAsset: "../registry.json"` read 3.7 MB from outside
+        `assets/images/`, and `saveFile: "~/.arena_write_probe.png"` wrote to $HOME."""
+        from mcp_core import UnsafePathError, safe_import_path, safe_local_path
+        with tempfile.TemporaryDirectory(prefix="arena-v61-paths-") as tmp:
+            root = Path(tmp) / "images"
+            (root / "ui").mkdir(parents=True)
+            (root / "ui" / "ok.png").write_bytes(b"png")
+            (Path(tmp) / "registry.json").write_text('{"secret": true}', encoding="utf-8")
+            outside = Path(tmp) / "escape.png"
+
+            self.assertEqual(safe_local_path(root, "ui/ok.png"), (root / "ui" / "ok.png").resolve())
+            self.assertEqual(safe_local_path(root, "ui"), (root / "ui").resolve())
+            for bad in ("../registry.json", "../../etc/passwd", "/etc/passwd", "~/.arena_probe.png",
+                        "C:\\Windows\\win.ini", "\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\x",
+                        "ui/../../registry.json", "", "   ", "ui\\x\x00.png"):
+                with self.assertRaises(UnsafePathError, msg=f"{bad!r} was accepted"):
+                    safe_local_path(root, bad)
+            with self.assertRaises(UnsafePathError):
+                safe_local_path(root, "ui/missing.png", must_exist=True, allow_dir=False)
+            # A symlink inside the root that points outside it must be refused.
+            try:
+                (root / "link.json").symlink_to(Path(tmp) / "registry.json")
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                with self.assertRaises(UnsafePathError, msg="a symlink escaped the root"):
+                    safe_local_path(root, "link.json", must_exist=True, allow_dir=False)
+            self.assertFalse(outside.exists())
+
+            # Write-side: `saveFile`/`outputFile` are confined to import roots.
+            home_probe = Path.home() / ".arena_write_probe_v61.png"
+            for bad in (str(home_probe), "/etc/arena_probe.png", "~/.arena_probe.png",
+                        "/proc/self/environ"):
+                with self.assertRaises(UnsafePathError, msg=f"{bad!r} was accepted for writing"):
+                    safe_import_path(bad, must_exist=False, suffixes=(".png",))
+            self.assertFalse(home_probe.exists(), "import_image wrote outside the repo")
+            allowed = Path(tmp) / "render.png"
+            with mock.patch("mcp_core.import_roots", return_value=(Path(tmp).resolve(),)):
+                self.assertEqual(safe_import_path(str(allowed), must_exist=False,
+                                                  suffixes=(".png",)), allowed.resolve())
+                with self.assertRaises(UnsafePathError):
+                    safe_import_path(str(Path(tmp) / "x.exe"), must_exist=False, suffixes=(".png",))
+                with self.assertRaises(UnsafePathError):
+                    safe_import_path("/etc/passwd", must_exist=False, suffixes=(".png",))
+
+    def test_import_image_refuses_traversal_and_file_urls_end_to_end(self):
+        """The §11 repro, driven through the tool itself rather than the helper."""
+        from mcp_core import import_image_helper
+        client = mock.Mock()
+        client.health.return_value = {"studio_connected": False}
+        client.submit_job.return_value = {"ok": True, "result": {}}
+        with tempfile.TemporaryDirectory(prefix="arena-v61-kit-") as tmp:
+            kit = Path(tmp)
+            (kit / "assets" / "images").mkdir(parents=True)
+            (kit / "registry.json").write_text('{"rows": []}', encoding="utf-8")
+            home_probe = Path.home() / ".arena_write_probe_v61b.png"
+            with mock.patch("image_pipeline.find_kit_root", return_value=kit), \
+                    mock.patch("mcp_core.find_kit_root", return_value=kit, create=True):
+                for args in ({"repoAsset": "../registry.json"},
+                             {"repoAsset": "../../etc/passwd"},
+                             {"imageUrl": "file:///etc/hostname"},
+                             {"imageUrl": "http://127.0.0.1:8077/api/state"},
+                             {"imageUrl": "http://169.254.169.254/latest/meta-data/"},
+                             {"imageUrl": "data:text/plain,hello"},
+                             {"imageUrl": "ftp://example.com/x.png"},
+                             {"filePath": "/etc/passwd"}):
+                    with self.assertRaises(ValueError, msg=f"import_image accepted {args}"):
+                        import_image_helper(client, dict(args, saveToRepo=False, name="probe"))
+                self.assertFalse(home_probe.exists(), "import_image wrote to $HOME")
+                self.assertFalse((kit.parent / "arena_probe.png").exists())
+
+                # The write side is contained rather than refused: `saveSubdir`'s
+                # character filter drops `.`, so a traversal attempt degenerates
+                # to the default subfolder, and `safe_local_path` is the second
+                # line of defence. Either way the bytes must land inside
+                # assets/images/ and nowhere else.
+                images_dir = (kit / "assets" / "images").resolve()
+                for subdir in ("../../..", "../../../../etc", "..\\..\\windows", "ui/../../.."):
+                    out = import_image_helper(client, {"base64Data": "aGVsbG8=", "saveToRepo": True,
+                                                       "saveSubdir": subdir, "name": "probe"})
+                    saved = Path(out["savedToRepo"])
+                    self.assertIn(images_dir, saved.parents,
+                                  f"saveSubdir={subdir!r} wrote to {saved}")
+                    for manifest in (out.get("manifestUpdated") or "",):
+                        if manifest:
+                            self.assertIn(kit.resolve(), Path(manifest).parents, manifest)
+                escaped = [p for p in kit.parent.glob("*") if p.name.startswith("probe")]
+                self.assertEqual(escaped, [], f"import_image wrote outside the kit: {escaped}")
+                self.assertFalse(home_probe.exists())
+                # An argument the schema does not define must stay inert: there is
+                # no `saveFile`/`outputFile` sink for an agent to discover by
+                # guessing, and inventing one does not move the write elsewhere.
+                import_image_helper(client, {"proceduralPreset": "icon_coin", "name": "probe",
+                                             "saveToRepo": False, "saveFile": str(home_probe),
+                                             "outputFile": str(home_probe)})
+                self.assertFalse(home_probe.exists(), "an unknown argument became a write target")
+
+    def test_every_operator_supplied_file_argument_is_confined(self):
+        """P0-S4 is only real if it covers *every* file-shaped argument.
+
+        These six were the ones the first pass missed, and each is a different
+        kind of primitive: write anywhere (`agent_bus` export, `drift_and_sync`
+        pull), read anywhere (`luau_check`, `audit_network_security`,
+        `import_images_batch`), and read-then-exfiltrate (`open_cloud_action`
+        publish_place uploads whatever file it is handed).
+        """
+        home = Path.home()
+        client = mock.Mock()
+        client.health.return_value = {"studio_connected": False}
+        client.submit_job.return_value = {"ok": True, "result": {}}
+        write_probe = home / ".arena_write_probe_v61d.md"
+        read_probes = ("/etc/passwd", "/etc/hostname", str(home / ".bashrc"))
+
+        calls = [
+            ("agent_bus export", lambda p: AgentBus().handle({"action": "export", "path": p})),
+            ("luau_check", lambda p: run_luau_check(path=p)),
+            ("open_cloud_action", lambda p: execute_tool(
+                client, "open_cloud_action",
+                {"action": "publish_place", "universeId": 1, "placeId": 1, "apiKey": "k", "placeFile": p})),
+            ("import_images_batch", lambda p: execute_tool(
+                client, "import_images_batch", {"files": [p]})),
+            ("import_images_batch dir", lambda p: execute_tool(
+                client, "import_images_batch", {"directory": p})),
+            ("audit_network_security", lambda p: execute_tool(
+                client, "audit_network_security", {"localDir": p, "includeStudio": False})),
+            ("drift_and_sync", lambda p: execute_tool(
+                client, "drift_and_sync",
+                {"mode": "pull", "localDir": p, "studioRoot": "ServerScriptService.GameSystems"})),
+        ]
+        for label, call in calls:
+            for probe in read_probes + (str(write_probe), str(home)):
+                with self.assertRaises(ValueError, msg=f"{label} accepted {probe}"):
+                    call(probe)
+        self.assertFalse(write_probe.exists(), "agent_bus export wrote outside the import roots")
+
+        # And the legitimate use still works: an export into a temp dir, which is
+        # an import root, must land on disk exactly as before.
+        with tempfile.TemporaryDirectory(prefix="arena-v61-export-") as tmp:
+            target = Path(tmp) / "handoff.md"
+            out = AgentBus().handle({"action": "export", "path": str(target)})
+            self.assertEqual(Path(out["path"]), target)
+            self.assertTrue(target.is_file())
+            self.assertIn("Agent handoff brief", target.read_text(encoding="utf-8"))
+
+    def test_safe_url_blocks_every_non_http_scheme_and_local_target(self):
+        from mcp_core import UnsafeURLError, safe_url
+        for bad in ("file:///etc/hostname", "file://localhost/etc/passwd", "data:text/plain,x",
+                    "ftp://example.com/a.png", "gopher://127.0.0.1:6379/_INFO",
+                    "http://127.0.0.1:8077/api/state", "http://localhost:8077/",
+                    "http://[::1]:8077/", "http://169.254.169.254/latest/meta-data/",
+                    "http://10.0.0.5/internal", "http://192.168.1.1/", "http://metadata.google.internal/",
+                    "http://foo.localhost/", "https://", "//example.com/x", "", "   ",
+                    "C:\\Windows\\win.ini", "\\\\server\\share\\x.png",
+                    "http://example.com/\x00", "http://example.com/a\nb"):
+            with self.assertRaises(UnsafeURLError, msg=f"{bad!r} was accepted"):
+                safe_url(bad)
+        for good in ("https://example.com/a.png", "http://cdn.example.com/x/y.jpg?q=1",
+                     "https://tr.rbxcdn.com/abc.png"):
+            self.assertEqual(safe_url(good), good)
+        # Internal callers that legitimately talk to the bridge opt out explicitly.
+        self.assertEqual(safe_url("http://127.0.0.1:8077/api/state", block_private=False),
+                         "http://127.0.0.1:8077/api/state")
+
+    # -----------------------------------------------------------------------
+    # P0-S5 — safe defaults
+    # -----------------------------------------------------------------------
+
+    def test_default_bind_is_loopback_and_public_binds_warn(self):
+        import inspect
+        from server import _bind_is_public, create_http_server
+        signature = inspect.signature(create_http_server)
+        self.assertEqual(signature.parameters["host"].default, "127.0.0.1",
+                         "create_http_server must default to loopback")
+        src = (HERE / "server.py").read_text(encoding="utf-8")
+        self.assertIn('ap.add_argument("--host", default=os.environ.get("BRIDGE_HOST", "127.0.0.1")', src)
+        for host in ("0.0.0.0", "::", "*", "", "10.0.0.5", "bridge.example.com"):
+            self.assertTrue(_bind_is_public(host), host)
+        for host in ("127.0.0.1", "::1", "localhost"):
+            self.assertFalse(_bind_is_public(host), host)
+        # A live server really is bound where we asked, and refuses a wider bind
+        # only by explicit request.
+        self.assertEqual(self.httpd.server_address[0], "127.0.0.1")
+        with mock.patch("server.print") as shout:
+            srv2, st2 = create_http_server(host="0.0.0.0", port=0, token="x" * 24,
+                                           state_dir=tempfile.mkdtemp(prefix="arena-v61-bind-"))
+            try:
+                warnings = " ".join(str(c.args[0]) for c in shout.call_args_list)
+                self.assertIn("WARNING: exposed on all interfaces", warnings)
+            finally:
+                st2._reaper_stop.set()
+                st2.tunnel.stop()
+                srv2.server_close()
+
+    def test_placeholder_token_is_refused_everywhere(self):
+        """Pre-6.1.0: `arena-demo-7f3a` shipped in four files and authenticated."""
+        import auth_core
+        from auth_core import PLACEHOLDER_TOKEN, TokenStore
+        from server import load_token_default
+        self.assertEqual(PLACEHOLDER_TOKEN, "arena-demo-7f3a")
+        store = TokenStore(Path(self.tmp) / "placeholder-tokens.json", primary_token=PLACEHOLDER_TOKEN)
+        self.assertEqual(store.authenticate(PLACEHOLDER_TOKEN), (None, None),
+                         "the demo literal must never authenticate")
+        self.assertEqual(store.authenticate(f" {PLACEHOLDER_TOKEN} "), (None, None))
+        self.assertIsNone(store.authenticate(PLACEHOLDER_TOKEN)[0])
+        for value in (PLACEHOLDER_TOKEN, f"BRIDGE_TOKEN={PLACEHOLDER_TOKEN}"):
+            with self.assertRaises(ValueError):
+                if value.startswith("BRIDGE_TOKEN="):
+                    with mock.patch.dict(os.environ, {"BRIDGE_TOKEN": PLACEHOLDER_TOKEN}, clear=False):
+                        load_token_default(None, allow_generate=False)
+                else:
+                    load_token_default(value, allow_generate=False)
+        with mock.patch.dict(os.environ, {"BRIDGE_TOKEN": PLACEHOLDER_TOKEN}, clear=False):
+            with self.assertRaises(ValueError):
+                load_token_default(None, allow_generate=False)
+        # One definition, no copies: the other modules import it.
+        for module in ("setup.py", "mock_studio.py", "arena_studio.py"):
+            text = (HERE / module).read_text(encoding="utf-8")
+            self.assertNotIn('PLACEHOLDER_TOKEN = "arena-demo-7f3a"', text,
+                             f"{module} re-defined the placeholder literal")
+            self.assertIn("PLACEHOLDER_TOKEN", text, f"{module} must import the shared constant")
+        self.assertEqual(len(re.findall(r'"arena-demo-7f3a"', auth_core.__file__ and
+                                        (HERE / "auth_core.py").read_text(encoding="utf-8"))), 1)
+        # setup.py refuses to bake a plugin with it.
+        import setup as bridge_setup
+        for bad in ("", PLACEHOLDER_TOKEN):
+            with self.assertRaises(SystemExit):
+                bridge_setup.install_plugin(bad, 8077, explicit_dir=self.tmp)
+
+    def test_first_run_generates_a_token_instead_of_open_admin(self):
+        """Pre-6.1.0: no `bridge.token` ⇒ `authenticate()` returned open *admin*."""
+        from server import load_token_default, mint_owner_token
+        with tempfile.TemporaryDirectory(prefix="arena-v61-token-") as tmp:
+            target = Path(tmp) / "bridge.token"
+            generated = mint_owner_token(target, verbose=False)
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_text(encoding="utf-8").strip(), generated)
+            self.assertGreaterEqual(len(generated), 32, "the generated secret is too short")
+            mode = target.stat().st_mode & 0o777
+            self.assertEqual(mode, 0o600, f"bridge.token is {oct(mode)}, expected 0600")
+            # Idempotent-by-file: a second call with the file present reuses it.
+            with mock.patch("server.TOKEN_FILE", target):
+                self.assertEqual(load_token_default(None, allow_generate=False), generated)
+                self.assertEqual(load_token_default(None, allow_generate=True), generated)
+            missing = Path(tmp) / "nope" / "bridge.token"
+            with mock.patch("server.TOKEN_FILE", missing):
+                self.assertEqual(load_token_default(None, allow_generate=False), "",
+                                 "generation must be opt-in for embedded callers")
+                fresh = load_token_default(None, allow_generate=True, verbose=False)
+            self.assertGreaterEqual(len(fresh), 32)
+            self.assertTrue(missing.is_file())
+            self.assertEqual(missing.stat().st_mode & 0o777, 0o600)
+
+        # And the server that results from it is not open admin.
+        ctx, err = self.state.authenticate(None, is_loopback=True, required="admin")
+        self.assertIsNone(ctx)
+        self.assertIsNotNone(err, "an unauthenticated caller must not resolve to a context")
+        self.assertEqual(err["code"], 401)
+        # Open admin is reachable only by *asking* for it (`--no-auth`), which
+        # `create_http_server` implements as `resolved_token = ""` on a state dir
+        # with no token records. Note the fixture's own state dir is not that
+        # case: it has minted read/write/admin records, and a stale registry must
+        # not turn into an anonymous bypass either way.
+        with tempfile.TemporaryDirectory(prefix="arena-v61-noauth-") as bare:
+            open_state = bridge_server.BridgeState(token="", state_dir=Path(bare))
+            ctx_open, err_open = open_state.authenticate(None, is_loopback=True, required="admin")
+            self.assertIsNone(err_open)
+            self.assertEqual(ctx_open["id"], "open", "explicit --no-auth still works, and says so")
+            self.assertEqual(ctx_open["label"], "auth-disabled",
+                             "the open context must be identifiable in the audit log")
+
+        stale = bridge_server.BridgeState(token="", state_dir=self.tmp)
+        self.assertTrue(stale.tokens.records, "the fixture state dir should hold minted tokens")
+        ctx_stale, err_stale = stale.authenticate(None, is_loopback=True, required="read")
+        self.assertIsNone(ctx_stale)
+        self.assertEqual(err_stale["code"], 401,
+                         "leftover token records must not re-open the bridge")
+
+    # -----------------------------------------------------------------------
+    # P0-S6 — kit catalogue policy, and the policy sets are live
+    # -----------------------------------------------------------------------
+
+    def test_kit_catalog_metadata_is_public_but_source_needs_read(self):
+        """Pre-6.1.0: `?item=NetworkGuard` returned 5,396 chars of module source
+        with no token, while every neighbouring `/api/*` route called `_require`.
+
+        The fix is a *split*, not a blanket gate: the kit is CC0 and the
+        dashboard gallery has to render before it holds a token, so a category
+        listing stays public — but a listing is name/path/bytes only. Source
+        comes out of `item=`/`section=`, and that needs `read`.
+        """
+        status, body, _ = self.raw("/api/kit/catalog?category=modules")
+        self.assertEqual(status, 200, "kit metadata is CC0 and stays public")
+        listing = json.loads(body)
+        modules = listing.get("modules") or []
+        self.assertTrue(modules, f"the public listing came back empty: {str(listing)[:200]}")
+        for row in modules[:5]:
+            self.assertEqual(sorted(k for k in row if k in ("content", "source", "code", "body")), [],
+                             f"a public listing row carried source: {sorted(row)}")
+        self.assertNotIn("local NetworkGuard", body)
+        self.assertNotIn("--!strict", body, "Luau source leaked into the public listing")
+
+        # `format=full` on a *category* is still a listing: no item, no source.
+        status, body, _ = self.raw("/api/kit/catalog?category=all&format=full")
+        self.assertEqual(status, 200, f"the inventory listing is metadata: {body[:160]}")
+        self.assertNotIn("--!strict", body)
+
+        status, body, _ = self.raw("/api/kit/catalog?category=modules&item=NetworkGuard")
+        self.assertEqual(status, 401, f"module source was served anonymously: {body[:160]}")
+        self.assertNotIn("NetworkGuard", body)
+
+        status, body, _ = self.raw("/api/kit/catalog?category=all&section=modules")
+        self.assertEqual(status, 401, f"a kit section was served anonymously: {body[:160]}")
+
+        status, body, _ = self.raw("/api/kit/catalog?category=modules&item=NetworkGuard",
+                                   token=self.read_token)
+        self.assertEqual(status, 200, body[:200])
+        data = json.loads(body)
+        self.assertEqual(data.get("name"), "NetworkGuard")
+        self.assertGreater(len(data.get("content") or ""), 500,
+                           f"a read caller must get the real source: {sorted(data)}")
+
+        status, body, _ = self.raw("/api/kit/catalog?category=all&section=modules",
+                                   token=self.read_token)
+        self.assertEqual(status, 200, body[:200])
+        self.assertEqual(json.loads(body).get("section"), "modules")
+
+    def test_declared_route_policy_is_enforced_and_not_dead_code(self):
+        """`READ_ONLY_PATHS`/`ADMIN_PATHS` were dead: nothing read them, and
+        `/api/plugin/download` sat in `READ_ONLY_PATHS` while handing out the
+        owner token. They are now a floor every request is raised to."""
+        import auth_core
+        from auth_core import path_scope
+        self.assertEqual(path_scope("/api/plugin/download"), "admin")
+        self.assertEqual(path_scope("/api/tokens"), "admin")
+        self.assertEqual(path_scope("/api/tokens/anything"), "admin")
+        self.assertEqual(path_scope("/api/state"), "read")
+        self.assertEqual(path_scope("/api/jobs/abc123"), "read")
+        self.assertIsNone(path_scope("/mcp"), "routes with no declaration keep their handler's scope")
+        self.assertNotIn("/api/plugin/download", auth_core.READ_ONLY_PATHS,
+                         "the download route mints a credential; it must not be declared read-only")
+        self.assertIn("/api/plugin/download", auth_core.ADMIN_PATHS)
+        src = (HERE / "server.py").read_text(encoding="utf-8")
+        self.assertIn("path_scope(", src, "server.py must consult the declared policy")
+        self.assertIn("def _route_scope", src)
+
+        # Behavioural proof: the declared admin floor wins over a handler that
+        # asks for less. `/api/plugin/download`'s handler asks for admin and
+        # `/api/tokens` is declared admin, so either path must refuse a write
+        # token — and `/api/state`, declared read, must refuse nobody at all.
+        for path, token, want in (("/api/plugin/download", self.write_token, 403),
+                                  ("/api/plugin/download", self.read_token, 403),
+                                  ("/api/tokens", self.write_token, 403),
+                                  ("/api/tokens", self.admin_token, 200),
+                                  ("/api/state", self.read_token, 200),
+                                  ("/api/state", None, 401)):
+            status, body, _ = self.raw(path, token=token)
+            self.assertEqual(status, want, f"{path}: got {status}, want {want} — {body[:160]}")
+
+        # Whole-surface proof, in the direction that matters. One rule covers
+        # declared and undeclared routes alike: anything outside the two written-
+        # down exception sets must reject an anonymous caller. The caller is
+        # marked cross-site so the loopback read allowance cannot mask a handler
+        # that forgot to call `_require` — that allowance is real and deliberate,
+        # but it is granted by a handler, never by this table.
+        public_ok = auth_core.PUBLIC_PATHS | auth_core.ROUTE_DECIDES_PATHS
+        drift = []
+        gated = 0
+        for route_path, method, body in self.ROUTES:
+            clean = route_path.split("?", 1)[0]
+            if any(clean == exc or clean.startswith(exc.rstrip("/") + "/")
+                   for exc in public_ok if exc != "/"):
+                continue
+            if clean == "/":
+                continue
+            gated += 1
+            status, text, _ = self.raw(route_path, method=method, body=body,
+                                       extra_headers=self.CROSS_SITE)
+            if status not in (401, 403, 429):
+                drift.append((method, route_path, path_scope(clean), status, text[:140]))
+        self.assertEqual(drift, [], "reachable anonymously without a credential")
+        self.assertGreaterEqual(gated, 30,
+                                f"only {gated} routes were checked — the exception lists grew")
+
+        # …and the exception lists are honest: they really are credential-free.
+        for public_path in ("/", "/api/health", "/api/local-boot", "/api/kit/catalog?category=modules"):
+            status, text, _ = self.raw(public_path, extra_headers=self.CROSS_SITE)
+            self.assertEqual(status, 200, f"{public_path} should stay public: {text[:140]}")
+            self.assertNotIn(self.OWNER, text)
+
+
+
+class TestV61ManifestIntegrity(unittest.TestCase):
+    """P1-B3 / P3-T4 / P3-T6 — the asset manifest is regenerable, idempotent,
+    non-mutating under `check=True`, and agrees with the committed tree.
+
+    `update_repo_asset_manifest` used to write both of its files in place and to
+    raise `KeyError: 'relPath'` halfway through when a lock row had no path, which
+    left a partially applied manifest behind *after* the image was already on
+    disk. Both files are now replaced atomically, a pathless row is emitted with
+    an empty `relPath`, and every interpolated value is escaped as a Luau literal.
+    """
+
+    @staticmethod
+    def _png(size=4, rgba=(200, 30, 30, 255)):
+        from image_pipeline import encode_png_rgba
+        return encode_png_rgba(size, size, bytes(rgba) * (size * size))
+
+    def _kit(self, tmp):
+        kit = Path(tmp)
+        (kit / "assets" / "images" / "ui").mkdir(parents=True)
+        (kit / "modules").mkdir(parents=True)
+        return kit
+
+    def test_manifest_regeneration_is_byte_identical_and_only_writes_on_change(self):
+        from image_pipeline import update_repo_asset_manifest
+        with tempfile.TemporaryDirectory(prefix="arena-v61-manifest-") as tmp:
+            kit = self._kit(tmp)
+            (kit / "assets" / "images" / "ui" / "icon_a.png").write_bytes(self._png())
+            # A name with a space and a duplicate basename in another folder:
+            # both used to be able to alias one key and silently drop an asset.
+            (kit / "assets" / "images" / "vfx").mkdir()
+            (kit / "assets" / "images" / "vfx" / "icon a.png").write_bytes(self._png(6, (10, 200, 10, 255)))
+            lock = kit / "assets" / "asset-lock.json"
+            lua = kit / "modules" / "Assets.lua"
+
+            with mock.patch("image_pipeline.find_kit_root", return_value=kit):
+                first = update_repo_asset_manifest()
+                self.assertTrue(first["checked"] is False)
+                self.assertEqual(sorted(first["drift"]), ["Assets.lua", "asset-lock.json"])
+                self.assertEqual(first["written"], first["drift"], "the first run creates both files")
+                lock_bytes, lua_bytes = lock.read_bytes(), lua.read_bytes()
+                lock_mtime, lua_mtime = lock.stat().st_mtime_ns, lua.stat().st_mtime_ns
+
+                second = update_repo_asset_manifest()
+                self.assertEqual(second["drift"], [], "a second run with no change must be a no-op")
+                self.assertEqual(second["written"], [])
+                self.assertEqual(lock.read_bytes(), lock_bytes, "asset-lock.json is byte-identical")
+                self.assertEqual(lua.read_bytes(), lua_bytes, "Assets.lua is byte-identical")
+                self.assertEqual(lock.stat().st_mtime_ns, lock_mtime, "an unchanged file must not be rewritten")
+                self.assertEqual(lua.stat().st_mtime_ns, lua_mtime)
+                self.assertGreaterEqual(second["count"], 2)
+                # Two files that would alias on basename keep distinct keys.
+                self.assertEqual(len(second["images"]), second["count"])
+
+                # A new asset is drift, and `check=True` reports it without
+                # touching either file — which is what CI needs.
+                (kit / "assets" / "images" / "ui" / "icon_c.png").write_bytes(self._png(8, (20, 20, 220, 255)))
+                probe = update_repo_asset_manifest(check=True)
+                self.assertFalse(probe["ok"])
+                self.assertEqual(sorted(probe["drift"]), ["Assets.lua", "asset-lock.json"])
+                self.assertEqual(probe["written"], [], "check mode must not write")
+                self.assertTrue(probe["checked"])
+                self.assertEqual(lock.read_bytes(), lock_bytes, "check mode wrote to asset-lock.json")
+                self.assertEqual(lua.read_bytes(), lua_bytes, "check mode wrote to Assets.lua")
+                self.assertEqual(lock.stat().st_mtime_ns, lock_mtime)
+
+                applied = update_repo_asset_manifest()
+                self.assertEqual(sorted(applied["drift"]), ["Assets.lua", "asset-lock.json"])
+                self.assertGreaterEqual(applied["count"], 3)
+                self.assertTrue(update_repo_asset_manifest(check=True)["ok"],
+                                "after a real run the tree and the manifest agree")
+
+    def test_a_pathless_or_hostile_lock_row_cannot_break_regeneration(self):
+        from image_pipeline import update_repo_asset_manifest
+        with tempfile.TemporaryDirectory(prefix="arena-v61-manifest-") as tmp:
+            kit = self._kit(tmp)
+            (kit / "assets" / "images" / "ui" / "real.png").write_bytes(self._png())
+            lock = kit / "assets" / "asset-lock.json"
+            lock.write_text(json.dumps({
+                "version": 1,
+                "images": {
+                    # A row written before `relPath` existed: this is the KeyError.
+                    "legacy_row": {"key": "legacy_row", "bytes": 12, "width": 2, "height": 2},
+                    # A row whose key and URI would break out of a Luau literal.
+                    'bad"key': {"key": 'bad"key', "relPath": 'x", evil = "y',
+                                "localUri": 'rbxasset://a"b'},
+                },
+                "audio": {},
+            }, indent=2), encoding="utf-8")
+
+            with mock.patch("image_pipeline.find_kit_root", return_value=kit):
+                out = update_repo_asset_manifest()  # must not raise
+                lua = (kit / "modules" / "Assets.lua").read_text(encoding="utf-8")
+                self.assertIn("real =", lua)
+                # A row with no usable URI is left out rather than emitted as "".
+                self.assertNotIn("legacy_row", lua)
+                # The injected Luau must not survive as code, and no raw quote may
+                # break a literal open.
+                self.assertNotIn('evil = "y"', lua)
+                self.assertNotIn('bad"key', lua)
+                for line in lua.splitlines():
+                    body = line.strip()
+                    if not body.endswith('",') and not body.endswith('"'):
+                        continue  # a table row (`key = { ... }`), not a string literal
+                    value = body.rstrip(",").split("= ", 1)[1]
+                    self.assertTrue(len(value) >= 2 and value[0] == value[-1] == '"', body)
+                    # The only quote allowed inside a Luau literal is an escaped one.
+                    inner = value[1:-1]
+                    self.assertNotIn('"', inner.replace(chr(92) + chr(34), ""), body)
+                # The lock keeps the legacy row (it is data, not an error)…
+                after = json.loads(lock.read_text(encoding="utf-8"))
+                self.assertIn("legacy_row", after["images"])
+                self.assertEqual(after["images"].get("legacy_row", {}).get("bytes"), 12)
+                # …and a second run is still a no-op, so the odd row is stable.
+                self.assertEqual(update_repo_asset_manifest()["drift"], [])
+                self.assertEqual(out["count"], len(after["images"]))
+
+    def test_the_committed_kit_manifest_matches_the_tree(self):
+        """The reason `check=True` exists: a stale `asset-lock.json`/`Assets.lua`
+        is a CI failure, not something an operator discovers in Studio. This also
+        catches a test that writes into the real kit and forgets to clean up."""
+        from image_pipeline import update_repo_asset_manifest
+        result = update_repo_asset_manifest(check=True)
+        self.assertTrue(result["checked"])
+        self.assertEqual(result["drift"], [],
+                         f"committed manifest drifted from the tree: {result['drift']} "
+                         f"(run update_repo_asset_manifest() and commit, or remove the stray file)")
+        self.assertGreaterEqual(result["count"], 3700)
+        self.assertGreaterEqual(result["audioCount"], 45)
+
+
+class TestV61SnapshotRestore(unittest.TestCase):
+    """P1-B2 — `manage_snapshots(action='restore')` rebuilt every target by
+    splitting the snapshot's dotted path, so a script whose *own name* contains a
+    dot ("A.B", "Part 1.5", "UI.Shell") was written under an invented parent with
+    a truncated name, and the bare loop reported nothing when a write failed
+    mid-way. Restore now uses the parent/name the peer reported at snapshot time,
+    collects a per-script report, and honours `stopOnError`/`dryRun`.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.port = _free_port()
+        cls.token = "snap-restore-secret"
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+        cls.state_dir = tempfile.mkdtemp(prefix="arena-v61-snap-")
+        cls.httpd, cls.state = create_http_server(
+            host="127.0.0.1", port=cls.port, token=cls.token, state_dir=cls.state_dir)
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.stop_mock = threading.Event()
+        cls.mock_thread = threading.Thread(
+            target=run_mock_loop, args=(cls.base_url, cls.token, cls.stop_mock), daemon=True)
+        cls.mock_thread.start()
+        for _ in range(80):
+            if cls.state.direct_dispatch("health", {})["studio_connected"]:
+                break
+            threading.Event().wait(0.05)
+        cls.client = BridgeClient(base_url=cls.base_url, token=cls.token)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop_mock.set()
+        cls.state._reaper_stop.set()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.state_dir, ignore_errors=True)
+
+    def tool(self, name: str, args: dict) -> dict:
+        return execute_tool(self.client, name, args)
+
+    def live_scripts(self, root: str) -> dict:
+        """`{full path: entry}` straight from the peer's own traversal — reading by
+        dotted path would be as ambiguous as the bug under test."""
+        job = self.client.submit_job("hash_scripts", {"root": root}, wait=30.0, dm="edit")
+        self.assertEqual(job.get("status"), "done", msg=json.dumps(job)[:600])
+        return {e["path"]: e for e in job["result"]["scripts"]}
+
+    def test_restore_keeps_dotted_names_and_their_real_parents(self):
+        built = self.tool("build_tree", {"parent": "ServerScriptService", "tree": [{
+            "name": "DotCase", "className": "Folder", "replaceExisting": True, "children": [
+                {"name": "A.B", "className": "ModuleScript", "source": "-- v1 dotted\nreturn 1\n"},
+                {"name": "X", "className": "Folder", "children": [
+                    {"name": "Part 1.5", "className": "ModuleScript", "source": "-- v1 spaced\nreturn 2\n"},
+                ]},
+            ],
+        }]})
+        self.assertEqual(built["count"], 1)
+
+        snap = self.tool("manage_snapshots", {
+            "action": "create", "root": "ServerScriptService.DotCase", "label": "dotcase"})
+        sid = snap["id"]
+
+        # 1. The snapshot itself records the name and parent the peer reported,
+        #    which is the only unambiguous form of a dotted full name.
+        got = self.tool("manage_snapshots", {"action": "get", "snapshotId": sid})
+        by_path = {e["path"]: e for e in got["scripts"]}
+        self.assertEqual(sorted(by_path), [
+            "ServerScriptService.DotCase.A.B",
+            "ServerScriptService.DotCase.X.Part 1.5",
+        ])
+        self.assertEqual(by_path["ServerScriptService.DotCase.A.B"]["name"], "A.B")
+        self.assertEqual(by_path["ServerScriptService.DotCase.A.B"]["parent"], "ServerScriptService.DotCase")
+        self.assertEqual(by_path["ServerScriptService.DotCase.X.Part 1.5"]["name"], "Part 1.5")
+        self.assertEqual(by_path["ServerScriptService.DotCase.X.Part 1.5"]["parent"],
+                         "ServerScriptService.DotCase.X")
+        v1_hashes = {p: e["hash"] for p, e in by_path.items()}
+
+        # 2. Break both scripts, then restore.
+        for parent, name in (("ServerScriptService.DotCase", "A.B"),
+                             ("ServerScriptService.DotCase.X", "Part 1.5")):
+            self.tool("write_script", {"parent": parent, "name": name, "className": "ModuleScript",
+                                       "source": "-- v2 broken\n", "validateSyntax": False})
+        broken = self.live_scripts("ServerScriptService.DotCase")
+        self.assertNotEqual(broken["ServerScriptService.DotCase.A.B"]["hash"],
+                            v1_hashes["ServerScriptService.DotCase.A.B"])
+
+        res = self.tool("manage_snapshots", {"action": "restore", "snapshotId": sid})
+        self.assertTrue(res["ok"], msg=json.dumps(res)[:800])
+        self.assertEqual(res["restoredCount"], 2)
+        self.assertEqual(res["failedCount"], 0)
+        self.assertEqual(res["notAttemptedCount"], 0)
+        self.assertEqual([(r["parent"], r["name"], r["legacySplit"]) for r in res["results"]],
+                         [("ServerScriptService.DotCase", "A.B", False),
+                          ("ServerScriptService.DotCase.X", "Part 1.5", False)])
+
+        # 3. Exact names, exact parents, v1 sources back — and no invented "A"/"B".
+        after = self.live_scripts("ServerScriptService.DotCase")
+        self.assertEqual(sorted(after), sorted(v1_hashes))
+        self.assertEqual({p: e["hash"] for p, e in after.items()}, v1_hashes)
+        self.assertEqual([e["name"] for e in after.values()], ["A.B", "Part 1.5"])
+        diff = self.tool("manage_snapshots", {"action": "diff", "snapshotId": sid})
+        self.assertEqual(diff["changes"], [], msg=json.dumps(diff)[:600])
+
+    def test_a_mid_restore_failure_is_reported_and_stopOnError_halts(self):
+        tree = [{"name": f"F{i}", "className": "Folder", "children": [
+            {"name": f"S{i}", "className": "ModuleScript", "source": f"-- v1 S{i}\nreturn {i}\n"}]}
+            for i in range(1, 6)]
+        self.tool("build_tree", {"parent": "ServerScriptService", "tree": [
+            {"name": "FailCase", "className": "Folder", "replaceExisting": True, "children": tree}]})
+        sid = self.tool("manage_snapshots", {
+            "action": "create", "root": "ServerScriptService.FailCase", "label": "failcase"})["id"]
+        order = [e["path"] for e in self.tool("manage_snapshots", {"action": "get", "snapshotId": sid})["scripts"]]
+        self.assertEqual(order, [f"ServerScriptService.FailCase.F{i}.S{i}" for i in range(1, 6)])
+
+        # Item 3 of 5 cannot be written: its parent folder is gone.
+        self.tool("delete_instance", {"paths": ["ServerScriptService.FailCase.F3"]})
+
+        res = self.tool("manage_snapshots", {"action": "restore", "snapshotId": sid})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["restoredCount"], 2, msg=json.dumps(res)[:800])
+        self.assertEqual(res["failedCount"], 1)
+        self.assertEqual(res["notAttemptedCount"], 2)
+        self.assertEqual(len(res["results"]), 3, "nothing after the failure was attempted")
+        self.assertEqual([r["path"] for r in res["results"]], order[:3])
+        self.assertFalse(res["results"][2]["ok"])
+        self.assertIn("path not found", res["results"][2]["error"])
+        self.assertEqual(res["failed"], [order[2]])
+        self.assertEqual(res["notAttempted"], order[3:])
+        self.assertTrue(any("stopOnError" in w for w in res["warnings"]), res["warnings"])
+        live = self.live_scripts("ServerScriptService.FailCase")
+        self.assertNotIn(order[2], live)
+        self.assertIn(order[3], live, "S4 must be untouched, not half-written")
+
+        # stopOnError=false attempts the rest and still names the failure.
+        res_all = self.tool("manage_snapshots", {"action": "restore", "snapshotId": sid,
+                                                 "stopOnError": False})
+        self.assertEqual(res_all["restoredCount"], 4)
+        self.assertEqual(res_all["failedCount"], 1)
+        self.assertEqual(res_all["notAttemptedCount"], 0)
+        self.assertEqual(len(res_all["results"]), 5)
+        self.assertEqual([r["path"] for r in res_all["results"] if not r["ok"]], [order[2]])
+
+    def test_dry_run_restore_plans_without_writing_and_legacy_entries_are_flagged(self):
+        self.tool("build_tree", {"parent": "ServerScriptService", "tree": [
+            {"name": "DryCase", "className": "Folder", "replaceExisting": True, "children": [
+                {"name": "D1", "className": "ModuleScript", "source": "-- v1 dry\nreturn 1\n"}]}]})
+        sid = self.tool("manage_snapshots", {
+            "action": "create", "root": "ServerScriptService.DryCase", "label": "drycase"})["id"]
+        self.tool("write_script", {"parent": "ServerScriptService.DryCase", "name": "D1",
+                                   "className": "ModuleScript", "source": "-- v2 dry\n",
+                                   "validateSyntax": False})
+        v2 = self.live_scripts("ServerScriptService.DryCase")["ServerScriptService.DryCase.D1"]["hash"]
+
+        dry = self.tool("manage_snapshots", {"action": "restore", "snapshotId": sid, "dryRun": True})
+        self.assertTrue(dry["dryRun"])
+        self.assertEqual(dry["restoredCount"], 1)
+        self.assertEqual(dry["failedCount"], 0)
+        self.assertTrue(all(r["dryRun"] and r["ok"] for r in dry["results"]))
+        self.assertTrue(any("dryRun" in w for w in dry["warnings"]), dry["warnings"])
+        still = self.live_scripts("ServerScriptService.DryCase")["ServerScriptService.DryCase.D1"]["hash"]
+        self.assertEqual(still, v2, "dryRun wrote to Studio")
+
+        # A snapshot written before 6.1.0 carries no parent/name: the dotted split
+        # is still used, but the caller is told instead of finding out later.
+        legacy = self.client.snapshots_action("save", {
+            "root": "ServerScriptService.DryCase",
+            "label": "legacy",
+            "scripts": [{"path": "ServerScriptService.DryCase.D1", "className": "ModuleScript",
+                         "hash": "00000000", "bytes": 12, "source": "-- v1 dry\nreturn 1\n"}],
+        })
+        res = self.tool("manage_snapshots", {"action": "restore", "snapshotId": legacy["id"]})
+        self.assertTrue(res["ok"], msg=json.dumps(res)[:600])
+        self.assertEqual(res["restoredCount"], 1)
+        self.assertTrue(res["results"][0]["legacySplit"])
+        self.assertEqual((res["results"][0]["parent"], res["results"][0]["name"]),
+                         ("ServerScriptService.DryCase", "D1"))
+        self.assertTrue(any("predate 6.1.0" in w for w in res["warnings"]), res["warnings"])
+        back = self.live_scripts("ServerScriptService.DryCase")["ServerScriptService.DryCase.D1"]
+        self.assertNotEqual(back["hash"], v2, "the legacy restore did not write")
+
+
+# --- v6.1.0 (P3-T5/T6/T7): renderer goldens, kit integrity, operator-script smoke ---
+
+def _scene_part(name, size, pos, color, **props):
+    """A Part node in the shape `collect_parts_from_tree` reads."""
+    return {"name": name, "className": "Part",
+            "properties": {"Size": list(size), "Position": list(pos), "Color": list(color),
+                           "Anchored": True, **props},
+            "children": []}
+
+
+def _scene_gui(name, size_px, pos_px, text=None, color=(24, 26, 30), transparency=0.15):
+    node = {"name": name, "className": "Frame",
+            "properties": {"Size": {"__t": "UDim2", "v": [0, size_px[0], 0, size_px[1]]},
+                           "Position": {"__t": "UDim2", "v": [0, pos_px[0], 0, pos_px[1]]},
+                           "BackgroundColor3": list(color), "BackgroundTransparency": transparency,
+                           "BorderSizePixel": 0},
+            "children": []}
+    if text is not None:
+        node["children"].append({
+            "name": f"{name}Label", "className": "TextLabel",
+            "properties": {"Size": {"__t": "UDim2", "v": [1, 0, 1, 0]}, "Text": text,
+                           "TextColor3": [240, 240, 245], "BackgroundTransparency": 1.0,
+                           "TextScaled": True, "Font": "GothamMedium"},
+            "children": []})
+    return node
+
+
+def render_golden_scene(name):
+    """Fixed scenes for the rasteriser goldens (P3-T5).
+
+    Small on purpose: goldens hash the decoded RGBA buffer byte by byte through the
+    repo's own FNV-1a, so 320x200 keeps each scene near-instant while still exercising
+    projection, z-ordering, materials, transparency, labels and HUD compositing.
+    """
+    if name == "single_part":
+        return {"workspace_tree": {"name": "Workspace", "className": "Workspace", "children": [
+                    _scene_part("Deck", (12, 1, 12), (0, 0, 0), (120, 130, 140))]},
+                "width": 320, "height": 200, "include_hud": False,
+                "show_labels": False, "show_grid": False}
+    if name == "three_part_stack":
+        return {"workspace_tree": {"name": "Workspace", "className": "Workspace", "children": [
+                    _scene_part("Base", (16, 1, 16), (0, 0, 0), (92, 96, 104)),
+                    _scene_part("Mid", (8, 4, 8), (0, 2.5, 0), (168, 74, 58)),
+                    _scene_part("Top", (3, 3, 3), (0, 6.5, 0), (226, 196, 96))]},
+                "width": 320, "height": 240, "include_hud": False,
+                "show_labels": True, "show_grid": True}
+    if name == "materials_and_transparency":
+        return {"workspace_tree": {"name": "Workspace", "className": "Workspace", "children": [
+                    _scene_part("Neon", (4, 4, 4), (-6, 2, 0), (86, 220, 190),
+                                Material="Neon"),
+                    _scene_part("Glass", (6, 6, 1), (4, 3, -2), (150, 190, 235),
+                                Material="Glass", Transparency=0.55),
+                    {"name": "Gem", "className": "MeshPart",
+                     "properties": {"Size": [3, 5, 3], "Position": [0, 2.5, 4],
+                                    "Color": [210, 120, 220], "Anchored": True,
+                                    "Material": "ForceField"},
+                     "children": []}]},
+                "width": 320, "height": 240, "include_hud": False,
+                "show_labels": True, "show_grid": False}
+    if name == "hud_overlay":
+        return {"workspace_tree": {"name": "Workspace", "className": "Workspace", "children": [
+                    _scene_part("Deck", (14, 1, 14), (0, 0, 0), (110, 114, 122)),
+                    _scene_part("Pillar", (2, 8, 2), (4, 4, -3), (190, 170, 130))]},
+                "gui_tree": [_scene_gui("Vitals", (150, 42), (16, 16), text="HP 82"),
+                             _scene_gui("Objective", (170, 30), (16, 150),
+                                        text="Reach the cabin", transparency=0.35)],
+                "width": 320, "height": 240, "include_hud": True,
+                "show_labels": False, "show_grid": False}
+    if name == "kit_spawn_plaza_with_hud":
+        models = HERE.parent / "roblox-kit" / "models"
+        world, _ = parse_rbxmx_to_tree(
+            (models / "spawn_plaza.rbxmx").read_text(encoding="utf-8"), strip_scripts=True)
+        hud, _ = parse_rbxmx_to_tree(
+            (models / "hud_modern_shell.rbxmx").read_text(encoding="utf-8"), strip_scripts=True)
+        return {"workspace_tree": {"name": "Workspace", "className": "Workspace",
+                                   "children": world},
+                "gui_tree": hud, "width": 480, "height": 270, "camera_preset": "perspective",
+                "explicit_cam_pos": (52, 38, 68), "explicit_look_at": (0, 5, 0),
+                "include_hud": True, "show_labels": True, "show_grid": True}
+    raise ValueError(f"unknown golden scene {name!r}")
+
+
+# FNV-1a (mcp_core.fnv1a_hex) over the *decoded RGBA buffer*, not over the PNG: zlib
+# output is not guaranteed stable across builds, so hashing compressed bytes would make
+# these goldens platform-sensitive for no benefit. Update a hash only when a rendering
+# change is deliberate, and regenerate the whole set with:
+#   cd roblox-bridge && python3 -B -c "import test_bridge_mcp as t; t.print_renderer_goldens()"
+RENDERER_GOLDENS = {
+    # name: (fnv1a_hex of the decoded RGBA buffer, width, height)
+    "single_part": ("acb6b3ce", 320, 200),
+    "three_part_stack": ("303c7fe5", 320, 240),
+    "materials_and_transparency": ("2b6796a7", 320, 240),
+    "hud_overlay": ("56214d11", 320, 240),
+    "kit_spawn_plaza_with_hud": ("2bfb7702", 480, 270),
+}
+
+
+def renderer_golden_hashes():
+    out = {}
+    for name in ("single_part", "three_part_stack", "materials_and_transparency",
+                 "hud_overlay", "kit_spawn_plaza_with_hud"):
+        kwargs = render_golden_scene(name)
+        png, stats = render_scene_png(**kwargs)
+        width, height, rgba = decode_png_rgba(png)
+        out[name] = {"hash": fnv1a_hex(rgba), "width": width, "height": height,
+                     "stats": stats}
+    return out
+
+
+def print_renderer_goldens():
+    """Print the current hashes as a paste-ready dict (see RENDERER_GOLDENS)."""
+    for name, info in renderer_golden_hashes().items():
+        print(f'    "{name}": ("{info["hash"]}", {info["width"]}, {info["height"]}),')
+
+
+class TestV61RendererGoldens(unittest.TestCase):
+    """P3-T5: `viewport_renderer.render_scene_png` had no direct test at all.
+
+    A rasteriser regression used to be a visual surprise: the offline viewport, the HUD
+    compositor and the `spawn_plaza` self-test artifact all render through it, and
+    nothing compared their output to anything. These are fixed scenes hashed with the
+    repo's own FNV-1a over decoded pixels, so a change in projection, z-order, material
+    handling, label placement or HUD compositing is a test failure with the scene named.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rendered = renderer_golden_hashes()
+
+    def test_golden_scenes_hash_to_the_committed_values(self):
+        self.assertEqual(sorted(RENDERER_GOLDENS), sorted(self.rendered),
+                         "RENDERER_GOLDENS and render_golden_scene() list different scenes")
+        for name, info in self.rendered.items():
+            golden_hash, golden_w, golden_h = RENDERER_GOLDENS[name]
+            self.assertEqual((info["width"], info["height"]), (golden_w, golden_h),
+                             f"{name}: rendered dimensions changed")
+            self.assertEqual(info["hash"], golden_hash,
+                             f"{name}: rasteriser output changed. If that was deliberate, "
+                             f"regenerate with print_renderer_goldens() and review the diff "
+                             f"of the PNG before committing the new hash.")
+
+    def test_rendering_is_deterministic_within_a_run(self):
+        kwargs = render_golden_scene("materials_and_transparency")
+        first = render_scene_png(**kwargs)[0]
+        second = render_scene_png(**kwargs)[0]
+        self.assertEqual(first, second, "the same scene rendered different bytes")
+        self.assertTrue(first.startswith(b"\x89PNG\r\n\x1a\n"), "not a PNG")
+
+    def test_every_scene_renders_geometry_and_reports_what_it_did(self):
+        for name, info in self.rendered.items():
+            stats = info["stats"]
+            self.assertGreater(stats["partsRendered"], 0, f"{name}: no parts rendered")
+            self.assertGreater(stats["facesRasterized"], 0, f"{name}: no faces rasterized")
+            self.assertEqual(stats["width"], info["width"], f"{name}: width disagrees")
+            self.assertEqual(stats["height"], info["height"], f"{name}: height disagrees")
+        self.assertGreater(self.rendered["hud_overlay"]["stats"]["hudElementsComposited"], 0,
+                           "the HUD scene composited nothing")
+        self.assertGreater(
+            self.rendered["kit_spawn_plaza_with_hud"]["stats"]["hudElementsComposited"], 0)
+
+    def test_requested_dimensions_are_clamped_not_trusted(self):
+        tiny = render_scene_png(render_golden_scene("single_part")["workspace_tree"],
+                                width=1, height=1, include_hud=False)[0]
+        huge = render_scene_png(render_golden_scene("single_part")["workspace_tree"],
+                                width=99999, height=99999, include_hud=False)[0]
+        self.assertEqual(decode_png_rgba(tiny)[:2], (240, 160), "the 240x160 floor moved")
+        self.assertEqual(decode_png_rgba(huge)[:2], (1280, 800), "the 1280x800 ceiling moved")
+
+    def test_committed_self_test_viewport_matches_a_fresh_render(self):
+        """The tracked artifact is a golden too, and it was stale: it predated the
+        renderer's meshPartsRendered/primitivePartsRendered fields and 6.2% of its pixels
+        differed from a fresh render. `--check` compares decoded pixels and ignores the
+        wall-clock fields, so it cannot pass on a stale image or fail on a faster machine.
+        """
+        repo = HERE.parent
+        script = repo / "tools" / "build_self_test_viewport.py"
+        self.assertTrue(script.is_file(), f"{script} is gone; this golden has no generator")
+        proc = subprocess.run([sys.executable, "-B", str(script), "--check"],
+                              capture_output=True, text=True, timeout=300, cwd=str(repo))
+        self.assertEqual(proc.returncode, 0,
+                         f"the committed self-test viewport does not match a fresh render:\n"
+                         f"{proc.stdout}\n{proc.stderr}")
+        self.assertIn("matches a fresh render", proc.stdout)
+
+    def test_rbxmx_round_trips_through_parse_and_serialize(self):
+        """P3-T5's other half: `rbxmx_pipeline` had zero references in this file.
+
+        parse -> serialize -> parse must be a fixed point on a real kit model, and the
+        tree that comes back must describe the same instances with the same properties.
+        """
+        models = HERE.parent / "roblox-kit" / "models"
+        for model in sorted(models.glob("*.rbxmx"))[:6]:
+            original = model.read_text(encoding="utf-8")
+            tree, stats = parse_rbxmx_to_tree(original, strip_scripts=True)
+            self.assertIsInstance(tree, list, f"{model.name}: parse did not return a tree")
+            self.assertGreater(stats.get("itemsParsed", 0), 0, f"{model.name}: parsed nothing")
+            xml = serialize_tree_to_rbxmx(tree)
+            again, again_stats = parse_rbxmx_to_tree(xml, strip_scripts=True)
+            self.assertEqual(again_stats.get("itemsParsed"), stats.get("itemsParsed"),
+                             f"{model.name}: round-trip lost instances")
+            self.assertEqual(_tree_signature(again), _tree_signature(tree),
+                             f"{model.name}: round-trip changed the tree")
+            self.assertEqual(serialize_tree_to_rbxmx(again), xml,
+                             f"{model.name}: serialize is not idempotent")
+
+
+def _tree_signature(nodes):
+    """Names, classes, child shape and the properties that survive a round trip."""
+    out = []
+    for node in nodes:
+        props = {k: v for k, v in (node.get("properties") or {}).items()
+                 if not isinstance(v, (dict, list)) or k in ("Size", "Color")}
+        out.append((node.get("name"), node.get("className"),
+                    json.dumps(props, sort_keys=True, default=str),
+                    _tree_signature(node.get("children") or [])))
+    return out
+
+
+class TestV61KitIntegrity(unittest.TestCase):
+    """P3-T6: registry.json, the files on disk, asset-lock.json and modules/Assets.lua
+    are four descriptions of one kit, and nothing checked that they agreed.
+
+    This is the CI-visible half of P1-B3: `update_repo_asset_manifest` now writes
+    atomically and `image_pipeline.py --check` reports drift, but a registry that lists a
+    file which is not there - or an Assets.lua URI that resolves to nothing - is a kit
+    that fails at spawn time in Studio, not at build time here. `tools/verify_licences.py`
+    does the exhaustive hash and licence pass; this test does the *relationship* pass and
+    a deterministic hash sample, so it stays fast enough for `--unit`.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.kit = HERE.parent / "roblox-kit"
+        cls.registry = json.loads(
+            (cls.kit / "assets" / "registry.json").read_text(encoding="utf-8"))
+        cls.rows = cls.registry["assets"]
+        cls.lock = json.loads(
+            (cls.kit / "assets" / "asset-lock.json").read_text(encoding="utf-8"))
+        cls.assets_lua = (cls.kit / "modules" / "Assets.lua").read_text(encoding="utf-8")
+
+    def test_registry_rows_are_complete_and_their_files_exist(self):
+        self.assertEqual(self.registry["schemaVersion"], 1)
+        required = {"path", "name", "assetType", "sha256", "bytes", "license",
+                    "provenance", "category", "thumbnail"}
+        seen = set()
+        for row in self.rows:
+            missing = required - set(row)
+            self.assertFalse(missing, f"{row.get('path')}: missing {sorted(missing)}")
+            self.assertRegex(row["sha256"], r"^[0-9a-f]{64}$", f"{row['path']}: short sha256")
+            self.assertIn(row["assetType"], {"image", "audio", "model", "sky"})
+            self.assertTrue(row["license"], f"{row['path']}: no licence")
+            self.assertNotIn(row["path"], seen, f"{row['path']}: registered twice")
+            seen.add(row["path"])
+            self.assertTrue((HERE.parent / row["path"]).is_file(),
+                            f"{row['path']}: registered but not on disk")
+
+    def test_asset_type_counts_are_the_6_1_0_kit(self):
+        counts = {}
+        for row in self.rows:
+            counts[row["assetType"]] = counts.get(row["assetType"], 0) + 1
+        # Golden on purpose: an asset that goes missing should fail here, not silently
+        # shrink the kit. Update deliberately, with the reason in the commit message.
+        self.assertEqual(counts, {"image": 3705, "model": 520, "sky": 50, "audio": 45})
+        self.assertEqual(len(self.rows), 4320)
+        glb = [r for r in self.rows if r["path"].endswith(".glb")]
+        rbxmx = [r for r in self.rows if r["path"].endswith(".rbxmx")]
+        self.assertEqual((len(glb), len(rbxmx)), (500, 20))
+        on_disk = sorted(p.name for p in (self.kit / "models").glob("*.rbxmx"))
+        self.assertEqual(on_disk, sorted(Path(r["path"]).name for r in rbxmx),
+                         "models/*.rbxmx and the registry list different files")
+
+    def test_asset_lock_and_registry_describe_the_same_files(self):
+        by_path = {r["path"]: r for r in self.rows}
+        images = [r for r in self.rows if r["assetType"] in ("image", "sky")]
+        audio = [r for r in self.rows if r["assetType"] == "audio"]
+        # The lock's "images" bucket covers registered images *and* skies.
+        self.assertEqual(len(self.lock["images"]), len(images))
+        self.assertEqual(len(self.lock["audio"]), len(audio))
+        self.assertEqual(len({v["key"] for v in self.lock["images"].values()}),
+                         len(self.lock["images"]), "duplicate image keys in asset-lock.json")
+        # The two buckets prefix differently, and Assets.lua's URIs follow the same
+        # asymmetry: an image URI is arena_assets/<relPath> (images/ is implied) while an
+        # audio URI is arena_assets/audio/<relPath>. Both resolve on disk, so the test
+        # encodes the convention instead of assuming one rule fits both buckets.
+        checked = 0
+        for bucket, reg_prefix, uri_prefix in (
+                ("images", "roblox-kit/assets/images/", "rbxasset://arena_assets/"),
+                ("audio", "roblox-kit/assets/audio/", "rbxasset://arena_assets/audio/")):
+            for key, entry in self.lock[bucket].items():
+                rel = entry["relPath"]
+                row = by_path.get(reg_prefix + rel)
+                self.assertIsNotNone(row, f"asset-lock {bucket}/{key} -> {reg_prefix + rel} "
+                                          f"is not in registry.json")
+                self.assertEqual(row["bytes"], entry["bytes"], f"{key}: bytes disagree")
+                self.assertTrue(row["sha256"].startswith(entry["sha256"]),
+                                f"{key}: the lock's short sha256 is not a prefix of the "
+                                f"registry's - they are not the same file")
+                self.assertEqual(entry["localUri"], uri_prefix + rel,
+                                 f"{key}: localUri does not follow the {bucket} convention")
+                checked += 1
+        self.assertEqual(checked, 3800)
+
+    def test_assets_lua_uris_resolve_and_match_the_lock(self):
+        uris = re.findall(r'"rbxasset://arena_assets/([^"]+)"', self.assets_lua)
+        self.assertEqual(len(uris), 3800, "Assets.lua and asset-lock.json disagree in size")
+        self.assertEqual(len(set(uris)), len(uris), "Assets.lua repeats a URI")
+        lock_uris = {v["localUri"].split("arena_assets/", 1)[1]
+                     for v in list(self.lock["images"].values()) + list(self.lock["audio"].values())}
+        self.assertEqual(set(uris), lock_uris,
+                         "Assets.lua and asset-lock.json list different assets")
+        for rel in uris:
+            for prefix in ("assets/images/", "assets/"):
+                if (self.kit / prefix / rel).is_file():
+                    break
+            else:
+                self.fail(f"rbxasset://arena_assets/{rel} resolves to no file in the kit")
+        for section in ("Images", "Audio", "Meta"):
+            self.assertIn(f"Assets.{section} = {{", self.assets_lua,
+                          f"Assets.lua lost its {section} table")
+
+    def test_no_unregistered_asset_hides_in_the_kit(self):
+        """Every asset-shaped file under the registry's roots must be registered.
+
+        Two files are legitimately not assets: the skies' own catalogue and the starter
+        place. They are named here so that a *new* unregistered PNG, WAV or GLB fails
+        instead of being invisible to `spawn_prefab` and to Studio.
+        """
+        allowed = {"roblox-kit/assets/images/arena_skies/catalog.json",
+                   "roblox-kit/models/StarterPlace.rbxlx"}
+        extensions = {".png", ".jpg", ".jpeg", ".wav", ".glb", ".rbxmx"}
+        registered = {r["path"] for r in self.rows}
+        root = HERE.parent
+        unregistered = []
+        for base in ("assets/images", "assets/audio", "models"):
+            for path in (self.kit / base).rglob("*"):
+                if not path.is_file() or path.suffix.lower() not in extensions:
+                    continue
+                rel = path.relative_to(root).as_posix()
+                if rel not in registered and rel not in allowed:
+                    unregistered.append(rel)
+        self.assertEqual(unregistered, [], "asset files on disk that registry.json does not list")
+        # And the allowed exceptions are still the only ones, so `allowed` cannot grow
+        # quietly into a dumping ground.
+        present = {rel for rel in allowed if (root / rel).is_file()}
+        self.assertEqual(present, allowed,
+                         "the documented non-asset exceptions changed; update the test")
+
+    def test_prefabs_parse_and_every_required_image_exists_and_is_registered(self):
+        registered = {r["path"] for r in self.rows}
+        prefabs = sorted((self.kit / "prefabs").glob("*.json"))
+        self.assertEqual(len(prefabs), 36, "the prefab count moved; docs/FACTS.md says 36")
+        refs = 0
+        for prefab in prefabs:
+            spec = json.loads(prefab.read_text(encoding="utf-8"))
+            # A missing `name` is legal - spawn_prefab falls back to the filename and the
+            # kit catalogue lists f.stem - but a *different* name would misreport what was
+            # spawned, and six prefabs omit the key entirely.
+            self.assertEqual(spec.get("name", prefab.stem), prefab.stem,
+                             f"{prefab.name}: its `name` disagrees with its filename")
+            self.assertTrue(spec.get("description"), f"{prefab.name}: no description")
+            # `spawn_prefab` reads only `defaultParent`; four prefabs used to declare
+            # `targetParent` instead, which is not an input key anywhere (mcp_core only
+            # *reports* targetParent), so the HUD one silently spawned into Workspace.
+            self.assertNotIn("targetParent", spec,
+                             f"{prefab.name}: `targetParent` is dead data - rename it to "
+                             f"`defaultParent`, which is what spawn_prefab reads")
+            self.assertIn(spec.get("defaultParent"),
+                          {"Workspace", "StarterGui", "Lighting"},
+                          f"{prefab.name}: defaultParent {spec.get('defaultParent')!r} is not "
+                          f"a service these prefabs can spawn into")
+            self.assertIsInstance(spec.get("tree"), list, f"{prefab.name}: tree is not a list")
+            self.assertTrue(spec["tree"], f"{prefab.name}: empty tree")
+            for rel in spec.get("requiredImages") or []:
+                refs += 1
+                path = self.kit / "assets" / "images" / rel
+                self.assertTrue(path.is_file(),
+                                f"{prefab.name} requires {rel}, which is not in the kit "
+                                f"(spawn_prefab skips missing images silently, so this "
+                                f"prefab would spawn untextured)")
+                self.assertIn(path.relative_to(HERE.parent).as_posix(), registered,
+                              f"{prefab.name} requires {rel}, which registry.json does not list")
+        self.assertEqual(refs, 30, "the prefab image references moved")
+
+    def test_drop_in_systems_and_modules_are_the_shape_the_docs_claim(self):
+        categories = sorted(p.name for p in (self.kit / "systems").iterdir() if p.is_dir())
+        self.assertEqual(categories, ["core", "liveops", "mechanics", "monetization", "ui"])
+        systems = [(c.name, p.name) for c in (self.kit / "systems").iterdir() if c.is_dir()
+                   for p in c.iterdir() if p.is_dir()]
+        self.assertEqual(len(systems), 27, "docs/FACTS.md and the README claim 27 systems")
+        for category, name in systems:
+            luau = list((self.kit / "systems" / category / name).rglob("*.lua"))
+            self.assertTrue(luau, f"systems/{category}/{name} has no Luau in it")
+        modules = sorted((self.kit / "modules").glob("*.lua"))
+        self.assertEqual(len(modules), 35, "docs/FACTS.md and the README claim 35 modules "
+                                          "(33 before v6.1.0 added FeatureFlags and Throttle)")
+        self.assertEqual(len(list((self.kit / "templates" / "screens").glob("*.lua"))), 6)
+        templates = json.loads((self.kit / "templates" / "systems.json").read_text(encoding="utf-8"))
+        self.assertTrue(templates.get("version"))
+        names = [s["name"] for s in templates["systems"]]
+        self.assertEqual(len(names), len(set(names)), "templates/systems.json repeats a name")
+        for entry in templates["systems"]:
+            for key in ("name", "category", "title", "description"):
+                self.assertTrue(entry.get(key), f"templates/systems.json: {key} missing")
+
+    def test_a_deterministic_sample_of_registry_hashes_is_real(self):
+        """Spot-check the hashes rather than trusting the registry's own numbers.
+
+        Every 251st row sorted by path, so the sample is stable and covers all four asset
+        types; `tools/verify_licences.py` hashes all 4,320 in CI.
+        """
+        import hashlib
+        by_type = {}
+        for row in self.rows:
+            by_type.setdefault(row["assetType"], []).append(row)
+        # Every type gets a slice, so "the sample happened to miss the skies" cannot
+        # happen again (it did: 4,320 rows every 251st landed on no sky at all).
+        sample = []
+        for kind in sorted(by_type):
+            rows = sorted(by_type[kind], key=lambda r: r["path"])
+            # Six per type whatever the type's size, so a 45-row type is not sampled once.
+            sample.extend(rows[::max(1, len(rows) // 6)][:6])
+        self.assertEqual({r["assetType"] for r in sample},
+                         {"image", "audio", "model", "sky"})
+        self.assertGreaterEqual(len(sample), 20)
+        kinds = set()
+        for row in sample:
+            digest = hashlib.sha256()
+            with (HERE.parent / row["path"]).open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            self.assertEqual(digest.hexdigest(), row["sha256"],
+                             f"{row['path']}: registry sha256 does not match the file")
+            self.assertEqual((HERE.parent / row["path"]).stat().st_size, row["bytes"],
+                             f"{row['path']}: registry bytes do not match the file")
+            kinds.add(row["assetType"])
+        self.assertEqual(kinds, {"image", "audio", "model", "sky"},
+                         "the hash sample missed an asset type")
+
+
+class TestV61OperatorScriptSmoke(unittest.TestCase):
+    """P3-T7: `jobs/*.py` and `tools/*.py` had no tests at all.
+
+    Three properties, all offline: `--help` must work and must not *do* anything (two
+    scripts did the work instead of printing help, and one of them rewrote two tracked kit
+    artifacts - asking a script what it does must never be a mutation), nothing may touch
+    the network at import time, and a script that needs a dependency it does not have must
+    say so instead of raising a traceback.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.repo = HERE.parent
+        cls.scripts = sorted(
+            [p.relative_to(cls.repo).as_posix() for d in ("jobs", "tools", "roblox-bridge/tools")
+             for p in (cls.repo / d).glob("*.py")])
+
+    def test_the_operator_scripts_are_the_ones_we_expect(self):
+        self.assertGreaterEqual(len(self.scripts), 11)
+        for expected in ("jobs/live_acceptance.py", "jobs/drill_studio_kill.py",
+                         "jobs/measure_tunnel_latency.py", "tools/verify_licences.py",
+                         "tools/emit_facts.py", "tools/build_self_test_viewport.py",
+                         "tools/fetch_assets.py", "tools/build_skies.py",
+                         "roblox-bridge/tools/build_release.py",
+                         "roblox-bridge/tools/seed_agent_bus.py",
+                         "roblox-bridge/tools/build_handoff_pdfs.py"):
+            self.assertIn(expected, self.scripts, f"{expected} is gone or was renamed")
+
+    # What these scripts own, and the only thing this test watches. Scoped on purpose:
+    # `self_test` runs a *second concurrent copy* of this whole file as a subprocess, and
+    # that copy's tests legitimately rewrite `roblox-kit/assets/asset-lock.json`,
+    # `modules/Assets.lua` and the generated images. A repo-wide `git status --porcelain`
+    # diff therefore blamed the other process's writes on this test and failed a clean run.
+    # Every path below is written only by one of the scripts under test, so a change here
+    # really is `--help` doing the work.
+    OWNED_FILES = (
+        "docs/FACTS.md",                              # tools/emit_facts.py
+        "roblox-kit/assets/registry.json",            # tools/fetch_assets.py
+        "roblox-kit/assets/screenshots/self-test-viewport.png",   # build_self_test_viewport
+        "roblox-kit/assets/screenshots/self-test-viewport.json",  # build_self_test_viewport
+    )
+    OWNED_DIRS = (
+        "docs",                                       # + handoff PDFs land one level up
+        "handoff",                                    # roblox-bridge/tools/build_handoff_pdfs.py
+        "roblox-kit/assets/screenshots",
+        "roblox-kit/assets/images/arena_skies",       # tools/build_skies.py
+    )
+
+    def _owned_snapshot(self):
+        import hashlib
+        files = {}
+        for rel in self.OWNED_FILES:
+            path = self.repo / rel
+            files[rel] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        dirs = {}
+        for rel in self.OWNED_DIRS:
+            root = self.repo / rel
+            dirs[rel] = (sorted((p.relative_to(root).as_posix(), p.stat().st_size)
+                                for p in root.rglob("*") if p.is_file())
+                         if root.is_dir() else None)
+        return files, dirs
+
+    def test_help_works_and_writes_nothing(self):
+        before_files, before_dirs = self._owned_snapshot()
+        reportlab = _module_available("reportlab")
+        for script in self.scripts:
+            proc = subprocess.run([sys.executable, "-B", script, "--help"],
+                                  capture_output=True, text=True, timeout=300, cwd=str(self.repo))
+            if script.endswith("build_handoff_pdfs.py") and not reportlab:
+                # Its dependency probe is at import time, so --help cannot reach argparse.
+                # That is acceptable *because* it says what is missing and how to install
+                # it, and does not dump a traceback on the operator.
+                self.assertEqual(proc.returncode, 1, f"{script} --help: {proc.stdout}")
+                self.assertIn("missing PDF dependency", proc.stderr + proc.stdout)
+                self.assertIn("pip install", proc.stderr + proc.stdout)
+                self.assertNotIn("Traceback", proc.stderr + proc.stdout)
+                continue
+            self.assertEqual(proc.returncode, 0,
+                             f"{script} --help exited {proc.returncode}\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("usage:", proc.stdout, f"{script} --help printed no usage")
+            self.assertNotIn("Traceback", proc.stderr, f"{script} --help raised")
+            # A script that did its work announces it ("wrote docs/FACTS.md (21 facts)").
+            # Cheap second oracle: help text does not start a line with a write verb.
+            said = proc.stdout + proc.stderr
+            self.assertNotRegex(said, r"(?im)^\s*(wrote|written|regenerated)\b",
+                                f"{script} --help announced a write")
+        after_files, after_dirs = self._owned_snapshot()
+        self.assertEqual(before_files, after_files,
+                         "asking a script for --help rewrote a file it owns:\n"
+                         f"{_diff_lines(str(before_files), str(after_files))}")
+        self.assertEqual(before_dirs, after_dirs,
+                         "asking a script for --help added, removed or resized a file it owns:\n"
+                         f"{_diff_lines(str(before_dirs), str(after_dirs))}")
+
+    def test_nothing_reaches_the_network_on_import(self):
+        probe = (
+            "import socket, sys, runpy, urllib.request\n"
+            "class NetworkAtImport(AssertionError): pass\n"
+            "def deny(*a, **k):\n"
+            "    raise NetworkAtImport('network access while importing ' + sys.argv[1])\n"
+            "socket.socket = deny\n"
+            "socket.create_connection = deny\n"
+            "socket.getaddrinfo = deny\n"
+            "socket.gethostbyname = deny\n"
+            "urllib.request.urlopen = deny\n"
+            "try:\n"
+            "    runpy.run_path(sys.argv[1], run_name='arena_import_probe')\n"
+            "except SystemExit as exc:\n"
+            "    print('SYSTEM_EXIT', exc.code)\n"
+            "except NetworkAtImport as exc:\n"
+            "    print('NETWORK', exc)\n"
+            "    sys.exit(3)\n"
+        )
+        for script in self.scripts:
+            proc = subprocess.run([sys.executable, "-B", "-c", probe, script],
+                                  capture_output=True, text=True, timeout=300, cwd=str(self.repo))
+            self.assertNotEqual(proc.returncode, 3,
+                                f"{script} touches the network at import time: {proc.stdout}")
+            self.assertNotIn("NETWORK", proc.stdout, f"{script}: {proc.stdout}")
+            self.assertNotIn("Traceback", proc.stderr,
+                             f"{script} failed to import cleanly:\n{proc.stderr[-800:]}")
+
+    def test_jobs_say_what_they_need_instead_of_guessing(self):
+        """Without a bridge URL a job must fail loudly, not default into a live call."""
+        for script in ("jobs/live_acceptance.py", "jobs/drill_studio_kill.py",
+                       "jobs/measure_tunnel_latency.py"):
+            proc = subprocess.run([sys.executable, "-B", script, "--url",
+                                   # The token is built by concatenation on purpose: a
+                                   # literal `arb_` + 40 characters in a tracked file is
+                                   # exactly what tools/check_secrets.sh fails on.
+                                   "http://127.0.0.1:1", "--token", "arb_" + "0" * 40],
+                                  capture_output=True, text=True, timeout=300, cwd=str(self.repo))
+            self.assertNotEqual(proc.returncode, 0,
+                                f"{script} reported success against a dead bridge")
+            self.assertNotIn("Traceback", proc.stderr,
+                             f"{script} crashed instead of reporting:\n{proc.stderr[-800:]}")
+            combined = proc.stdout + proc.stderr
+            self.assertTrue(combined.strip(), f"{script} failed silently")
+
+
+def _module_available(name):
+    import importlib.util
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _diff_lines(before, after):
+    return "\n".join(f"  + {line}" for line in after.splitlines()
+                     if line not in before.splitlines()) or "  (nothing new; a change reverted)"
+
+# Classes that bind a real port and drive the bridge over HTTP. Measured with
+# --fast on Python 3.11: these 7 hold ~65 s of the ~71 s (TestV61SecurityHardening
+# 31.5 s / TestV5OpsPlatform 22.8 s / TestV55DiscoveryTunnelAndSecurity 10.4 s and
+# four under 3 s); every other class together runs in ~2 s, most of it the eleven
+# operator-script `--help` subprocesses in TestV61OperatorScriptSmoke. `--unit` runs only
+# the others, for iterating on pure helpers. A new HTTP class that is not listed here only
+# makes --unit slower - it cannot make a run wrong, and CI always runs everything.
+def _write_synthetic_kit(owner: Path) -> Path:
+    """A four-asset kit carrying all four self-descriptions, at `owner/roblox-kit`.
+
+    `audit_kit_integrity_report` resolves registry rows against `kit.parent`, so the
+    synthetic kit has to sit one level down exactly like the real one does. Deliberately
+    tiny: the point of these cases is which counter a mutation moves, not scale.
+    """
+    kit = owner / "roblox-kit"
+    bodies = {
+        "assets/images/a.png": b"synthetic-png-a",
+        "assets/images/sky/b.png": b"synthetic-png-b",
+        "assets/audio/c.wav": b"synthetic-wav-c",
+        "models/d.glb": b"synthetic-glb-d",
+    }
+    kinds = {"a.png": "image", "b.png": "sky", "c.wav": "audio", "d.glb": "model"}
+    rows = []
+    for rel, body in bodies.items():
+        target = kit / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+        rows.append({
+            "path": f"roblox-kit/{rel}",
+            "name": Path(rel).stem,
+            "assetType": kinds[Path(rel).name],
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "bytes": len(body),
+            "license": "CC0",
+            "provenance": "synthetic-test-kit",
+            "category": "test",
+            "thumbnail": None,
+        })
+    (kit / "assets").mkdir(parents=True, exist_ok=True)
+    (kit / "assets" / "registry.json").write_text(
+        json.dumps({"schemaVersion": 1, "assets": rows}, indent=2), encoding="utf-8")
+
+    lock = {"version": 1, "images": {}, "audio": {}}
+    for rel, body in bodies.items():
+        if rel.startswith("assets/images/"):
+            bucket, rel_path, prefix = "images", rel[len("assets/images/"):], "rbxasset://arena_assets/"
+        elif rel.startswith("assets/audio/"):
+            bucket, rel_path, prefix = "audio", rel[len("assets/audio/"):], "rbxasset://arena_assets/audio/"
+        else:
+            continue  # models are not lock entries in the real kit either
+        key = Path(rel).stem
+        lock[bucket][key] = {
+            "key": key, "relPath": rel_path, "bytes": len(body),
+            "sha256": hashlib.sha256(body).hexdigest()[:16],
+            "localUri": prefix + rel_path, "cloudUri": None,
+        }
+    (kit / "assets" / "asset-lock.json").write_text(json.dumps(lock, indent=2), encoding="utf-8")
+
+    lua = ["local Assets = {}", ""]
+    for section in ("Images", "Audio"):
+        lua.append(f"Assets.{section} = {{")
+        for key, entry in lock[section.lower()].items():
+            lua.append(f'\t{key} = "{entry["localUri"]}",')
+        lua.append("}")
+    lua.append("Assets.Meta = {")
+    for key, entry in lock["images"].items():
+        lua.append(f'\t{key} = {{ relPath = "{entry["relPath"]}" }},')
+    lua.append("}")
+    lua.append("return Assets")
+    (kit / "modules").mkdir(parents=True, exist_ok=True)
+    (kit / "modules" / "Assets.lua").write_text("\n".join(lua) + "\n", encoding="utf-8")
+    return kit
+
+
+def _read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class TestV61KitIntegrityAuditTool(unittest.TestCase):
+    """P5-M1 — `audit_kit_integrity`, and the report function behind it.
+
+    The kit describes itself four times over (registry.json, the files on disk,
+    asset-lock.json, modules/Assets.lua) and P3-T6 added a test that the four agree. This
+    puts the *same function* behind an agent-facing tool, so an agent asking "is the kit
+    intact?" and `make ci` asking it cannot drift apart: one implementation, two callers.
+
+    Every sabotage case below is asserted against the counter it must move, because a
+    cross-check that returns `ok: false` for the wrong reason is not a cross-check.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        # Read-only and offline: no peer, no Studio, no writes.
+        cls.report = audit_kit_integrity_report()
+
+    def test_the_real_kit_reports_clean(self):
+        r = self.report
+        self.assertTrue(r["ok"], json.dumps({"errors": r["errors"], "rowProblems": r["rowProblems"],
+                                             "lockDrift": r["lockDrift"],
+                                             "assetsLuaDrift": r["assetsLuaDrift"],
+                                             "missingFromDisk": r["missingFromDisk"],
+                                             "unregisteredOnDisk": r["unregisteredOnDisk"]})[:900])
+        self.assertEqual(r["errors"], [])
+        for key in ("missingFromDiskTotal", "unregisteredOnDiskTotal", "rowProblemsTotal",
+                    "lockDriftTotal", "assetsLuaDriftTotal", "manifestDriftTotal",
+                    "hashMismatchesTotal"):
+            self.assertEqual(r[key], 0, key)
+        self.assertTrue(r["manifestChecked"])
+        self.assertEqual(r["checked"]["registryRows"], 4320)
+        self.assertEqual(r["checked"]["assetFilesOnDisk"], 4320)
+        self.assertEqual(r["checked"]["lockEntries"], 3800)
+        self.assertEqual(r["checked"]["assetsLuaUris"], 3800)
+        self.assertEqual(r["checked"]["manifestCount"], 3755)
+        self.assertEqual(r["checked"]["manifestAudioCount"], 45)
+        # Same goldens as TestV61KitIntegrity, reached through the tool's own function.
+        self.assertEqual({k: r["counts"][k] for k in ("image", "model", "sky", "audio")},
+                         {"image": 3705, "model": 520, "sky": 50, "audio": 45})
+
+    def test_the_sampled_hash_leg_actually_hashes(self):
+        # Off by default, so this is the only test that the hashing branch runs at all.
+        # `import hashlib` was once missing from mcp_core and the clean run still passed.
+        r = audit_kit_integrity_report(verify_hashes=True)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["checked"]["hashesChecked"], 16)   # 4 picks x 4 assetTypes
+        self.assertEqual(r["hashMismatchesTotal"], 0)
+
+    def test_tool_surface_matches_the_function(self):
+        via_tool = execute_tool(None, "audit_kit_integrity", {"limit": 3})
+        self.assertTrue(via_tool["ok"])
+        self.assertEqual(via_tool["checked"]["registryRows"], self.report["checked"]["registryRows"])
+        self.assertEqual(via_tool["checked"]["lockEntries"], self.report["checked"]["lockEntries"])
+        # A limit clips the *lists*, never the totals: a caller must not read a short list
+        # as "few findings".
+        self.assertEqual(via_tool["missingFromDiskTotal"], self.report["missingFromDiskTotal"])
+
+    def test_hostile_kit_roots_are_refused(self):
+        for bad in ("/etc", "../../etc", "~", "roblox-kit/../../.."):
+            with self.subTest(kitRoot=bad):
+                with self.assertRaises(UnsafePathError):
+                    execute_tool(None, "audit_kit_integrity", {"kitRoot": bad})
+
+    def test_a_kit_root_outside_the_default_skips_only_the_manifest_leg(self):
+        tmp = Path(tempfile.mkdtemp(prefix="arena-kit-self-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        kit = _write_synthetic_kit(tmp)
+        r = audit_kit_integrity_report(kit_root=str(kit))
+        self.assertTrue(r["ok"], json.dumps(r["errors"]) + json.dumps(r["lockDrift"])[:400])
+        # The manifest check always reads the repository's own kit, so for any other root it
+        # must say it was skipped - not silently report manifestChecked false, which would
+        # read as a failure, and not quietly run against the wrong directory.
+        self.assertFalse(r["manifestChecked"])
+        self.assertIn("skipped", r["checked"]["manifest"])
+        self.assertEqual(r["checked"]["registryRows"], 4)
+        self.assertEqual(r["counts"]["image"], 1)
+
+    def test_sabotaged_kits_fire_the_counter_they_should(self):
+        def mutate_deleted_file(kit):
+            (kit / "assets" / "images" / "a.png").unlink()
+            return "missingFromDiskTotal"
+
+        def mutate_stray_file(kit):
+            (kit / "assets" / "images" / "stray.png").write_bytes(b"not registered")
+            return "unregisteredOnDiskTotal"
+
+        def mutate_lock_bytes(kit):
+            lock = _read_json(kit / "assets" / "asset-lock.json")
+            lock["images"]["a"]["bytes"] += 1
+            (kit / "assets" / "asset-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            return "lockDriftTotal"
+
+        def mutate_lock_sha(kit):
+            lock = _read_json(kit / "assets" / "asset-lock.json")
+            lock["images"]["a"]["sha256"] = "0" * 16
+            (kit / "assets" / "asset-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            return "lockDriftTotal"
+
+        def mutate_lock_uri(kit):
+            lock = _read_json(kit / "assets" / "asset-lock.json")
+            lock["images"]["a"]["localUri"] = "rbxasset://arena_assets/wrong/a.png"
+            (kit / "assets" / "asset-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            return "lockDriftTotal"
+
+        def mutate_lock_orphan(kit):
+            lock = _read_json(kit / "assets" / "asset-lock.json")
+            lock["images"]["ghost"] = dict(lock["images"]["a"], key="ghost", relPath="ghost.png")
+            (kit / "assets" / "asset-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            return "lockDriftTotal"
+
+        def mutate_lock_count(kit):
+            lock = _read_json(kit / "assets" / "asset-lock.json")
+            del lock["audio"]["c"]
+            (kit / "assets" / "asset-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            return "lockDriftTotal"
+
+        def mutate_lock_duplicate_relpath(kit):
+            lock = _read_json(kit / "assets" / "asset-lock.json")
+            lock["images"]["aCopy"] = dict(lock["images"]["a"], key="aCopy")
+            (kit / "assets" / "asset-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+            return "lockDriftTotal"
+
+        def mutate_registry_missing_field(kit):
+            reg = _read_json(kit / "assets" / "registry.json")
+            del reg["assets"][0]["license"]
+            (kit / "assets" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+            return "rowProblemsTotal"
+
+        def mutate_registry_short_sha(kit):
+            reg = _read_json(kit / "assets" / "registry.json")
+            reg["assets"][0]["sha256"] = "abc123"
+            (kit / "assets" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+            return "rowProblemsTotal"
+
+        def mutate_registry_duplicate_row(kit):
+            reg = _read_json(kit / "assets" / "registry.json")
+            reg["assets"].append(dict(reg["assets"][0]))
+            (kit / "assets" / "registry.json").write_text(json.dumps(reg), encoding="utf-8")
+            return "rowProblemsTotal"
+
+        def mutate_lua_dropped_uri(kit):
+            lua = (kit / "modules" / "Assets.lua").read_text(encoding="utf-8")
+            (kit / "modules" / "Assets.lua").write_text(
+                lua.replace('\ta = "rbxasset://arena_assets/a.png",\n', ""), encoding="utf-8")
+            return "assetsLuaDriftTotal"
+
+        def mutate_lua_invented_uri(kit):
+            lua = (kit / "modules" / "Assets.lua").read_text(encoding="utf-8")
+            (kit / "modules" / "Assets.lua").write_text(
+                lua.replace("Assets.Meta = {",
+                            'Assets.Meta = {\n\tghost = "rbxasset://arena_assets/ghost.png",'),
+                encoding="utf-8")
+            return "assetsLuaDriftTotal"
+
+        def mutate_lua_lost_section(kit):
+            lua = (kit / "modules" / "Assets.lua").read_text(encoding="utf-8")
+            (kit / "modules" / "Assets.lua").write_text(lua.replace("Assets.Meta = {", "Meta = {"),
+                                                        encoding="utf-8")
+            return "assetsLuaDriftTotal"
+
+        def mutate_tampered_content(kit):
+            (kit / "assets" / "images" / "a.png").write_bytes(b"same size, different bytes!")
+            return "hashMismatchesTotal"
+
+        def mutate_unreadable_registry(kit):
+            (kit / "assets" / "registry.json").write_text("{ not json", encoding="utf-8")
+            return "errors"
+
+        def mutate_missing_modules(kit):
+            shutil.rmtree(kit / "modules")
+            return "errors"
+
+        cases = [
+            mutate_deleted_file, mutate_stray_file, mutate_lock_bytes, mutate_lock_sha,
+            mutate_lock_uri, mutate_lock_orphan, mutate_lock_count,
+            mutate_lock_duplicate_relpath, mutate_registry_missing_field,
+            mutate_registry_short_sha, mutate_registry_duplicate_row, mutate_lua_dropped_uri,
+            mutate_lua_invented_uri, mutate_lua_lost_section, mutate_tampered_content,
+            mutate_unreadable_registry, mutate_missing_modules,
+        ]
+        for case in cases:
+            tmp = Path(tempfile.mkdtemp(prefix="arena-kit-sabotage-"))
+            self.addCleanup(shutil.rmtree, tmp, True)
+            kit = _write_synthetic_kit(tmp)
+            counter = case(kit)
+            with self.subTest(sabotage=case.__name__):
+                r = audit_kit_integrity_report(kit_root=str(kit), verify_hashes=True)
+                self.assertFalse(r["ok"], f"{case.__name__} reported a clean kit")
+                # `errors` is a list of strings, everything else a Total counter.
+                value = r[counter] if counter != "errors" else len(r[counter])
+                self.assertGreater(value, 0, f"{case.__name__} left {counter} empty")
+
+    def test_a_kit_root_that_is_not_a_directory_is_an_error_not_a_crash(self):
+        tmp = Path(tempfile.mkdtemp(prefix="arena-kit-notdir-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        r = audit_kit_integrity_report(kit_root=str(tmp / "nope"))
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("not a directory" in e for e in r["errors"]), r["errors"])
+
+    def test_limit_clips_the_lists_but_never_the_totals(self):
+        tmp = Path(tempfile.mkdtemp(prefix="arena-kit-limit-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        kit = _write_synthetic_kit(tmp)
+        for rel in ("x1.png", "x2.png", "x3.png"):
+            (kit / "assets" / "images" / rel).write_bytes(b"stray")
+        clipped = audit_kit_integrity_report(kit_root=str(kit), limit=1)
+        full = audit_kit_integrity_report(kit_root=str(kit), limit=100)
+        self.assertEqual(len(clipped["unregisteredOnDisk"]), 1)
+        self.assertEqual(clipped["unregisteredOnDiskTotal"], 3)
+        self.assertEqual(full["unregisteredOnDiskTotal"], 3)
+        self.assertEqual(len(full["unregisteredOnDisk"]), 3)
+
+
+class TestV61AssetReferences(unittest.TestCase):
+    """P5-M1 — `audit_asset_references`: what a place points at versus what the kit ships.
+
+    The kit's 3,800 lock entries all carry `cloudUri: null`, so the kit publishes *no*
+    Roblox cloud ids and `rbxassetid://` references cannot be resolved against it. Judging
+    them anyway would be thousands of false positives, so the report carries
+    `manifestTracksCloudIds` and says so in `note` instead of inventing findings.
+    """
+
+    TREE = {
+        "name": "Workspace", "className": "Workspace", "path": "Workspace",
+        "properties": {"Texture": "rbxasset://arena_assets/kenney_fetched/2d/Flag Pack/AD.png"},
+        "attributes": {"IconUri": "rbxasset://arena_assets/deleted_from_kit.png"},
+        "children": [{
+            "name": "Decal", "className": "Decal", "path": "Workspace.Decal",
+            "structuredProperties": {"Texture": {"__t": "Content",
+                                                 "v": "rbxasset://arena_assets/nope.png"}},
+            "children": [],
+        }],
+    }
+    SCRIPTS = [{
+        "path": "ServerScriptService.Loader",
+        "source": (
+            'local Assets = require(game.ReplicatedStorage.Shared.Assets)\n'
+            '-- local old = "rbxasset://arena_assets/deleted_from_kit.png"\n'
+            'local flag = "rbxasset://arena_assets/kenney_fetched/2d/Flag Pack/AD.png"\n'
+            'local again = "rbxasset://arena_assets/kenney_fetched/2d/Flag Pack/AD.png"\n'
+            'local third = "rbxasset://arena_assets/kenney_fetched/2d/Flag Pack/AD.png"\n'
+            'local cloud = "rbxassetid://777"\n'
+            'return {flag, again, third, cloud}\n'
+        ),
+    }]
+
+    def report(self, **kw):
+        from asset_reference_audit import audit_asset_reference_report
+        return audit_asset_reference_report(tree=self.TREE, scripts=self.SCRIPTS, **kw)
+
+    def test_missing_kit_assets_are_found_in_properties_and_scripts(self):
+        r = self.report()
+        self.assertFalse(r["ok"])
+        self.assertEqual(sorted(m["uri"] for m in r["missingKitAssets"]),
+                         ["rbxasset://arena_assets/deleted_from_kit.png",
+                          "rbxasset://arena_assets/nope.png"])
+        self.assertEqual(r["missingKitAssetsTotal"], 2)
+        # A URI whose path contains spaces is one reference, not three truncated ones. This
+        # was a real false positive: kit paths legitimately contain spaces, and a
+        # whitespace-delimited scan reported "kenney_fetched/2d/Flag" as a missing asset.
+        self.assertEqual({d["value"] for d in r["duplicateReferences"]},
+                         {"kenney_fetched/2d/Flag Pack/AD.png"})
+        for missing in r["missingKitAssets"]:
+            self.assertNotIn("Flag", missing["uri"])
+
+    def test_a_reference_repeated_three_times_is_one_duplicate_finding(self):
+        r = self.report()
+        dupes = {d["value"]: d for d in r["duplicateReferences"]}
+        self.assertEqual(r["duplicateReferencesTotal"], len(r["duplicateReferences"]))
+        dupe = dupes["kenney_fetched/2d/Flag Pack/AD.png"]
+        # One property plus three script lines. Collapsing the three lines into one - which
+        # the dedup used to do, because its key ignored line numbers - reported count 2 and
+        # hid two of the three places an agent would have to edit.
+        self.assertEqual(dupe["count"], 4)
+        self.assertEqual(dupe["where"], ["Workspace.Texture",
+                                         "ServerScriptService.Loader:3",
+                                         "ServerScriptService.Loader:4",
+                                         "ServerScriptService.Loader:5"])
+
+    def test_a_commented_out_reference_is_tagged_and_never_a_finding(self):
+        r = self.report()
+        self.assertEqual(r["scanned"]["commentedReferences"], 1)
+        self.assertEqual(len(r["commentedReferences"]), 1)
+        tagged = r["commentedReferences"][0]
+        self.assertEqual(tagged["line"], 2)
+        self.assertEqual(tagged["value"], "deleted_from_kit.png")
+        # `deleted_from_kit.png` is missing from the kit, but only the *live* attribute
+        # reference to it may be reported; the comment must not add a second location.
+        live = [m for m in r["missingKitAssets"] if m["uri"].endswith("deleted_from_kit.png")]
+        self.assertEqual(len(live), 1)
+        self.assertEqual(r["scanned"]["commentedReferences"], 1)
+
+    def test_cloud_ids_are_reported_but_not_judged_because_the_kit_tracks_none(self):
+        r = self.report()
+        self.assertFalse(r["manifestTracksCloudIds"])
+        self.assertEqual(r["cloudIdsTotal"], 1)
+        self.assertEqual(r["cloudIds"][0]["id"], "777")
+        self.assertEqual(r["unknownCloudIdsTotal"], 0)
+        self.assertEqual(r["conflictingIdsTotal"], 0)
+        self.assertIn("cloudUri", r.get("note", ""))
+
+    def test_the_kit_manifest_leg_reads_the_real_lock(self):
+        from asset_reference_audit import load_kit_manifest
+        manifest = load_kit_manifest()
+        self.assertEqual(manifest["errors"], [])
+        self.assertEqual(len(manifest["kitUris"]), 3800)
+        self.assertEqual(manifest["cloudIds"], set())
+        self.assertFalse(manifest["manifestTracksCloudIds"])
+        # The URI whose path has spaces must be in the manifest verbatim.
+        self.assertIn("kenney_fetched/2d/Flag Pack/AD.png", manifest["kitUris"])
+
+    def test_collect_references_covers_properties_structured_attributes_and_sources(self):
+        from asset_reference_audit import collect_references
+        refs = collect_references(self.TREE, self.SCRIPTS)
+        origins = sorted({ref["origin"] for ref in refs})
+        self.assertEqual(origins, ["attributes", "properties", "script", "structuredProperties"])
+        kinds = sorted({ref["kind"] for ref in refs})
+        self.assertEqual(kinds, ["cloud", "kit"])
+        # Every reference carries enough context to be actionable.
+        for ref in refs:
+            self.assertTrue(ref["where"], ref)
+            self.assertIn("comment", ref)
+
+    def test_limit_clips_lists_not_totals(self):
+        r = self.report(limit=1)
+        self.assertLessEqual(len(r["missingKitAssets"]), 1)
+        self.assertEqual(r["missingKitAssetsTotal"], 2)
+
+    def test_tool_surface_runs_offline_from_supplied_tree_and_scripts(self):
+        r = execute_tool(None, "audit_asset_references", {"tree": self.TREE, "scripts": self.SCRIPTS})
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["missingKitAssetsTotal"], 2)
+        self.assertFalse(r["scanned"]["liveTree"])
+        self.assertFalse(r["scanned"]["liveScripts"])
+        self.assertIsNone(r["scanned"]["root"])
+
+    def test_a_clean_place_reports_ok(self):
+        tree = {"name": "Workspace", "className": "Workspace", "path": "Workspace",
+                "properties": {"Texture": "rbxasset://arena_assets/kenney_fetched/2d/Flag Pack/AD.png"},
+                "children": []}
+        from asset_reference_audit import audit_asset_reference_report
+        r = audit_asset_reference_report(tree=tree, scripts=[])
+        self.assertTrue(r["ok"], json.dumps(r["missingKitAssets"]) + json.dumps(r["errors"]))
+        self.assertEqual(r["missingKitAssetsTotal"], 0)
+
+
+class TestV61RunTestezSuite(unittest.TestCase):
+    """P5-M1 — `run_testez_suite`: run a local `tests/` directory inside Studio.
+
+    The repo ships TestEZ-style `*.spec.lua` files and no TestEZ at all, so nothing ever
+    executed them. This composes primitives that already exist — build a scratch container,
+    hand the runner to `run_studio_tests` (the StudioTestService path, so the session is
+    reported and torn down by that machinery), delete the container — rather than adding a
+    Studio capability.
+
+    What CI can and cannot prove here is stated plainly: the runner source is checked with
+    the repository's own Luau toolchain, the install/run/cleanup plumbing is exercised
+    against the mock peer, and the shim's DSL coverage is cross-checked against the specs by
+    text. Nothing here executes Luau, so per-spec results stay operator-verify.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.port = _free_port()
+        cls.token = "testez-suite-secret"
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+        cls.state_dir = tempfile.mkdtemp(prefix="arena-v61-testez-")
+        cls.httpd, cls.state = create_http_server(
+            host="127.0.0.1", port=cls.port, token=cls.token, state_dir=cls.state_dir)
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.stop_mock = threading.Event()
+        cls.mock_thread = threading.Thread(
+            target=run_mock_loop, args=(cls.base_url, cls.token, cls.stop_mock), daemon=True)
+        cls.mock_thread.start()
+        for _ in range(80):
+            if cls.state.direct_dispatch("health", {})["studio_connected"]:
+                break
+            threading.Event().wait(0.05)
+        cls.client = BridgeClient(base_url=cls.base_url, token=cls.token)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop_mock.set()
+        cls.state._reaper_stop.set()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.state_dir, ignore_errors=True)
+
+    def tool(self, name: str, args: dict) -> dict:
+        return execute_tool(self.client, name, args)
+
+    def children_of(self, path: str) -> list:
+        job = self.client.submit_job("inspect", {"path": path, "depth": 1}, wait=25.0, dm="edit")
+        payload = job.get("result", job)
+        return [c.get("name") for c in (payload.get("children") or [])]
+
+    def test_the_throw_matcher_branches_are_the_documented_truth_table(self):
+        """Pin `.to.throw()` semantics, the one matcher that is easy to invert.
+
+        CI has no Luau runtime, so this cannot run the shim: it transliterates the branch
+        structure and then asserts the source still has that structure, so editing the Luau
+        without re-deriving the table fails here. `expect(f).never.to.throw("x")` means
+        "does not throw *that* error", so the message participates in both directions.
+        """
+        from testez_runner import RUNNER_SOURCE
+
+        def fails(negated: bool, threw: bool, err, wanted) -> bool:
+            matched = threw and (wanted is None or wanted in str(err))
+            return matched if negated else not matched
+
+        cases = [
+            (False, True,  "server-only",   None,     False),  # threw, as asked
+            (False, False, None,            None,     True),   # returned, expected a throw
+            (False, True,  "server-only",   "server", False),  # message matches
+            (False, True,  "other problem", "server", True),   # threw something else
+            (False, False, None,            "server", True),   # nothing thrown at all
+            (True,  False, None,            None,     False),  # never.throw, returned
+            (True,  True,  "server-only",   None,     True),   # never.throw, but threw
+            (True,  True,  "other problem", "server", False),  # threw, not that message
+            (True,  True,  "server-only",   "server", True),   # threw exactly that
+            (True,  False, None,            "server", False),  # nothing thrown
+        ]
+        for negated, threw, err, wanted, must_fail in cases:
+            with self.subTest(negated=negated, threw=threw, wanted=wanted):
+                self.assertEqual(fails(negated, threw, err, wanted), must_fail)
+        # The coupling: if these lines change, the table above has to be re-derived.
+        for fragment in ("local matched = threw and (wanted == nil or string.find(tostring(err), wanted, 1, true) ~= nil)",
+                         "if state.negated then\n\t\t\tif matched then",
+                         "elseif not matched then"):
+            self.assertIn(fragment, RUNNER_SOURCE, fragment[:60])
+
+    def test_the_runner_source_passes_the_repository_luau_toolchain(self):
+        from testez_runner import render_runner_source
+        res = run_luau_check(code=render_runner_source())["results"][0]
+        if not res["toolchainAvailable"]:
+            self.skipTest("no Luau toolchain on this host")
+        self.assertTrue(res["syntaxOk"], res["compileErrors"])
+        self.assertEqual(res["undefinedGlobals"], [])
+        self.assertEqual(res["unusedVariables"], [])
+
+    def test_the_bundled_shim_covers_every_construct_the_kit_specs_use(self):
+        # The shim is a subset of TestEZ on purpose. The gate is that the subset covers what
+        # the repo actually ships: a spec using something else must fail here, not run under
+        # a shim that cannot execute it. Every `*.spec.lua` in the repository is in scope -
+        # `roblox-kit/modules/tests/` as well as the systems' `tests/` directories - because
+        # narrowing the glob is how `FeatureFlags.spec.lua`'s `.to.throw()` was missed once.
+        from testez_runner import scan_spec_dsl
+        specs = sorted(HERE.parent.rglob("*.spec.lua"))
+        self.assertEqual(len(specs), 5, [s.name for s in specs])
+        for spec in specs:
+            with self.subTest(spec=str(spec.relative_to(HERE.parent))):
+                scan = scan_spec_dsl(spec.read_text(encoding="utf-8"))
+                self.assertEqual(scan["unsupportedDsl"], [])
+                self.assertEqual(scan["unsupportedMatchers"], [])
+                self.assertIn("describe", scan["dsl"])
+                self.assertIn("expect", scan["dsl"])
+
+    def test_scan_spec_dsl_reports_gaps_and_does_not_invent_them(self):
+        from testez_runner import scan_spec_dsl
+        cases = [
+            ('beforeAll(function() end)', ["beforeAll"], []),
+            ('expect(1).to.be.a("number")', [], ["a"]),
+            ('expect(x).never.to.be.ok()', [], []),
+            # A matcher's *arguments* are field accesses, not matchers. Greedy scanning here
+            # once reported SCHEMA/MusicVolume/default as three unsupported matchers.
+            ('expect(out.MusicVolume).to.equal(CFG.SCHEMA.MusicVolume.default)', [], []),
+            ('local t = { describe = 1 } print(t.describe)', [], []),
+            ('expect(a).to.be.near(1.5, 0.01)', [], []),
+            ('expect(function() error("x") end).to.throw()', [], []),
+            ('expect(f).never.to.throw("server-only")', [], []),
+        ]
+        for source, want_dsl, want_matchers in cases:
+            with self.subTest(source=source):
+                scan = scan_spec_dsl(source)
+                self.assertEqual(scan["unsupportedDsl"], want_dsl)
+                self.assertEqual(scan["unsupportedMatchers"], want_matchers)
+
+    def test_it_installs_runs_and_removes_the_container_again(self):
+        before = self.children_of("ServerStorage")
+        self.assertNotIn("ArenaTestSuites", before)
+        out = self.tool("run_testez_suite",
+                        {"testsDir": "roblox-kit/systems/liveops/leaderboard/tests"})
+        try:
+            self.assertEqual(out["installed"], 1)
+            self.assertEqual(out["specs"], ["Leaderboard"])
+            self.assertEqual(out["container"], "ServerStorage.ArenaTestSuites")
+            self.assertEqual(out["shimGapsTotal"], 0)
+            self.assertTrue(out["containerRemoved"])
+            self.assertTrue(out["ok"])
+            # The session went through run_studio_tests, so it is a StudioTestService run.
+            self.assertEqual(out["session"]["mode"], "run")
+            self.assertEqual(out["session"]["runner"], out["session"]["runner"])
+            self.assertIn("ArenaSpecRunner", json.dumps(out["session"].get("suites")))
+        finally:
+            self.assertNotIn("ArenaTestSuites", self.children_of("ServerStorage"))
+
+    def test_keep_container_leaves_the_specs_installed_for_follow_up_luau(self):
+        out = self.tool("run_testez_suite", {
+            "testsDir": "roblox-kit/systems/mechanics/checkpoint-respawn/tests",
+            "keepContainer": True})
+        try:
+            self.assertIn("keepContainer", out["containerRemoved"])
+            children = self.children_of("ServerStorage.ArenaTestSuites")
+            self.assertIn("CheckpointOrder.spec", children)
+            self.assertIn("ArenaSpecRunner", children)
+        finally:
+            self.client.submit_job("delete", {"paths": ["ServerStorage.ArenaTestSuites"]},
+                                   wait=25.0, dm="edit")
+        self.assertNotIn("ArenaTestSuites", self.children_of("ServerStorage"))
+
+    def test_a_spec_the_shim_cannot_run_is_reported_not_silently_green(self):
+        gap_dir = HERE / "tmp_testez_gap_spec"
+        gap_dir.mkdir(exist_ok=True)
+        self.addCleanup(shutil.rmtree, gap_dir, True)
+        (gap_dir / "Gap.spec.lua").write_text(
+            'return function()\n\tbeforeAll(function() end)\n\texpect(1).to.be.a("number")\nend\n',
+            encoding="utf-8")
+        out = self.tool("run_testez_suite", {"testsDir": "roblox-bridge/tmp_testez_gap_spec"})
+        self.assertEqual(out["shimGapsTotal"], 1)
+        self.assertEqual(out["shimGaps"][0]["spec"], "Gap.spec")
+        self.assertEqual(sorted(out["shimGaps"][0]["unsupported"]), ["a", "beforeAll"])
+        self.assertIn("shimGaps", out["note"])
+        self.assertTrue(out["containerRemoved"])
+
+    def test_bad_arguments_are_refused_before_anything_is_installed(self):
+        cases = [
+            ({}, "testsDir is required"),
+            ({"testsDir": "/etc/passwd"}, None),                      # UnsafePathError
+            ({"testsDir": "../../etc"}, None),                         # UnsafePathError
+            ({"testsDir": "roblox-kit/modules"}, "no *.spec.lua"),
+            ({"testsDir": "roblox-kit/systems/ui/settings-menu/tests",
+              "container": "Bad-Name"}, "dot-separated"),
+            ({"testsDir": "roblox-kit/systems/ui/settings-menu/tests",
+              "container": "Workspace"}, "inside a service"),
+        ]
+        for args, fragment in cases:
+            with self.subTest(args=args):
+                with self.assertRaises((ValueError, UnsafePathError)) as ctx:
+                    self.tool("run_testez_suite", args)
+                if fragment:
+                    self.assertIn(fragment, str(ctx.exception))
+        self.assertNotIn("ArenaTestSuites", self.children_of("ServerStorage"))
+
+    def test_max_specs_clamps_toward_the_stricter_bound(self):
+        # A nonsense maxSpecs must never install *more* than asked: 0 becomes 1, not the
+        # 50-spec default, and 9999 becomes the schema's 200.
+        for asked, want in ((0, 1), (1, 1), (9999, 200)):
+            with self.subTest(maxSpecs=asked):
+                out = self.tool("run_testez_suite", {
+                    "testsDir": "roblox-kit/systems/liveops/leaderboard/tests",
+                    "maxSpecs": asked})
+                self.assertEqual(out["maxSpecs"], want)
+        self.assertNotIn("ArenaTestSuites", self.children_of("ServerStorage"))
+
+    def test_the_three_new_tools_are_gated_exactly_as_their_annotations_claim(self):
+        from mcp_core import CONFIRM_GATED_TOOLS, is_tool_call_read_only
+        # Installing specs writes into the place, so it is confirmation-gated and never
+        # read-only. The two audits read files and a tree, so they are the opposite.
+        self.assertIn("run_testez_suite", CONFIRM_GATED_TOOLS)
+        self.assertFalse(is_tool_call_read_only("run_testez_suite", {}))
+        for name in ("audit_kit_integrity", "audit_asset_references"):
+            self.assertNotIn(name, CONFIRM_GATED_TOOLS)
+            self.assertTrue(is_tool_call_read_only(name, {}))
+        specs = {s["name"]: s for s in TOOL_SPECS}
+        for name, want_read_only in (("audit_kit_integrity", True),
+                                     ("audit_asset_references", True),
+                                     ("run_testez_suite", False)):
+            ann = specs[name]["annotations"]
+            self.assertEqual(ann["readOnlyHint"], want_read_only, name)
+            self.assertEqual(ann["destructiveHint"], False, name)
+            self.assertEqual(ann["idempotentHint"], True, name)
+        self.assertEqual(specs["run_testez_suite"]["inputSchema"]["required"], ["testsDir"])
+
+    def test_a_read_only_inspector_token_sees_the_audits_and_not_the_suite_runner(self):
+        # `INSPECTOR_MIXED_TOOLS` is for writers that have a read-only mode. The two audits
+        # are annotated read-only and so are visible on their own; `run_testez_suite` writes
+        # on every invocation, so a read-only token must neither see it nor be able to call it.
+        dispatcher = MCPDispatcher(BridgeClient(read_only=True))
+        advertised = {t["name"] for t in dispatcher.visible_tools()}
+        self.assertIn("audit_kit_integrity", advertised)
+        self.assertIn("audit_asset_references", advertised)
+        self.assertNotIn("run_testez_suite", advertised)
+        self.assertTrue(dispatcher._invoke_tool(
+            "run_testez_suite", {"testsDir": "roblox-kit/systems/ui/settings-menu/tests"})["isError"])
+
+    def test_search_tools_read_only_finds_the_audits_but_not_the_suite_runner(self):
+        listed = {r["name"] for r in execute_tool(
+            BridgeClient(read_only=True), "search_tools", {"query": "audit", "limit": 100})["results"]}
+        self.assertIn("audit_kit_integrity", listed)
+        self.assertIn("audit_asset_references", listed)
+        runner = {r["name"] for r in execute_tool(
+            BridgeClient(read_only=True), "search_tools", {"query": "testez", "limit": 100})["results"]}
+        self.assertNotIn("run_testez_suite", runner)
+
+
+
+class TestV61AssetReferencesLive(unittest.TestCase):
+    """P5-M1 — `audit_asset_references` against a live peer.
+
+    The offline tests above supply a tree and a script list; this one walks the whole live
+    path — `inspect` for property references, `hash_scripts` to enumerate, batched
+    `read_scripts` for sources — because that chain is what an agent actually calls, and a
+    payload shape the mock returns differently would pass offline and fail in Studio.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.port = _free_port()
+        cls.token = "asset-refs-live-secret"
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+        cls.state_dir = tempfile.mkdtemp(prefix="arena-v61-assetrefs-")
+        cls.httpd, cls.state = create_http_server(
+            host="127.0.0.1", port=cls.port, token=cls.token, state_dir=cls.state_dir)
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.stop_mock = threading.Event()
+        cls.mock_thread = threading.Thread(
+            target=run_mock_loop, args=(cls.base_url, cls.token, cls.stop_mock), daemon=True)
+        cls.mock_thread.start()
+        for _ in range(80):
+            if cls.state.direct_dispatch("health", {})["studio_connected"]:
+                break
+            threading.Event().wait(0.05)
+        cls.client = BridgeClient(base_url=cls.base_url, token=cls.token)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop_mock.set()
+        cls.state._reaper_stop.set()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.state_dir, ignore_errors=True)
+
+    def tool(self, name: str, args: dict) -> dict:
+        return execute_tool(self.client, name, args)
+
+    def test_a_live_scan_reports_which_path_it_took(self):
+        out = self.tool("audit_asset_references", {"path": "ServerScriptService"})
+        self.assertEqual(out["errors"], [])
+        self.assertTrue(out["scanned"]["liveTree"])
+        self.assertTrue(out["scanned"]["liveScripts"])
+        self.assertEqual(out["scanned"]["root"], "ServerScriptService")
+        # The mock place ships two scripts under ServerScriptService; both must be read,
+        # which is what proves the hash_scripts -> read_scripts batching works.
+        self.assertEqual(out["scanned"]["scriptsSeen"], 2)
+        self.assertEqual(out["scanned"]["scriptsRead"], 2)
+        self.assertNotIn("scriptsSkipped", out["scanned"])
+
+    def test_a_missing_kit_reference_written_into_the_place_is_found_live(self):
+        uri = "rbxasset://arena_assets/never_shipped_by_the_kit.png"
+        probe = "ServerScriptService.ArenaRefProbe"
+        # `write_script` takes parent + name, not a dotted path: the mock ignores keys it
+        # does not know, so passing `path` silently created the default-named ArenaScript.
+        self.client.submit_job("write_script", {
+            "parent": "ServerScriptService", "name": "ArenaRefProbe",
+            "source": f'local icon = "{uri}"\nreturn icon\n',
+            "className": "ModuleScript",
+        }, note="test-probe", wait=25.0, dm="edit")
+        # `wait` matters: a delete that is merely enqueued has not happened when the next
+        # test counts scripts, and the count then disagrees by one.
+        self.addCleanup(lambda: self.client.submit_job(
+            "delete", {"paths": [probe]}, wait=25.0, dm="edit"))
+        out = self.tool("audit_asset_references", {"path": "ServerScriptService"})
+        self.assertFalse(out["ok"])
+        self.assertIn(uri, [m["uri"] for m in out["missingKitAssets"]])
+        finding = [m for m in out["missingKitAssets"] if m["uri"] == uri][0]
+        # The finding carries its locations: "missing" alone leaves an agent grepping.
+        # Format is `path:line` for a script reference, `path.Property` for a property one.
+        self.assertEqual(finding["where"], [f"{probe}:1"])
+        self.assertEqual(finding["references"], 1)
+
+    def test_max_scripts_bounds_the_payload_and_says_it_skipped_some(self):
+        out = self.tool("audit_asset_references",
+                        {"path": "ServerScriptService", "maxScripts": 1})
+        self.assertEqual(out["scanned"]["scriptsRead"], 1)
+        self.assertEqual(out["scanned"]["scriptsSkipped"], 1)
+
+    def test_a_hostile_kit_root_is_refused_before_any_peer_call(self):
+        with self.assertRaises(UnsafePathError):
+            self.tool("audit_asset_references", {"kitRoot": "/etc"})
+
+
+
+class TestV61BridgePolicyReport(unittest.TestCase):
+    """P5-M2 — `BridgeState.policy_report()`, the one function behind `mcp://bridge/policy`,
+    `GET /api/policy` and the dashboard's policy panel.
+
+    Offline on purpose: the report is computed from state that a test can construct
+    directly, so every posture combination is checkable without binding a port. The point of
+    the resource is that an operator can read what is *in force* before exposing a bridge —
+    which is only worth anything if the risk list is right for the dangerous combinations,
+    not just the default one.
+    """
+
+    def state(self, token="policy-test-token-0000", require_confirm="off", read_only=False,
+              bind_host=None, allowed_origins=None, public_url=None):
+        st = BridgeState(token=token, state_dir=tempfile.mkdtemp(prefix="arena-policy-"),
+                         require_confirm=require_confirm, read_only=read_only,
+                         allowed_origins=allowed_origins if allowed_origins is not None else "")
+        self.addCleanup(st._reaper_stop.set)
+        if bind_host:
+            st.bind_host, st.bind_port = bind_host, 8077
+        if public_url:
+            st.tunnel.public_url = public_url
+            st.tunnel.state = "online"
+        return st
+
+    def risks_of(self, report: dict) -> list:
+        return [(r["id"], r["severity"]) for r in report["risks"]]
+
+    def test_a_correctly_configured_bridge_reports_ok_with_no_risks(self):
+        for mode in ("destructive", "write", "all"):
+            with self.subTest(gate=mode):
+                r = self.state(require_confirm=mode).policy_report()
+                self.assertEqual(r["riskLevel"], "ok", self.risks_of(r))
+                self.assertEqual(r["actionableRisks"], 0)
+                self.assertEqual(r["risks"], [])
+                self.assertFalse(r["exposed"])
+                self.assertEqual(r["auth"]["mode"], "scoped")
+
+    def test_open_auth_is_critical_and_says_how_to_fix_it(self):
+        r = self.state(token="").policy_report()
+        self.assertEqual(r["riskLevel"], "critical")
+        self.assertTrue(r["exposed"])
+        self.assertEqual(r["risks"][0]["id"], "auth_open")
+        self.assertEqual(r["auth"]["mode"], "open")
+        self.assertFalse(r["auth"]["credentialConfigured"])
+        # A fix instruction that names a flag which does not exist is worse than none.
+        self.assertIn("bridge.token", r["risks"][0]["fix"])
+
+    def test_a_public_bind_escalates_when_auth_is_also_open(self):
+        scoped = self.state(bind_host="0.0.0.0").policy_report()
+        self.assertEqual(scoped["riskLevel"], "high")
+        self.assertTrue(scoped["network"]["bind"]["public"])
+        self.assertFalse(scoped["network"]["bind"]["loopback"])
+        open_too = self.state(token="", bind_host="0.0.0.0").policy_report()
+        self.assertEqual(open_too["riskLevel"], "critical")
+        self.assertIn("public_bind", [i for i, _ in self.risks_of(open_too)])
+        self.assertEqual(dict(self.risks_of(open_too))["public_bind"], "critical")
+
+    def test_a_published_tunnel_without_auth_is_critical(self):
+        r = self.state(token="", public_url="https://mcp.example.com").policy_report()
+        self.assertTrue(r["exposed"])
+        self.assertIn("tunnel_open", [i for i, _ in self.risks_of(r)])
+        self.assertEqual(r["tunnel"]["publicUrl"], "https://mcp.example.com")
+
+    def test_an_unrecognised_gate_mode_is_reported_instead_of_falling_back_silently(self):
+        # `--require-confirm=always` is not one of GATE_MODES, so ConfirmGate falls back to
+        # "off". An operator who typed it believes a human is in the loop and none is: the
+        # report compares what was asked for with what is in force.
+        for bogus in ("always", "writes", "ON", "yes"):
+            with self.subTest(requested=bogus):
+                r = self.state(require_confirm=bogus).policy_report()
+                self.assertEqual(r["confirmGate"]["mode"], "off")
+                self.assertIn("gate_mode_unrecognised", [i for i, _ in self.risks_of(r)])
+                self.assertEqual(r["riskLevel"], "critical")
+                # BridgeState normalises the requested value (strip + lower) before storing
+                # it, so the message quotes the normalised form.
+                self.assertIn(bogus.strip().lower(), r["risks"][0]["message"])
+
+    def test_a_wildcard_cors_origin_is_a_finding(self):
+        r = self.state(allowed_origins="*").policy_report()
+        self.assertIn("cors_wildcard", [i for i, _ in self.risks_of(r)])
+        self.assertTrue(r["network"]["cors"]["wildcard"])
+        # The safe default is an empty allowlist, which means same-origin - not "no origins".
+        safe = self.state().policy_report()
+        self.assertEqual(safe["network"]["cors"]["allowlist"], [])
+        self.assertIn("same-origin", safe["network"]["cors"]["policy"])
+
+    def test_read_only_mode_is_reported_as_information_not_risk(self):
+        r = self.state(read_only=True, require_confirm="write").policy_report()
+        self.assertTrue(r["auth"]["readOnly"])
+        self.assertEqual(r["riskLevel"], "ok", self.risks_of(r))
+        self.assertEqual([i for i, _ in self.risks_of(r)], ["read_only"])
+        self.assertEqual(r["actionableRisks"], 0)
+
+    def test_every_destructive_tool_is_inside_the_confirmation_gate(self):
+        # The report computes annotation-versus-gate drift so the two cannot diverge
+        # silently. `require_fresh` was the live instance: destructiveHint true, its own
+        # description says "may need confirmation", and `destructive` mode let it through.
+        r = self.state().policy_report()
+        self.assertEqual(r["confirmGate"]["destructiveNotGated"], [])
+        self.assertIn("require_fresh", r["confirmGate"]["gatedTools"])
+        for name in r["confirmGate"]["destructiveTools"]:
+            self.assertIn(name, r["confirmGate"]["gatedTools"], name)
+        # `run_luau` is a job kind, not a tool, and must not be reported as one.
+        self.assertEqual(r["confirmGate"]["gatedJobKinds"], ["run_luau"])
+        self.assertNotIn("run_luau", r["confirmGate"]["gatedTools"])
+        tool_names = {spec["name"] for spec in TOOL_SPECS}
+        for name in r["confirmGate"]["gatedTools"]:
+            self.assertIn(name, tool_names, name)
+
+    def test_tokens_are_counted_by_role_and_never_quoted(self):
+        st = self.state()
+        reader = st.tokens.create("policy-reader", role="read", rate_limit=10, burst=10)["token"]
+        writer = st.tokens.create("policy-writer", role="write", rate_limit=10, burst=10)["token"]
+        r = st.policy_report()
+        self.assertEqual(r["auth"]["tokens"]["byRole"], {"admin": 1, "read": 1, "write": 1})
+        self.assertEqual(r["auth"]["tokens"]["count"], 3)
+        self.assertEqual(r["auth"]["tokens"]["active"], 3)
+        dumped = json.dumps(r)
+        for secret in (reader, writer, st.token):
+            self.assertNotIn(secret, dumped)
+        # Nor a prefix of one. `TokenRecord.prefix` is `raw[:8]` - the first eight
+        # characters of the real secret - and `/api/policy` is a *read-scope* route, while
+        # `/api/tokens` (which does show prefixes) is admin-only. So the report aggregates by
+        # role and exposes no per-token rows at all; do not "improve" it by adding them.
+        self.assertNotIn("prefix", dumped)
+        self.assertEqual(sorted(r["auth"]["tokens"]),
+                         ["active", "byRole", "count", "expired", "revoked", "roles"])
+        self.assertNotIn(reader[:8], dumped)
+        self.assertNotIn(writer[:8], dumped)
+
+    def test_a_revoked_and_an_expired_token_are_counted_separately(self):
+        st = self.state()
+        gone = st.tokens.create("policy-gone", role="read", rate_limit=10, burst=10)
+        st.tokens.revoke(gone["id"])
+        r = st.policy_report()
+        self.assertEqual(r["auth"]["tokens"]["revoked"], 1)
+        self.assertEqual(r["auth"]["tokens"]["active"], 1)
+
+    def test_the_report_describes_the_surface_it_is_part_of(self):
+        r = self.state().policy_report()
+        self.assertEqual(r["surface"]["mcpTools"], len(TOOL_SPECS))
+        self.assertEqual(r["surface"]["mcpResources"], len(RESOURCES))
+        self.assertEqual(r["surface"]["mcpResourceTemplates"], len(RESOURCE_TEMPLATES))
+        self.assertEqual(r["surface"]["mcpPrompts"], len(PROMPTS))
+        self.assertEqual(r["version"], "6.5.0")
+        self.assertEqual(r["network"]["maxBodyBytes"], 32 * 1024 * 1024)
+
+    def test_risks_are_ordered_worst_first_and_every_one_carries_a_fix(self):
+        st = self.state(token="", bind_host="0.0.0.0", allowed_origins="*", public_url="https://x.example")
+        r = st.policy_report()
+        order = {"critical": 0, "high": 1, "medium": 2, "review": 3, "info": 4}
+        severities = [order[x["severity"]] for x in r["risks"]]
+        self.assertEqual(severities, sorted(severities), self.risks_of(r))
+        for risk in r["risks"]:
+            self.assertTrue(risk["fix"], risk["id"])
+            self.assertTrue(risk["message"], risk["id"])
+            self.assertEqual(set(risk), {"id", "severity", "message", "fix"})
+
+
+class TestV61PolicyAndKitResources(unittest.TestCase):
+    """P5-M2 — the two new resources over the wire: `mcp://kit/integrity` and
+    `mcp://bridge/policy`.
+
+    Live because the claims worth testing are transport claims: the policy resource needs a
+    read-scoped credential and refuses an anonymous one, the three surfaces that read
+    `policy_report()` agree with each other, and the kit report's cache actually caches
+    without pretending the payload is fresh.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.port = _free_port()
+        cls.token = "policy-resource-secret"
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+        cls.state_dir = tempfile.mkdtemp(prefix="arena-v61-policy-")
+        cls.httpd, cls.state = create_http_server(
+            host="127.0.0.1", port=cls.port, token=cls.token, state_dir=cls.state_dir,
+            require_confirm="write")
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.stop_mock = threading.Event()
+        cls.mock_thread = threading.Thread(
+            target=run_mock_loop, args=(cls.base_url, cls.token, cls.stop_mock), daemon=True)
+        cls.mock_thread.start()
+        for _ in range(80):
+            if cls.state.direct_dispatch("health", {})["studio_connected"]:
+                break
+            threading.Event().wait(0.05)
+        cls.client = BridgeClient(base_url=cls.base_url, token=cls.token)
+        cls.read_token = cls.state.tokens.create(
+            "policy-reader", role="read", rate_limit=100, burst=100)["token"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop_mock.set()
+        cls.state._reaper_stop.set()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.state_dir, ignore_errors=True)
+
+    def get(self, path: str, token: str = None):
+        req = urllib.request.Request(f"{self.base_url}{path}", method="GET")
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, None
+
+    def rpc(self, payload: dict) -> dict:
+        req = urllib.request.Request(
+            f"{self.base_url}/mcp", data=json.dumps(payload).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req, timeout=40) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def read_resource(self, uri: str) -> dict:
+        body = self.rpc({"jsonrpc": "2.0", "id": f"read-{uri}", "method": "resources/read",
+                         "params": {"uri": uri}})
+        self.assertIn("result", body, json.dumps(body)[:400])
+        contents = body["result"]["contents"]
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(contents[0]["uri"], uri)
+        return json.loads(contents[0]["text"])
+
+    def test_the_policy_route_needs_a_credential_and_a_read_scope_is_enough(self):
+        self.assertEqual(self.get("/api/policy")[0], 401)
+        status, body = self.get("/api/policy", self.read_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["auth"]["mode"], "scoped")
+        self.assertEqual(body["confirmGate"]["mode"], "write")
+        # The bound socket, not the requested one: create_http_server fills these in.
+        self.assertEqual(body["network"]["bind"]["host"], "127.0.0.1")
+        self.assertEqual(body["network"]["bind"]["port"], self.port)
+        self.assertNotIn(self.token, json.dumps(body))
+        self.assertNotIn(self.read_token, json.dumps(body))
+
+    def test_all_three_surfaces_read_the_same_policy_function(self):
+        via_rest = self.get("/api/policy", self.token)[1]
+        via_resource = self.read_resource("mcp://bridge/policy")
+        via_tool = execute_tool(self.client, "bridge_ops", {"action": "policy"})
+        via_dispatch = self.state.policy_report()
+        for label, payload in (("resource", via_resource), ("bridge_ops", via_tool),
+                               ("direct", via_dispatch)):
+            with self.subTest(surface=label):
+                self.assertEqual(payload["auth"], via_rest["auth"])
+                self.assertEqual(payload["confirmGate"]["gatedTools"],
+                                 via_rest["confirmGate"]["gatedTools"])
+                self.assertEqual(payload["network"]["bind"], via_rest["network"]["bind"])
+                self.assertEqual(payload["riskLevel"], via_rest["riskLevel"])
+                self.assertEqual([r["id"] for r in payload["risks"]],
+                                 [r["id"] for r in via_rest["risks"]])
+
+    def test_bridge_ops_policy_is_a_read_and_stays_ungated(self):
+        from mcp_core import is_tool_call_read_only
+        self.assertTrue(is_tool_call_read_only("bridge_ops", {"action": "policy"}))
+        # This fixture runs --require-confirm=write, so a write action would come back
+        # input_required; the policy read must not.
+        body = self.rpc({"jsonrpc": "2.0", "id": "ops-policy", "method": "tools/call",
+                         "params": {"name": "bridge_ops", "arguments": {"action": "policy"}}})
+        self.assertNotEqual(body["result"].get("resultType"), "input_required")
+        self.assertEqual(body["result"]["structuredContent"]["auth"]["mode"], "scoped")
+
+    def test_the_kit_integrity_resource_reports_the_real_kit_and_caches(self):
+        first = self.read_resource("mcp://kit/integrity")
+        self.assertTrue(first["ok"], json.dumps(first["errors"])[:400])
+        self.assertEqual(first["checked"]["registryRows"], 4320)
+        self.assertEqual(first["checked"]["lockEntries"], 3800)
+        self.assertTrue(first["manifestChecked"])
+        self.assertEqual(first["cacheSeconds"], 30.0)
+        second = self.read_resource("mcp://kit/integrity")
+        self.assertTrue(second["cached"], "the second read inside 30 s must come from cache")
+        self.assertEqual(second["checked"], first["checked"])
+        # A cached payload says how old it is rather than wearing a fresh timestamp.
+        self.assertGreaterEqual(second["cacheAgeSeconds"], 0.0)
+        self.assertLess(second["cacheAgeSeconds"], 30.0)
+
+    def test_the_cache_expires_and_recomputes(self):
+        from mcp_core import kit_integrity_cached_report
+        stale = kit_integrity_cached_report(max_age=0.0)
+        self.assertFalse(stale["cached"], "max_age=0 must force a recomputation")
+        self.assertTrue(stale["report"]["ok"])
+        fresh = kit_integrity_cached_report(max_age=0.0)
+        self.assertFalse(fresh["cached"])
+
+    def test_the_policy_resource_says_so_when_there_is_no_bridge(self):
+        payload = json.loads(read_mcp_resource(None, "mcp://bridge/policy")["contents"][0]["text"])
+        self.assertFalse(payload["available"])
+        self.assertIn("no bridge connection", payload["reason"])
+
+    def test_prompts_list_advertises_all_ten_including_the_three_new_ones(self):
+        listed = self.rpc({"jsonrpc": "2.0", "id": "prompts", "method": "prompts/list",
+                           "params": {}})["result"]["prompts"]
+        names = [row["name"] for row in listed]
+        self.assertEqual(len(names), len(PROMPTS))
+        for expected in ("security_review", "kit_integrity_triage", "testez_first_workflow"):
+            self.assertIn(expected, names)
+            row = next(r for r in listed if r["name"] == expected)
+            self.assertTrue(row["description"])
+
+    def test_security_review_renders_the_live_posture_not_the_fallback(self):
+        body = self.rpc({"jsonrpc": "2.0", "id": "pr1", "method": "prompts/get",
+                         "params": {"name": "security_review", "arguments": {}}})
+        text = body["result"]["messages"][0]["content"]["text"]
+        self.assertNotIn(POLICY_FALLBACK, text)
+        self.assertIn("riskLevel: ok", text)
+        self.assertIn(f"bind: 127.0.0.1:{self.port}", text)
+        # This fixture runs --require-confirm=write, and the prompt must show the mode in
+        # force rather than the default.
+        self.assertIn("confirm gate: write covering", text)
+        self.assertIn("destructiveHint tools not gated: none", text)
+
+    def test_testez_workflow_renders_the_attached_peer(self):
+        body = self.rpc({"jsonrpc": "2.0", "id": "pr2", "method": "prompts/get",
+                         "params": {"name": "testez_first_workflow",
+                                    "arguments": {"system": "liveops/leaderboard"}}})
+        text = body["result"]["messages"][0]["content"]["text"]
+        self.assertNotIn(PEER_FALLBACK, text)
+        self.assertIn("studio_connected true", text)
+        self.assertIn("Specs CAN be executed against this peer with `run_testez_suite`", text)
+        # The peer row names the place; a None interpolated here reads like a measurement.
+        self.assertNotIn("] None", text)
+
+    def test_prompts_degrade_against_a_dead_bridge_instead_of_raising(self):
+        dead = BridgeClient(base_url=f"http://127.0.0.1:{_free_port()}", token=self.token)
+        for name, fallback in (("security_review", POLICY_FALLBACK),
+                               ("testez_first_workflow", PEER_FALLBACK)):
+            with self.subTest(prompt=name):
+                text = get_mcp_prompt(name, {}, dead)["messages"][0]["content"]["text"]
+                self.assertIn(fallback, text)
+        # The kit check needs no bridge at all, so it still renders measured numbers.
+        kit = get_mcp_prompt("kit_integrity_triage", {}, dead)["messages"][0]["content"]["text"]
+        self.assertIn("registry rows 4320", kit)
+
+    def test_resources_list_advertises_both_and_pagination_still_covers_them(self):
+        listed = self.rpc({"jsonrpc": "2.0", "id": "list", "method": "resources/list",
+                           "params": {}})["result"]
+        uris = [r["uri"] for r in listed["resources"]]
+        self.assertEqual(len(uris), 14)
+        self.assertIn("mcp://kit/integrity", uris)
+        self.assertIn("mcp://bridge/policy", uris)
+        for row in listed["resources"]:
+            if row["uri"] in ("mcp://kit/integrity", "mcp://bridge/policy"):
+                self.assertEqual(row["mimeType"], "application/json")
+                self.assertTrue(row["name"] and row["description"])
+        # The default page size is 50, so an unpaginated client sees all 14; a paginating
+        # one must still reach the new two through the cursor.
+        page = self.rpc({"jsonrpc": "2.0", "id": "page", "method": "resources/list",
+                         "params": {"pageSize": 5}})["result"]
+        self.assertEqual(len(page["resources"]), 5)
+        cursor = page.get("nextCursor")
+        self.assertTrue(cursor)
+        seen = {r["uri"] for r in page["resources"]}
+        while cursor:
+            nxt = self.rpc({"jsonrpc": "2.0", "id": "page", "method": "resources/list",
+                            "params": {"pageSize": 5, "cursor": cursor}})["result"]
+            seen |= {r["uri"] for r in nxt["resources"]}
+            cursor = nxt.get("nextCursor")
+        self.assertEqual(seen, set(uris))
+
+
+
+class TestV61M3Prompts(unittest.TestCase):
+    """P5-M3 — three prompts that render live state and degrade without lying.
+
+    The requirement is not "three more prompts": it is that each one degrades when there is
+    no Studio peer *and does not imply it proved anything*. A prompt that renders an empty
+    posture section reads to an agent as "nothing wrong here", which is the opposite of the
+    truth, so the fallbacks say out loud that nothing was measured.
+    """
+
+    def render(self, name: str, args: dict = None, client=None) -> str:
+        prompt = get_mcp_prompt(name, args or {}, client)
+        text = prompt["messages"][0]["content"]["text"]
+        self.assertEqual(prompt["role"] if "role" in prompt else "user", "user")
+        self.assertEqual(prompt["messages"][0]["role"], "user")
+        spec = next(p for p in PROMPTS if p["name"] == name)
+        self.assertEqual(prompt["description"], spec["description"])
+        return text
+
+    def test_every_advertised_prompt_renders_without_a_client(self):
+        # The invariant that matters: a PROMPTS entry with no branch in `get_mcp_prompt` is a
+        # prompt that raises KeyError the moment a client asks for it. Derived, not a literal
+        # count, so adding a prompt cannot make this test stale.
+        self.assertEqual(len({p["name"] for p in PROMPTS}), len(PROMPTS), "duplicate prompt name")
+        for spec in PROMPTS:
+            with self.subTest(prompt=spec["name"]):
+                text = self.render(spec["name"])
+                self.assertTrue(text.strip())
+                self.assertTrue(spec["title"] and spec["description"])
+                for arg in spec.get("arguments") or []:
+                    self.assertIsInstance(arg.get("required"), bool, arg)
+                    self.assertTrue(arg.get("description"), arg)
+
+    def test_unknown_prompt_names_are_refused(self):
+        with self.assertRaises(KeyError):
+            get_mcp_prompt("not_a_prompt", {}, None)
+
+    def test_security_review_degrades_and_says_nothing_was_measured(self):
+        text = self.render("security_review")
+        self.assertIn("UNAVAILABLE", text)
+        self.assertIn("unverified", text)
+        # It must not read as a clean report just because the bridge was unreachable.
+        self.assertNotIn("riskLevel: ok", text)
+        self.assertIn("mcp://bridge/policy", text)
+        self.assertIn("/api/audit", text)
+        self.assertIn("/api/tokens", text)
+
+    def test_security_review_walks_the_whole_p0_checklist(self):
+        text = self.render("security_review")
+        for item in ("S1 gate parity", "S2 owner-token disclosure", "S3 dashboard XSS",
+                     "S4 path confinement", "S5 safe defaults", "S6 kit source"):
+            self.assertIn(item, text)
+        # The evidence rule is the point of the prompt.
+        self.assertIn("Every claim cites the call that produced it", text)
+        self.assertIn("exact command an operator must run", text)
+        # And it must not turn into a remediation run, or leak credentials into a report.
+        self.assertIn("read-only by intent", text)
+        self.assertIn("Never paste a token value, hash or prefix", text)
+
+    def test_security_review_substitutes_its_focus_argument(self):
+        self.assertIn("Focus: cors and tunnel exposure",
+                      self.render("security_review", {"focus": "cors and tunnel exposure"}))
+        self.assertIn("Focus: everything the posture report flags",
+                      self.render("security_review"))
+
+    def test_kit_integrity_triage_renders_the_real_report_offline(self):
+        # No peer and no bridge: the kit check is pure filesystem, so it must still render
+        # measured numbers rather than a fallback.
+        text = self.render("kit_integrity_triage")
+        self.assertNotIn(KIT_INTEGRITY_FALLBACK, text)
+        self.assertIn("registry rows 4320", text)
+        self.assertIn("lock entries 3800", text)
+        self.assertIn("Assets.lua URIs 3800", text)
+        self.assertIn("ok: True", text)
+        # Off by default, so the prompt must not let a 0 read as "nothing is wrong".
+        self.assertIn("hashes sampled: 0", text)
+        self.assertIn("not because nothing is wrong", text)
+
+    def test_kit_integrity_triage_carries_the_repairs_that_cannot_make_things_worse(self):
+        text = self.render("kit_integrity_triage")
+        # Generated file: regenerate, never hand-edit.
+        self.assertIn("GENERATED by `image_pipeline.py`", text)
+        self.assertIn("Never hand-edit it", text)
+        # Re-serialising a kit JSON with json.dumps explodes inline arrays across the file.
+        self.assertIn("Never re-serialise a kit JSON file with `json.dumps`", text)
+        # verify_licences failing means a file moved, not that the fetcher is broken.
+        self.assertIn("a file MOVED", text)
+        # Every finding class gets a repair, and the registry row is never deleted to silence one.
+        for finding in ("missingFromDisk", "unregisteredOnDisk", "rowProblems", "lockDrift",
+                        "assetsLuaDrift", "manifestDrift", "hashMismatches"):
+            self.assertIn(finding, text)
+        self.assertIn("Do NOT delete the registry row", text)
+        self.assertIn("git checkout --", text)
+        self.assertIn("verifyHashes: true", text)
+
+    def test_testez_first_workflow_is_spec_first_and_honest_about_its_limits(self):
+        text = self.render("testez_first_workflow")
+        self.assertIn(PEER_FALLBACK, text)
+        self.assertIn("FIRST", text)
+        self.assertIn("run_testez_suite", text)
+        # The shim verdict is not a TestEZ verdict, and shimGaps is the silent-green guard.
+        self.assertIn("bundled-shim", text)
+        self.assertIn("shimGaps", text)
+        self.assertIn("check_globals.sh", text)
+        # The limits, in the order the handoff demands: what is proved here, what is not.
+        self.assertIn("proved here", text)
+        self.assertIn("NOT proved here", text)
+        self.assertIn("operator-verify", text)
+        # TestEZ's `to.equal` is reference equality on tables: the trap is named, not implied.
+        self.assertIn("compares table *references*", text)
+
+    def test_testez_first_workflow_substitutes_its_arguments(self):
+        text = self.render("testez_first_workflow",
+                           {"system": "liveops/leaderboard", "behaviour": "page clamping"})
+        self.assertIn("Build `liveops/leaderboard` spec-first", text)
+        self.assertIn("Behaviour to pin down: page clamping", text)
+
+    def test_kit_integrity_triage_substitutes_its_kit_root(self):
+        self.assertIn("in /tmp/some-other-kit",
+                      self.render("kit_integrity_triage", {"kitRoot": "/tmp/some-other-kit"}))
+
+
+
+def _skill_files_for_count():
+    """Every skill's `SKILL.md`, for pack-wide shape assertions."""
+    from mcp_core import _skill_files
+    return _skill_files()
+
+
+class TestV61NewSkills(unittest.TestCase):
+    """P5-SK1/SK2 — two skills, and the invariant that every skill keeps its shape.
+
+    A skill is prose that an agent will act on, so the failure mode that matters is a skill
+    describing tools, fields or module behaviour that do not exist. The last two tests here
+    tie each factual claim to the source that makes it true.
+    """
+
+    NEW = ("roblox-observability-and-telemetry", "roblox-save-migration")
+    REPO = HERE.parent
+
+    def instructions(self, name: str) -> str:
+        return apply_skill_helper(name)["instructions"]
+
+    def test_every_skill_has_its_own_frontmatter(self):
+        from mcp_core import _skill_files, _skill_description
+        skills = _skill_files()
+        self.assertEqual(len(skills), 35)
+        self.assertEqual(len({n for n, _ in skills}), 35, "duplicate skill name")
+        for name, path in skills:
+            with self.subTest(skill=name):
+                self.assertEqual(path.name, "SKILL.md")
+                text = path.read_text(encoding="utf-8")
+                self.assertTrue(text.startswith("---\n"), "missing frontmatter")
+                # `_skill_files()` keys skills by directory, and nothing parses the
+                # frontmatter `name:`, so a mismatch is invisible to the tools and still a
+                # trap: an agent that reads the frontmatter calls apply_skill with a name
+                # that raises KeyError. `roblox-stud-ui-design` shipped that mismatch
+                # (`name: stud-ui-clean-roblox`) until this test found it.
+                self.assertIn(f"\nname: {name}\n", text, "frontmatter name != directory")
+                self.assertTrue(_skill_description(text), "empty description")
+
+    def test_the_new_skills_end_with_a_verification_section_that_states_limits(self):
+        # `## Verification` is NOT universal in this pack — 12 of the 33 pre-existing skills
+        # have one and 21 do not, and the older test at TestSkillDiscovery asserts it for three
+        # named skills only. Rewriting the other 21 is out of scope, so this pins the
+        # requirement where the handoff puts it (the new skills) and stops the skills that do
+        # carry one from silently losing it.
+        for name in self.NEW + ("roblox-cross-platform-accessibility",
+                                "roblox-multiplayer-interactions", "roblox-data-reliability"):
+            with self.subTest(skill=name):
+                text = self.instructions(name)
+                self.assertIn("\n## Verification", text)
+                self.assertTrue(text.rstrip().split("\n## Verification", 1)[1].strip(),
+                                "empty Verification section")
+        # A Verification section that does not admit a limit is decoration.
+        for name in self.NEW:
+            with self.subTest(skill=name):
+                limits = self.instructions(name).split("\n## Verification", 1)[1].casefold()
+                for phrase in ("unverified", "operator", "cannot"):
+                    self.assertIn(phrase, limits)
+        counted = sum(1 for n, path in _skill_files_for_count()
+                      if "\n## Verification" in path.read_text(encoding="utf-8"))
+        self.assertEqual(counted, 14, "a skill gained or lost its Verification section")
+
+    def test_the_new_skills_are_found_by_their_topic_words(self):
+        for query, expected in (("telemetry", "roblox-observability-and-telemetry"),
+                                ("migration", "roblox-save-migration"),
+                                ("observability", "roblox-observability-and-telemetry"),
+                                ("logging", "roblox-observability-and-telemetry"),
+                                ("schema version", "roblox-save-migration"),
+                                ("crash reporting", "roblox-observability-and-telemetry")):
+            with self.subTest(query=query):
+                results = search_skills_helper(query, limit=100)["results"]
+                self.assertEqual(results[0]["name"], expected)
+                self.assertTrue(results[0]["matchedFields"])
+        for query in ("roll back a save format change", "add a field to a live save",
+                      "why did studio crash", "memory budget on mobile"):
+            with self.subTest(query=query):
+                names = [r["name"] for r in search_skills_helper(query, limit=3)["results"]]
+                self.assertIn(names[0], self.NEW)
+
+    def test_the_new_skills_do_not_steal_the_existing_top_hits(self):
+        # Adding a skill changes every IDF in the index, so the pairs the pack already
+        # documents are re-asserted here rather than assumed.
+        for query, expected in (("how do I handle a failed datastore load", "roblox-data-reliability"),
+                                ("persistence", "roblox-data-reliability"),
+                                ("performance profiling", "roblox-performance-profiling"),
+                                ("receipts and duplicate purchase rewards", "roblox-monetization")):
+            with self.subTest(query=query):
+                self.assertEqual(search_skills_helper(query, limit=100)["results"][0]["name"], expected)
+
+    def test_save_migration_pairs_with_data_reliability_instead_of_replacing_it(self):
+        for query in ("migrate datastore schema safely", "how do I version player saves"):
+            with self.subTest(query=query):
+                names = [r["name"] for r in search_skills_helper(query, limit=100)["results"]]
+                self.assertEqual(names[0], "roblox-save-migration")
+                self.assertIn("roblox-data-reliability", names[:4])
+        # And the skill says so itself, rather than leaving a reader to guess the split.
+        self.assertIn("roblox-data-reliability", self.instructions("roblox-save-migration"))
+
+    def test_references_are_listed_searchable_and_bounded(self):
+        expected = {
+            "roblox-observability-and-telemetry": ["references/budgets-and-sampling.md",
+                                                   "references/logging-patterns.md"],
+            "roblox-save-migration": ["references/datastoresafe-gaps.md",
+                                      "references/migration-steps.md"],
+        }
+        for name, paths in expected.items():
+            with self.subTest(skill=name):
+                listing = skill_references_helper(name)
+                self.assertEqual(sorted(i["path"] for i in listing["items"]), sorted(paths))
+                for path in paths:
+                    body = skill_references_helper(name, "read", path)["content"]
+                    self.assertTrue(body.strip())
+        found = search_skills_helper("peer_crash_loop", limit=100, include_references=True)
+        self.assertTrue(found["referenceSearch"]["complete"])
+        self.assertEqual(found["results"][0]["name"], "roblox-observability-and-telemetry")
+        self.assertIn("references/budgets-and-sampling.md",
+                      [m["path"] for m in found["results"][0]["matchedReferences"]])
+        found = search_skills_helper("missingStep", limit=100, include_references=True)
+        self.assertEqual(found["results"][0]["name"], "roblox-save-migration")
+
+    def test_the_observability_skill_describes_the_plugin_that_exists(self):
+        plugin = (HERE / "ArenaBridge.lua").read_text(encoding="utf-8")
+        bridge = (HERE / "mcp_core.py").read_text(encoding="utf-8")
+        text = self.instructions("roblox-observability-and-telemetry")
+        # memoryMb / physicsFps come from these two calls, and both are pcall-guarded, which
+        # is why the skill insists `nil` means unmeasured rather than zero.
+        self.assertIn("GetTotalMemoryUsageMb", plugin)
+        self.assertIn("GetRealPhysicsFPS", plugin)
+        self.assertIn("memoryMb = okMem", plugin)
+        self.assertIn("physicsFps = okFps", plugin)
+        self.assertIn("memoryMb", text)
+        self.assertIn("physicsFps", text)
+        self.assertIn("`nil` means unmeasured, never zero", text)
+        # perf_audit's nulls and its bounds are real, not the skill's invention.
+        self.assertIn('"triangleCount": None', bridge)
+        self.assertIn('"textureMemoryEstimateMB": None', bridge)
+        self.assertIn('"maxChildren": 500', bridge)
+        for claim in ("triangleCount: null", "textureMemoryEstimateMB: null",
+                      "depth: 20", "maxChildren: 500", "uniqueMeshCount"):
+            self.assertIn(claim, text)
+        # The crash-loop path the skill tells operators to page on.
+        server = (HERE / "server.py").read_text(encoding="utf-8")
+        for needle in ("peer_crash_loop", "job.crash_loop", "bridge_jobs_crash_loop_total"):
+            self.assertIn(needle, server)
+            self.assertIn(needle, text)
+        # Every tool it names is a registered tool, and the one job kind it names is a real
+        # job kind rather than a tool that happens not to exist.
+        registered = {spec["name"] for spec in TOOL_SPECS}
+        for tool in ("get_console_output", "get_studio_state", "perf_audit", "survey_place",
+                     "luau_check", "execute_luau"):
+            self.assertIn(tool, text)
+            self.assertIn(tool, registered)
+        self.assertIn("`run_luau` job", text)
+        self.assertNotIn("run_luau", registered)
+        state = BridgeState(token="skill-claim-token-000",
+                            state_dir=tempfile.mkdtemp(prefix="arena-skill-"),
+                            require_confirm="write")
+        self.addCleanup(state._reaper_stop.set)
+        self.assertEqual(state.policy_report()["confirmGate"]["gatedJobKinds"], ["run_luau"])
+
+    def test_the_migration_skill_describes_the_kit_engine_that_exists(self):
+        data_dir = self.REPO / "roblox-kit" / "systems" / "core" / "data"
+        engine = (data_dir / "shared" / "SaveMigrations.lua").read_text(encoding="utf-8")
+        service = (data_dir / "server" / "DataService.server.lua").read_text(encoding="utf-8")
+        config = (data_dir / "shared" / "DataConfig.lua").read_text(encoding="utf-8")
+        readme = (data_dir / "README.md").read_text(encoding="utf-8")
+        text = self.instructions("roblox-save-migration")
+        # The six statuses the skill documents are the six the engine returns.
+        self.assertEqual(sorted(re.findall(r'"(\w+)", nil', engine) +
+                                re.findall(r'"(\w+)", (?:data|working)', engine)),
+                         ["current", "failed", "migrated", "missingStep", "newer", "reset"])
+        for status in ("current", "migrated", "reset", "newer", "missingStep", "failed"):
+            self.assertIn(f"`{status}`", text)
+        # Order is the whole lesson, and the kit's own comment is the evidence for it.
+        self.assertIn("migrate before Reconcile, which would fill a missing dataVersion", service)
+        self.assertIn("Migrate before reconcile", text)
+        # "the input is never modified" is the README's wording for the deep-copy guarantee,
+        # and the skill repeats it; the engine's `deepCopy` is what makes it true.
+        self.assertIn("the input is never modified", engine)
+        self.assertIn("never modifies its input", text)
+        self.assertIn("local function deepCopy", engine)
+        self.assertIn("Steps run on a deep copy", readme)
+        # `newer` is refused without a warn; the skill says that is deliberate.
+        self.assertIn('if status ~= "newer" then', service)
+        self.assertIn("does **not** `warn` on `newer`", text)
+        # The Studio store suffix is why a Studio test never touches production.
+        self.assertIn('STUDIO_SUFFIX = "_Studio"', config)
+        self.assertIn("DataConfig.STUDIO_SUFFIX", service)
+        self.assertIn("PlayerData_Studio", text)
+        # And the gap the skill states rather than glosses: the README promises a spec the
+        # system does not ship.
+        self.assertIn("SaveMigrations.spec.lua", readme)
+        self.assertFalse((data_dir / "tests").exists(),
+                         "the data system grew a tests/ dir — update the skill's stated gap")
+        self.assertIn("ships **no `tests/` directory**", text)
+
+
+
+class TestV61DashboardU1U3(unittest.TestCase):
+    """P5-U1..U3 — the posture panel, one MCP config per transport, and a phone pass.
+
+    Offline on purpose: P4-D1 made the dashboard three files on disk, so the markup,
+    the styles and the behaviour are all readable as data. What these tests cannot do
+    is run a browser, and every claim below is chosen so that it does not pretend to.
+    The panel's *behaviour* (banner conditions, escaping, degradation) is asserted by
+    `tools/dashboard_harness.js`, which loads the real module into a stub DOM; these
+    tests tie the two sides together and check the markup the behaviour renders into.
+    """
+
+    HARNESS = HERE / "tools" / "dashboard_harness.js"
+
+    def html(self) -> str:
+        return dashboard_source("index.html")
+
+    def js(self) -> str:
+        return dashboard_source("dashboard.js")
+
+    def css(self) -> str:
+        return dashboard_source("dashboard.css")
+
+    def test_the_harness_fixtures_match_the_real_policy_report(self):
+        # The harness drives renderPolicy() with hand-written report literals, and a
+        # literal can drift from the function that produces it. This is the tie: a
+        # renamed field in policy_report() fails here and names both sides.
+        keys = re.search(r"const POLICY_REPORT_KEYS = \[(.*?)\];",
+                         self.HARNESS.read_text(encoding="utf-8"), re.S)
+        self.assertIsNotNone(keys, "the harness no longer declares POLICY_REPORT_KEYS")
+        declared = sorted(re.findall(r"'([^']+)'", keys.group(1)))
+        state = BridgeState(token="u1-fixture-token-000",
+                            state_dir=tempfile.mkdtemp(prefix="arena-u1-"),
+                            require_confirm="write")
+        self.addCleanup(state._reaper_stop.set)
+        self.assertEqual(declared, sorted(state.policy_report()))
+
+    def test_the_ops_tab_carries_every_element_the_panel_renders_into(self):
+        html = self.html()
+        pane = html.split('<section id="tab-ops"', 1)[1].split("</section>", 1)[0]
+        for element_id in ("policy-card", "policy-banner", "policy-banner-title",
+                           "policy-banner-msg", "policy-risk-pill", "policy-auth-mode",
+                           "policy-gate-mode", "policy-bind", "policy-tunnel",
+                           "policy-cors", "policy-tokens", "policy-risks", "policy-meta"):
+            with self.subTest(element=element_id):
+                self.assertIn(f'id="{element_id}"', pane,
+                              "renderPolicy writes into an element the markup does not have")
+        # The panel is the first thing in the Ops tab: P0-S5's point was that an
+        # exposed bridge was buried, and a panel below the fold is still buried.
+        self.assertLess(pane.index('id="policy-card"'), pane.index('id="ops-tunnel-state"'))
+        self.assertIn('role="alert"', pane)
+        self.assertIn('data-act="refreshPolicy"', pane)
+        self.assertIn('data-act="copyPolicyJson"', pane)
+        # Every id the JS touches exists, in both directions.
+        written = set(re.findall(r"policySet\('([a-z0-9-]+)'", self.js()))
+        written |= set(re.findall(r"getElementById\('(policy-[a-z0-9-]+)'\)", self.js()))
+        self.assertTrue(written)
+        for element_id in sorted(written):
+            self.assertIn(f'id="{element_id}"', html, element_id)
+
+    def test_the_panel_reads_the_route_instead_of_recomputing_the_posture(self):
+        js = self.js()
+        # One implementation, three surfaces: if the panel computed its own risk level
+        # it could disagree with the resource an agent reads, which is the whole thing
+        # M2 existed to prevent.
+        self.assertIn("opsJson('/api/policy')", js)
+        self.assertIn("report.riskLevel", js)
+        self.assertIn("report.exposed", js)
+        # "Does not recompute" stated precisely: `riskLevel` may only ever be *read*
+        # off the report (`report.riskLevel`), never assigned, and exposure is read
+        # rather than derived from the bind/tunnel fields. A blunt
+        # `assertNotIn("riskLevel =")` fails on the `==` in `report.riskLevel == null`,
+        # which is the panel reading the report correctly.
+        self.assertEqual([], re.findall(r"(?<!report\.)\briskLevel\s*=(?!=)", js),
+                         "the panel assigns its own risk level instead of reading the report's")
+        self.assertEqual([], re.findall(r"\bexposed\s*=(?!=)", js),
+                         "the panel derives exposure instead of reading the report's")
+        # Nor may it read a *different* surface's idea of the posture.
+        self.assertEqual([], re.findall(r"health\.authMode", js),
+                         "the panel reads authMode from /api/health instead of /api/policy")
+        self.assertIn("auth.mode === 'open'", js)
+        self.assertIn("gate.mode === 'off'", js)
+        # The banner condition is the two configurations the handoff names, and the
+        # panel says the report is a measurement rather than a guarantee.
+        self.assertIn("openAuth || gateOff", js)
+        self.assertIn("not a guarantee", js)
+
+    def test_an_unreadable_report_clears_the_panel_rather_than_keeping_stale_numbers(self):
+        js = self.js()
+        self.assertIn("function policyUnavailable(reason)", js)
+        self.assertIn("POLICY_REPORT = null", js)
+        self.assertIn("'not measured'", js)
+        self.assertIn("nothing below is a measurement", js)
+        # refreshPolicy must not swallow the failure the way refreshOps swallows its
+        # own: a stale queue depth is harmless, a stale posture is not.
+        body = js.split("async function refreshPolicy(){", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("policyUnavailable(", body)
+        self.assertNotIn("catch(_){}", body)
+        # The reason is rendered as text, not markup: it can carry a server error string.
+        self.assertIn("line.textContent =", body if "line.textContent" in body else js)
+
+    def test_each_transport_gets_the_config_it_means(self):
+        html, js = self.html(), self.js()
+        # The single "Local or Tunnel" snippet is gone, and with it the fallback that
+        # let a config labelled tunnel point at localhost.
+        self.assertTrue('id="cfg-http"' not in html, "the single local-or-tunnel card is back")
+        self.assertTrue("|| window.location.origin).replace" not in js,
+                        "a config or prompt falls back to the local origin again")
+        for element_id in ("cfg-http-local", "cfg-http-tunnel", "cfg-tunnel-state"):
+            self.assertIn(f'id="{element_id}"', html)
+        for transport in ("stdio", "local", "tunnel"):
+            self.assertIn(f"""data-act="copyMcpConfig" data-args='["{transport}"]'""", html)
+        for builder in ("function stdioMcpConfig()", "function localHttpMcpConfig()",
+                        "function tunnelHttpMcpConfig(url)", "function renderTunnelConfig()"):
+            self.assertIn(builder, js)
+        self.assertIn("Refusing to hand out a localhost URL", js)
+        self.assertIn("deliberately does not fall back", js)
+        # Callers that pass no transport keep the old behaviour.
+        self.assertIn("transport == null ? 'tunnel'", js)
+
+    def test_every_glyph_only_button_has_an_aria_label(self):
+        html = self.html()
+        buttons = re.findall(r"<button\b[^>]*>(.*?)</button>", html, re.S)
+        self.assertTrue(buttons)
+        glyph_only = []
+        for tag in re.findall(r"<button\b[^>]*>.*?</button>", html, re.S):
+            inner = tag.split(">", 1)[1].rsplit("</button>", 1)[0]
+            # Text with the HTML entities and the aria-hidden glyph spans removed.
+            words = re.sub(r"<span aria-hidden=\"true\">.*?</span>", " ", inner, flags=re.S)
+            words = re.sub(r"&#?\w+;", " ", words)
+            words = re.sub(r"<[^>]+>", " ", words)
+            if not words.strip():
+                glyph_only.append(tag)
+        self.assertTrue(glyph_only, "no glyph-only buttons found — the scan stopped matching")
+        for tag in glyph_only:
+            with self.subTest(button=tag[:70]):
+                self.assertRegex(tag, r'aria-label="[^"]+"',
+                                 "an icon-only button has no accessible name")
+        # Decorative glyphs inside a labelled button must be hidden from AT.
+        self.assertIn('<span aria-hidden="true">&#9209;</span>', html)
+        self.assertGreaterEqual(html.count("aria-label="), 19)
+
+    def test_the_phone_pass_neutralises_the_inline_widths_that_overflow_390(self):
+        css, html = self.css(), self.html()
+        self.assertIn("@media(max-width:430px)", css)
+        block = css.split("@media(max-width:430px){", 1)[1].split("\n }", 1)[0]
+        # 390 logical px minus main's 12px padding each side is what has to fit.
+        for rule in ("main input,main select,main textarea", "width:100%!important",
+                     "main div{min-width:0!important}", ".prompt-head", ".cmd-row",
+                     ".toolbar", "flex-direction:column"):
+            self.assertIn(rule, block, rule)
+        widths = [int(n) for n in re.findall(r'style="[^"]*?\bwidth:\s*(\d+)px', html)]
+        self.assertTrue(widths)
+        self.assertLessEqual(max(widths), 366,
+                             f"an inline width of {max(widths)}px cannot fit a 390px viewport "
+                             "and the media query does not cover its selector")
+        # `overflow-x:hidden` hides the symptom by clipping, which makes the control
+        # unreachable rather than fixing the layout; the cause is handled above, and
+        # the guard stays as a last resort.
+        self.assertIn("html,body{max-width:100%;overflow-x:hidden}", css)
+        self.assertIn("prefers-reduced-motion", css)
+
+    def test_the_shortcuts_are_bound_guarded_and_documented(self):
+        js, html = self.js(), self.html()
+        self.assertIn("function bindKeyboardShortcuts()", js)
+        self.assertIn("document.addEventListener('keydown', onDashboardKeydown)", js)
+        boot = js.split("async function initBoot(){", 1)[1]
+        self.assertIn("bindKeyboardShortcuts();", boot)
+        self.assertIn("refreshPolicy();", boot)
+        # The two guards that decide whether a shortcut is a feature or a defect.
+        self.assertIn("isTypingTarget(ev.target)", js)
+        self.assertIn("ev.ctrlKey || ev.metaKey || ev.altKey", js)
+        self.assertIn("const CHORD_TARGETS = { o: 'ops', w: 'workflow' }", js)
+        self.assertIn("`g` then `w` opens the Workflow canvas", js)
+        self.assertIn("key === '/'", js)
+        self.assertIn("=== 'r'", js)
+        # Documented where an operator will look, and honest about the search field
+        # living in another tab.
+        self.assertIn("Keyboard Shortcuts (P5-U3)", js)
+        self.assertIn("Security Posture Panel (Ops tab)", js)
+        self.assertIn("MCP Config Per Transport (Commands tab)", js)
+        self.assertIn("Studio Kit tab", js)
+        # The panel and its controls are in the served page, not just the file.
+        self.assertIn('id="policy-banner"', html)
+        self.assertIn('aria-label="Refresh the security posture report"', html)
+
+    def test_the_ui_linter_runs_on_the_converted_markup_and_states_its_limits(self):
+        # The handoff asks for `audit_ui_layout` against the dashboard markup "if you
+        # can extract it". It can be extracted, and this runs the real offline linter
+        # on it — but read what it proves. `import_ui_from_web` is a heuristic
+        # converter (it regex-matches tags and stacks what it finds), so the tree is a
+        # *conversion* of the page, not the page: a web page scrolls and a ScreenGui
+        # does not, so stacking 127 elements vertically overflows any finite height.
+        # What is worth asserting is the axis the responsive pass is about — width —
+        # plus the report's own admission that its bounds are derived, not measured.
+        from mcp_core import import_ui_from_web_helper
+        converted = import_ui_from_web_helper(None, {"html": self.html(), "deSlop": False})
+        self.assertTrue(converted["ok"])
+        self.assertGreater(converted["elementsConverted"], 100)
+        report = audit_tree_on_viewport(converted["screenGuiTree"], 390.0, 844.0, "mobile")
+        self.assertEqual(report["measuredFrom"], "derived",
+                         "a derived-bounds report must not be readable as a measurement")
+        self.assertEqual((report["width"], report["height"]), (390.0, 844.0))
+        for element in report["elements"]:
+            x, y, w, h = element["rect"]
+            self.assertLessEqual(x + w, 390.0,
+                                 f"{element['path']} is wider than a 390px viewport")
+        for issue in report["issues"]:
+            x, y, w, h = issue["rect"]
+            self.assertLessEqual(x + w, 390.0,
+                                 f"a horizontal overflow survived the phone pass: {issue['message']}")
+            self.assertGreater(y + h, 844.0,
+                               f"{issue['code']} is not the vertical-stacking artifact this "
+                               "test expects, so the conversion changed shape")
+
+
+
+LIVE_HTTP_CLASSES = (
+    "TestConnectionDiagnostics",
+    "TestEndToEndBridgeAndMCP",
+    "TestV54ConfirmationGate",
+    "TestV55DiscoveryTunnelAndSecurity",
+    "TestV61SecurityHardening",
+    "TestV61SnapshotRestore",
+    "TestV61RunTestezSuite",
+    "TestV61AssetReferencesLive",
+    "TestV61PolicyAndKitResources",
+    "TestV5OpsPlatform",
+)
+
+
 if __name__ == "__main__":
-    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    # `python3 -B test_bridge_mcp.py [--fast|--unit] [TestClass[.test_method] ...]`
+    #
+    # --fast skips only the two nested-suite blocks (see nested_suite_reason); every
+    # test method still runs. --unit also drops the HTTP classes listed above. Naming
+    # tests used to be ignored and run the whole module, so the inner loop needed a
+    # separate loader script - it does not now. No flag = the full suite, which is
+    # what CI runs.
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    unknown = flags - {"--fast", "--unit"}
+    if unknown:
+        raise SystemExit(f"unknown flag(s): {', '.join(sorted(unknown))} (use --fast or --unit)")
+    wanted = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if flags:
+        os.environ["ARENA_FAST_SUITE"] = "1"
+    # Computed, not typed: a message that hardcodes "14 classes (45 tests)" is stale the
+    # moment a class is added, which is the drift docs/FACTS.md exists to prevent.
+    offline = sorted(n for n, o in vars(sys.modules[__name__]).items()
+                     if isinstance(o, type) and issubclass(o, unittest.TestCase)
+                     and o is not unittest.TestCase and n not in LIVE_HTTP_CLASSES)
+    if "--unit" in flags:
+        print(f"unit mode: {len(offline)} offline classes - no port is bound and the two "
+              "nested self-test suite runs are skipped")
+    elif "--fast" in flags:
+        print("fast mode: every test runs, skipping the two nested self-test suite runs "
+              "(~200 s of the full run)")
+    loader = unittest.defaultTestLoader
+    if wanted:
+        suite = loader.loadTestsFromNames(wanted, module=sys.modules[__name__])
+    elif "--unit" in flags:
+        suite = loader.loadTestsFromNames(offline, module=sys.modules[__name__])
+    else:
+        suite = loader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if os.environ.get("ARENA_SELF_TEST_CHILD"):
         print("ARENA_TOOL_METRICS=" + json.dumps(TOOL_TEST_METRICS, sort_keys=True))

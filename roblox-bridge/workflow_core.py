@@ -1,0 +1,585 @@
+"""Workflow canvas core: the live graph of agents, tasks and the work between them.
+
+The dashboard's canvas is the *view*; this module is the model. It turns the agent
+bus (presence + task board + activity feed) into one flat, deterministic snapshot
+that a browser, an MCP tool and a test can all read the same way:
+
+  * **nodes** — one per agent and one per task, with the fields the canvas draws;
+  * **edges** — `assigned` (agent → task), `created` (agent → task) and
+    `depends_on` (task → task, pointing at the blocker);
+  * **lanes** — queued / active / blocked / review / done, so the board and the
+    canvas cannot disagree about what "open" means;
+  * **kpis** — the numbers in the canvas header;
+  * **activity** — the last few bus events, for the ticker.
+
+Two directions of control, which is what the canvas is for:
+
+  * **push** — `push_task` and `push_directive` put work and instructions *onto* an
+    agent (a task with an assignee, an operator chat message, optionally pinned);
+  * **pull** — `pull_result` takes a finished task's result and artifacts *off* the
+    board, `claim` pulls a queued task onto an agent, and `review` accepts the
+    result or sends it back.
+
+Nothing here mutates state directly: every write goes through `AgentBus`, which
+owns the lock, the history, the leak-safe lease handling and the persistence.
+"""
+
+from __future__ import annotations
+
+import time
+
+SCHEMA = "arena-workflow/1"
+WORKFLOW_VERSION = "6.5.0"
+
+#: Actions that only read. Everything else needs a write-scoped credential.
+READ_ACTIONS = frozenset({"board", "snapshot", "scorecard", "brief"})
+ACTIONS = ("board", "snapshot", "scorecard", "brief", "push_task", "push_directive",
+           "pull_result", "claim", "assign", "review")
+
+#: Canvas lanes, in reading order. A task belongs to exactly one.
+LANES = ("queued", "active", "blocked", "review", "done")
+
+#: Bus task statuses → lanes. `done` splits into `review` and `done`.
+_STATUS_LANES = {
+    "todo": "queued",
+    "in_progress": "active",
+    "blocked": "blocked",
+    "cancelled": "done",
+}
+
+_PRIORITY_ORDER = {"critical": 0, "high": 1, "normal": 2, "low": 3}
+MAX_RESULT_PREVIEW = 400
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _preview(text, limit: int = MAX_RESULT_PREVIEW) -> str:
+    text = str(text or "").strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def needs_review(task: dict) -> bool:
+    """A finished task nobody has approved yet. Cancelled work never needs review."""
+    if task.get("status") != "done":
+        return False
+    state = (task.get("review") or {}).get("state")
+    return state != "approved"
+
+
+def lane_of(task: dict) -> str:
+    if task.get("status") == "done":
+        return "review" if needs_review(task) else "done"
+    return _STATUS_LANES.get(task.get("status"), "queued")
+
+
+def _agent_index(agents: list) -> dict:
+    index = {}
+    for agent in agents:
+        index[agent["id"]] = agent
+        # The bus lets people target an agent by name; the canvas should resolve
+        # that too, or an assigned task would float with no edge.
+        index.setdefault(str(agent.get("name") or "").lower(), agent)
+    return index
+
+
+def _task_node(task: dict, agents: dict, now: float) -> dict:
+    assignee = task.get("assignee")
+    created_by = task.get("createdBy")
+    agent_for_assignee = agents.get(assignee) if assignee else None
+    agent_for_creator = agents.get(created_by) if created_by else None
+    blocked_by = list(task.get("blockedBy") or [])
+    lease = task.get("lease") or {}
+    expires = lease.get("expiresAt")
+    return {
+        "id": "task-" + str(task["id"]),
+        "kind": "task",
+        "taskId": task["id"],
+        "title": task.get("title") or "",
+        "status": task.get("status") or "todo",
+        "lane": lane_of(task),
+        "priority": task.get("priority") or "normal",
+        "assignee": assignee,
+        "assigneeId": (agent_for_assignee or {}).get("id") if assignee else None,
+        "assigneeName": (agent_for_assignee or {}).get("name") or assignee,
+        "createdBy": created_by,
+        "createdById": (agent_for_creator or {}).get("id") if created_by else None,
+        "ageSeconds": round(max(0.0, now - float(task.get("created") or now)), 1),
+        "updatedAgeSeconds": round(max(0.0, now - float(task.get("updated") or now)), 1),
+        "leaseRemainingSeconds": (round(max(0.0, expires - now), 1) if expires else None),
+        "blockedBy": blocked_by,
+        "dependsOn": list(task.get("dependsOn") or []),
+        "tags": list(task.get("tags") or []),
+        "review": task.get("review"),
+        "needsReview": needs_review(task),
+        "pulledAt": task.get("pulledAt"),
+        "pulledBy": task.get("pulledBy"),
+        "hasResult": bool(task.get("result")),
+        "resultPreview": _preview(task.get("result")),
+        "artifacts": [str(a)[:300] for a in (task.get("artifacts") or [])][:20],
+        "historyCount": len(task.get("history") or []),
+    }
+
+
+def _agent_node(agent: dict, tasks_by_assignee: dict) -> dict:
+    owned = tasks_by_assignee.get(agent["id"], [])
+    active = [t["taskId"] for t in owned if t["status"] == "in_progress"]
+    return {
+        "id": "agent-" + str(agent["id"]),
+        "kind": "agent",
+        "agentId": agent["id"],
+        "name": agent.get("name") or agent["id"],
+        "role": agent.get("role") or "agent",
+        "status": agent.get("status") or "offline",
+        "online": bool(agent.get("online")),
+        "busy": bool(active) or agent.get("status") == "busy",
+        "openTasks": len([t for t in owned if t["status"] in ("todo", "in_progress", "blocked")]),
+        "inboxUnread": int(agent.get("inboxUnread") or 0),
+        "ageSeconds": agent.get("ageSeconds"),
+        "capabilities": list(agent.get("capabilities") or [])[:20],
+        "currentTaskIds": active,
+        "lastSeen": agent.get("lastSeen"),
+    }
+
+
+def build_board(bus, *, include_done: bool = True, limit: int = 200,
+                lane: str = None, status: str = None) -> dict:
+    """One deterministic snapshot of agents, tasks, edges, lanes and KPIs."""
+    now = _now()
+    agents = bus.list_agents()["agents"]
+    tasks = bus.list_tasks(status=status, include_done=include_done)["tasks"]
+    tasks = tasks[: max(1, int(limit or 200))]
+    agents_by_key = _agent_index(agents)
+
+    task_nodes = [_task_node(t, agents_by_key, now) for t in tasks]
+    tasks_by_assignee = {}
+    for node in task_nodes:
+        if node["assigneeId"]:
+            tasks_by_assignee.setdefault(node["assigneeId"], []).append(node)
+    agent_nodes = [_agent_node(a, tasks_by_assignee) for a in agents]
+
+    lane_filter = str(lane or "").strip().lower()
+    if lane_filter in LANES:
+        task_nodes = [t for t in task_nodes if t["lane"] == lane_filter]
+
+    known_task_ids = {t["taskId"] for t in task_nodes}
+    edges = []
+    for task in task_nodes:
+        if task["assigneeId"] and task["assigneeId"] in {a["agentId"] for a in agent_nodes}:
+            edges.append({"id": f"assigned:{task['taskId']}", "kind": "assigned",
+                          "from": "agent-" + task["assigneeId"], "to": task["id"],
+                          "label": "assigned to"})
+        if (task["createdById"] and task["createdById"] != task["assigneeId"]
+                and task["createdById"] in {a["agentId"] for a in agent_nodes}):
+            edges.append({"id": f"created:{task['taskId']}", "kind": "created",
+                          "from": "agent-" + task["createdById"], "to": task["id"],
+                          "label": "created"})
+        for blocker in task["blockedBy"]:
+            if blocker in known_task_ids:
+                edges.append({"id": f"depends:{task['taskId']}:{blocker}", "kind": "depends_on",
+                              "from": "task-" + blocker, "to": task["id"], "label": "blocks"})
+
+    lanes = {name: [] for name in LANES}
+    for task in task_nodes:
+        lanes[task["lane"]].append(task["taskId"])
+
+    counts = {
+        "agents": len(agent_nodes),
+        "agentsOnline": sum(1 for a in agent_nodes if a["online"]),
+        "agentsBusy": sum(1 for a in agent_nodes if a["busy"] and a["online"]),
+        "queued": len(lanes["queued"]),
+        "active": len(lanes["active"]),
+        "blocked": len(lanes["blocked"]),
+        "review": len(lanes["review"]),
+        "done": len(lanes["done"]),
+        "pulled": sum(1 for t in task_nodes if t["pulledAt"]),
+        "unassigned": sum(1 for t in task_nodes
+                          if not t["assigneeId"] and t["status"] in ("todo", "in_progress", "blocked")),
+    }
+    counts["open"] = counts["queued"] + counts["active"] + counts["blocked"]
+
+    feed = bus.feed(since=0, limit=14)
+    activity = [{
+        "seq": event.get("seq"),
+        "ts": event.get("ts"),
+        "kind": event.get("kind"),
+        "data": event.get("data"),
+    } for event in feed.get("events", [])]
+
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "version": WORKFLOW_VERSION,
+        "generatedAt": now,
+        "cursor": feed.get("cursor"),
+        "laneOrder": list(LANES),
+        "lanes": lanes,
+        "counts": counts,
+        "nodes": agent_nodes + sorted(
+            task_nodes,
+            key=lambda t: (_PRIORITY_ORDER.get(t["priority"], 2), t["ageSeconds"])),
+        "edges": edges,
+        "activity": activity,
+        "warnings": [],
+    }
+
+
+def scorecard(bus) -> dict:
+    """Throughput per agent, derived only from the board's own records."""
+    tasks = bus.list_tasks(include_done=True)["tasks"]
+    agents = bus.list_agents()["agents"]
+    rows = {}
+    for agent in agents:
+        rows[agent["id"]] = {
+            "agentId": agent["id"], "name": agent.get("name") or agent["id"],
+            "role": agent.get("role") or "agent",
+            "online": bool(agent.get("online")), "status": agent.get("status"),
+            "claimed": 0, "completed": 0, "cancelled": 0, "changesRequested": 0,
+            "pulled": 0, "active": 0, "cycleMinutes": [],
+        }
+    unassigned = {"claimed": 0, "completed": 0, "cancelled": 0, "changesRequested": 0}
+    for task in tasks:
+        owner = rows.get(task.get("assignee"))
+        bucket = owner if owner else unassigned
+        history = task.get("history") or []
+        claims = [h["ts"] for h in history if h.get("action") == "claimed"]
+        claimed_at = claims[-1] if claims else None
+        if claims:
+            bucket["claimed"] += 1
+        for entry in history:
+            action = entry.get("action")
+            if action == "changes_requested":
+                bucket["changesRequested"] += 1
+        if task.get("status") in ("done", "cancelled"):
+            bucket["completed" if task["status"] == "done" else "cancelled"] += 1
+            if owner and claimed_at and task.get("completedAt"):
+                owner["cycleMinutes"].append(round((task["completedAt"] - claimed_at) / 60.0, 2))
+        if task.get("status") == "in_progress":
+            bucket["active"] += 1
+        if task.get("pulledAt") and owner:
+            owner["pulled"] += 1
+    out = []
+    for row in rows.values():
+        cycles = row.pop("cycleMinutes")
+        row["avgCycleMinutes"] = round(sum(cycles) / len(cycles), 2) if cycles else None
+        row["medianCycleMinutes"] = (
+            round(sorted(cycles)[len(cycles) // 2], 2) if cycles else None)
+        out.append(row)
+    out.sort(key=lambda r: (-r["completed"], r["name"].lower()))
+    return {
+        "ok": True, "schema": SCHEMA, "generatedAt": _now(),
+        "agents": out, "unassigned": unassigned,
+        "totals": {
+            "completed": sum(r["completed"] for r in out) + unassigned["completed"],
+            "cancelled": sum(r["cancelled"] for r in out) + unassigned["cancelled"],
+            "claimed": sum(r["claimed"] for r in out),
+            "changesRequested": sum(r["changesRequested"] for r in out) + unassigned["changesRequested"],
+        },
+    }
+
+
+# --------------------------------------------------------------------------- #
+# brief: the board as a document a human can read
+# --------------------------------------------------------------------------- #
+
+def _md_cell(text) -> str:
+    # `|` and newlines break a table row; `<`/`>` are escaped so a task titled
+    # "<Banner>" cannot become an HTML tag in a markdown viewer.
+    return (str(text or "").replace("|", "\\|").replace("\n", " ")
+            .replace("<", "&lt;").replace(">", "&gt;").strip())
+
+
+def _html(text) -> str:
+    return (str(text or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _stamp(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+
+
+def render_brief(board: dict, scores: dict = None, *, fmt: str = "markdown",
+                 title: str = "Workflow brief") -> str:
+    """Render a board snapshot as markdown (default), plain text or HTML.
+
+    Pure: it reads the snapshot produced by `build_board` and the scorecard, so the
+    same bytes can be pasted into a handoff note or written to a report file.
+    """
+    fmt = str(fmt or "markdown").strip().lower()
+    if fmt not in ("markdown", "md", "text", "txt", "html"):
+        raise ValueError("format must be markdown, text or html")
+    nodes = board.get("nodes") or []
+    tasks = [n for n in nodes if n.get("kind") == "task"]
+    counts = board.get("counts") or {}
+    scores = scores or {"agents": []}
+    stamp = _stamp(board.get("generatedAt") or _now())
+
+    by_lane = {lane: [] for lane in LANES}
+    for task in tasks:
+        by_lane.setdefault(task.get("lane") or "queued", []).append(task)
+
+    lines = []
+    if fmt == "html":
+        lines.append("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+        lines.append(f"<title>{_html(title)}</title>")
+        lines.append("<style>body{font:14px/1.55 ui-sans-serif,system-ui,sans-serif;max-width:52rem;"
+                     "margin:2rem auto;padding:0 1rem;color:#101820}h2{margin-top:1.6rem;font-size:1.05rem}"
+                     "table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #d8dee6;"
+                     "padding:4px 6px;text-align:left}.muted{color:#5a6878}</style></head><body>")
+        lines.append(f"<h1>{_html(title)}</h1>")
+        lines.append(f"<p class=\"muted\">{_html(stamp)} &middot; {counts.get('agentsOnline', 0)} agents online &middot; "
+                     f"{counts.get('active', 0)} active &middot; {counts.get('queued', 0)} queued &middot; "
+                     f"{counts.get('review', 0)} awaiting review</p>")
+    else:
+        prefix = "" if fmt == "markdown" else ""
+        lines.append(f"{prefix}# {title}")
+        lines.append("")
+        agents_online = counts.get("agentsOnline", 0)
+        lines.append(f"{stamp} · {agents_online} agent{'s' if agents_online != 1 else ''} online · "
+                     f"{counts.get('active', 0)} active · {counts.get('queued', 0)} queued · "
+                     f"{counts.get('review', 0)} awaiting review")
+
+    sections = (
+        ("active", "In flight"),
+        ("queued", "Queued"),
+        ("blocked", "Blocked"),
+        ("review", "Needs review"),
+        ("done", "Done"),
+    )
+    for lane, heading in sections:
+        rows = by_lane.get(lane) or []
+        if not rows:
+            continue
+        if fmt == "html":
+            lines.append(f"<h2>{_html(heading)} <span class=\"muted\">({len(rows)})</span></h2><ul>")
+            for task in rows:
+                extra = []
+                if task.get("assigneeName"):
+                    extra.append(_html(task["assigneeName"]))
+                if task.get("priority") and task["priority"] != "normal":
+                    extra.append(_html(task["priority"]))
+                if task.get("leaseRemainingSeconds") is not None:
+                    extra.append("lease " + _html(f"{int(task['leaseRemainingSeconds']) // 60}m"))
+                if task.get("blockedBy"):
+                    extra.append("waits on " + _html(", ".join(task["blockedBy"])))
+                if task.get("pulledAt"):
+                    extra.append("pulled")
+                suffix = f" <span class=\"muted\">— {' · '.join(extra)}</span>" if extra else ""
+                lines.append(f"<li><strong>{_html(task.get('title'))}</strong>{suffix}</li>")
+            lines.append("</ul>")
+        else:
+            lines.append("")
+            lines.append(f"## {heading} ({len(rows)})")
+            for task in rows:
+                extra = []
+                if task.get("assigneeName"):
+                    extra.append(str(task["assigneeName"]))
+                if task.get("priority") and task["priority"] != "normal":
+                    extra.append(str(task["priority"]))
+                if task.get("leaseRemainingSeconds") is not None:
+                    extra.append(f"lease {int(task['leaseRemainingSeconds']) // 60}m")
+                if task.get("blockedBy"):
+                    extra.append("waits on " + ", ".join(task["blockedBy"]))
+                if task.get("pulledAt"):
+                    extra.append("pulled")
+                suffix = f" — {' · '.join(extra)}" if extra else ""
+                lines.append(f"- **{_md_cell(task.get('title'))}**{suffix}")
+
+    if fmt == "html":
+        lines.append("<h2>Agents</h2><table><tr><th>Agent</th><th>Role</th><th>Status</th>"
+                     "<th>Open</th><th>Done</th><th>Avg cycle</th></tr>")
+        for row in scores.get("agents", []):
+            cycle = row.get("avgCycleMinutes")
+            lines.append("<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
+                _html(row.get("name")), _html(row.get("role")),
+                _html(row.get("status") or ("online" if row.get("online") else "offline")),
+                row.get("active", 0), row.get("completed", 0),
+                "—" if cycle is None else f"{cycle}m"))
+        lines.append("</table>")
+        lines.append("</body></html>")
+    else:
+        lines.append("")
+        lines.append("## Agents")
+        lines.append("| Agent | Role | Status | Open | Done | Avg cycle |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for row in scores.get("agents", []):
+            cycle = row.get("avgCycleMinutes")
+            lines.append("| {} | {} | {} | {} | {} | {} |".format(
+                _md_cell(row.get("name")), _md_cell(row.get("role")),
+                _md_cell(row.get("status") or ("online" if row.get("online") else "offline")),
+                row.get("active", 0), row.get("completed", 0),
+                "—" if cycle is None else f"{cycle}m"))
+        pulled = [t for t in tasks if t.get("pulledAt")]
+        if pulled:
+            lines.append("")
+            lines.append(f"## Pulled results ({len(pulled)})")
+            for task in pulled:
+                body = (task.get("resultPreview") or "").replace("\n", " ")
+                lines.append(f"- **{_md_cell(task.get('title'))}** — pulled by {_md_cell(task.get('pulledBy'))}: {body}")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def brief(bus, payload: dict) -> dict:
+    """Build the board + scorecard and render one document from them."""
+    board = build_board(bus, include_done=True, limit=payload.get("limit", 300))
+    scores = scorecard(bus)
+    fmt = payload.get("format") or "markdown"
+    text = render_brief(board, scores, fmt=fmt, title=payload.get("title") or "Workflow brief")
+    out = {"ok": True, "action": "brief", "format": fmt, "markdown": text,
+           "counts": board["counts"], "generatedAt": board["generatedAt"]}
+    path = payload.get("path")
+    if payload.get("write"):
+        target = _report_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        out["path"] = str(target)
+    return out
+
+
+def _report_path(requested: str):
+    """Confine report writes to `bridge_state/reports/`, whatever the caller asks."""
+    from pathlib import Path
+    base = Path(__file__).resolve().parent / "bridge_state" / "reports"
+    base.mkdir(parents=True, exist_ok=True)
+    name = Path(str(requested or "")).name or "workflow-brief.md"
+    if not name.endswith((".md", ".txt", ".html")):
+        name += ".md"
+    return (base / name).resolve()
+
+
+# --------------------------------------------------------------------------- #
+# push / pull actions
+# --------------------------------------------------------------------------- #
+
+def push_task(bus, payload: dict) -> dict:
+    """Put a task on the board, optionally assigned to one agent and announced."""
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        raise ValueError("title is required to push a task")
+    assignee = payload.get("agentId") or payload.get("assignee")
+    if assignee:
+        # Resolve names to ids now so the canvas edge exists immediately; an
+        # unknown name stays as typed and the board shows it unresolved.
+        try:
+            assignee = bus._resolve_agent_unlocked(assignee)  # noqa: SLF001 - same package
+        except KeyError:
+            pass
+    task = bus.create_task(
+        title=title,
+        detail=str(payload.get("detail") or ""),
+        created_by=str(payload.get("actor") or payload.get("createdBy") or "operator"),
+        assignee=assignee,
+        priority=payload.get("priority") or "normal",
+        tags=payload.get("tags"),
+        depends_on=payload.get("dependsOn"),
+        estimate_minutes=payload.get("estimateMinutes"),
+    )
+    directive = str(payload.get("directive") or "").strip()
+    message = None
+    if directive:
+        message = bus.chat_send(sender=str(payload.get("actor") or "Operator"),
+                                text=directive,
+                                role="operator",
+                                pinned=bool(payload.get("pinDirective")),
+                                meta={"taskId": task["id"]})
+    return {"ok": True, "action": "push_task", "task": task,
+            "directive": message, "assignee": assignee}
+
+
+def push_directive(bus, payload: dict) -> dict:
+    """Send an operator instruction to one agent (or to everyone)."""
+    text = str(payload.get("message") or payload.get("text") or "").strip()
+    if not text:
+        raise ValueError("message is required to push a directive")
+    agent = payload.get("agentId") or payload.get("to")
+    if agent and agent not in (None, "", "all", "*"):
+        try:
+            agent = bus._resolve_agent_unlocked(agent)  # noqa: SLF001 - same package
+        except KeyError:
+            agent = None
+    message = bus.chat_send(sender=str(payload.get("actor") or "Operator"), text=text,
+                            role="operator", priority=payload.get("priority") or "high",
+                            pinned=bool(payload.get("pin")),
+                            meta={"to": agent or "all"})
+    return {"ok": True, "action": "push_directive", "message": message, "to": agent or "all"}
+
+
+def pull_result(bus, payload: dict) -> dict:
+    task_id = str(payload.get("taskId") or payload.get("id") or "").strip()
+    if not task_id:
+        raise ValueError("taskId is required to pull a result")
+    pulled = bus.pull_task(task_id, actor=str(payload.get("actor") or "operator"))
+    return {"ok": True, "action": "pull_result", **pulled}
+
+
+def claim(bus, payload: dict) -> dict:
+    task_id = str(payload.get("taskId") or payload.get("id") or "").strip()
+    agent = payload.get("agentId") or payload.get("agent")
+    if not task_id or not agent:
+        raise ValueError("taskId and agentId are required to claim a task")
+    return {"ok": True, "action": "claim",
+            "task": bus.claim_task(task_id, agent, payload.get("leaseSeconds"))}
+
+
+def assign(bus, payload: dict) -> dict:
+    task_id = str(payload.get("taskId") or payload.get("id") or "").strip()
+    agent = payload.get("agentId") or payload.get("assignee")
+    if not task_id or not agent:
+        raise ValueError("taskId and agentId are required to assign a task")
+    try:
+        agent = bus._resolve_agent_unlocked(agent)  # noqa: SLF001 - same package
+    except KeyError:
+        pass
+    return {"ok": True, "action": "assign",
+            "task": bus.update_task(task_id, actor=str(payload.get("actor") or "operator"),
+                                    assignee=agent)}
+
+
+def review(bus, payload: dict) -> dict:
+    task_id = str(payload.get("taskId") or payload.get("id") or "").strip()
+    if not task_id:
+        raise ValueError("taskId is required to review a task")
+    return {"ok": True, "action": "review",
+            "task": bus.review_task(task_id,
+                                    actor=str(payload.get("actor") or "operator"),
+                                    decision=payload.get("decision") or "approved",
+                                    note=str(payload.get("note") or ""))}
+
+
+def handle(bus, payload: dict) -> dict:
+    """Single entry point for `/api/workflow`, the MCP tool and the tests."""
+    payload = dict(payload or {})
+    action = str(payload.get("action") or "board").strip().lower()
+    if action in ("board", "snapshot", "get"):
+        return build_board(bus,
+                           include_done=payload.get("includeDone", True),
+                           limit=payload.get("limit", 200),
+                           lane=payload.get("lane"),
+                           status=payload.get("status"))
+    if action == "scorecard":
+        return scorecard(bus)
+    if action == "brief":
+        return brief(bus, payload)
+    if action == "push_task":
+        return push_task(bus, payload)
+    if action == "push_directive":
+        return push_directive(bus, payload)
+    if action == "pull_result":
+        return pull_result(bus, payload)
+    if action == "claim":
+        return claim(bus, payload)
+    if action == "assign":
+        return assign(bus, payload)
+    if action == "review":
+        return review(bus, payload)
+    raise ValueError(f"unknown workflow action {action!r}; expected one of {', '.join(ACTIONS)}")
+
+
+def is_read_only(payload: dict) -> bool:
+    """Read-only unless the action is a write — or a brief that saves a file."""
+    payload = payload or {}
+    action = str(payload.get("action") or "board").strip().lower()
+    if action == "brief":
+        return not payload.get("write")
+    return action in READ_ACTIONS

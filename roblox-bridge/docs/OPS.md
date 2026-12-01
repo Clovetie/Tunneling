@@ -1,6 +1,6 @@
 # v5 Ops Platform — tunnels, multi-agent coordination, telemetry, scoped auth
 
-_Applies to bridge `6.0.0`._
+_Applies to bridge `6.5.0`._
 
 Everything in this document ships in `roblox-bridge/` and is **stdlib-only**
 (no pip installs). It layers on top of the v4 MCP + plugin bridge; nothing in the
@@ -46,8 +46,11 @@ What the supervisor does:
 |---|---|
 | Auto-detect | `cloudflared`, then `ngrok` on `PATH` (install hints surface in the UI/API if absent) |
 | URL discovery | Scrapes `trycloudflare.com` / `ngrok` URLs from child output; remembers the last one |
-| Auto-restart | Exponential backoff 1 → 2 → 4 … 30 s when the child exits |
-| Health probes | Every 20 s calls `<publicUrl>/api/health`; 2 failures → `degraded`, 4 → restart |
+| URL history | Persisted, capped `urlHistory` in `bridge_state/tunnel.json` (last 10 URLs with first/last seen + adoption count); `GET /api/tunnel` and `POST /api/tunnel {"action":"history"}` expose it, and the Ops tab lists the last 3 |
+| Auto-restart | Exponential backoff 1 → 2 → 4 … 30 s with ±25% decorrelation when the child exits |
+| Health probes | Every 20 s (`BRIDGE_TUNNEL_HEALTH_INTERVAL`, seconds, 2–600) calls `<publicUrl>/api/health`; 2 failures → `degraded`, 4 → restart. One probe also fires immediately on connect (disable with `BRIDGE_TUNNEL_PROBE_ON_CONNECT=0` or `probe_on_connect=False`) |
+| Latency window | Rolling last-50 probe latencies in `health.latency` (`samples`, `minMs`, `avgMs`, `p50Ms`, `p95Ms`, `maxMs`, nearest-rank); `health.probes` counts probes and `health.versionMatch` flags a bridge whose `/api/health` version disagrees with the tunnel manager |
+| Token hygiene | The named-tunnel token is scrubbed to `[redacted-token]` from supervisor output before it reaches the in-memory `logTail` shown in the dashboard; it is never written to disk by the manager |
 | Reconnect accounting | `restarts`, `urlChanges`, `onlineSeconds`, `lastError`, `logTail` in `/api/tunnel` |
 | LAN sharing | `lanUrls` for phones/tablets on the same Wi-Fi (no tunnel needed) |
 | Named tunnel | `--tunnel-token` runs `cloudflared tunnel run --token …` for a stable hostname |
@@ -221,7 +224,12 @@ Via MCP:
 4. Otherwise `auto`: `edit` DataModels first, then any live peer.
 
 Pins and labels persist in `bridge_state/fleet.json`, so a restart does not
-forget which window you were working in.
+forget which window you were working in. The file is written atomically
+(`fleet.json.tmp` → `os.replace`), and a file that cannot be parsed is *not*
+silently replaced with defaults: it is moved aside as
+`fleet.json.corrupt-<unix ts>`, a warning is emitted (`fleet.load_failed`), and
+`GET /api/fleet` reports it as `fleetLoadWarning` so a reset pin is visible
+instead of looking like a choice nobody made.
 
 **Broadcast** (`studio_fleet {action:'broadcast'}`) fans one job out to every
 online Studio and returns per-peer `{ok, status, durationMs, result, error}`. It
@@ -253,6 +261,16 @@ python arena_studio.py tokens revoke --id tok-xxxxxxxx
 * Optional expiry (`ttlSeconds`).
 * Per-token token-bucket rate limit (`rateLimitPerSecond`, `burst`); over-limit
   requests get `429` with `Retry-After`.
+* **Request limits.** Bodies are capped by `BRIDGE_MAX_BODY_BYTES` /
+  `--max-body-bytes`: over the cap answers `413`, and a `Transfer-Encoding:
+  chunked` body answers `411` (the bridge reads `Content-Length`, so a chunked
+  body used to arrive as `{}` — a `400` about a missing field on some routes and
+  a *silent no-op* on others). `Expect: 100-continue` is honoured, but only after
+  the declared size is checked, so an oversized body is refused before it is
+  uploaded. Concurrency is capped too (default 64 in flight,
+  `BRIDGE_MAX_CONCURRENT_REQUESTS` or `create_http_server(max_concurrent_requests=…)`);
+  beyond it a new connection gets `503` + `Retry-After: 1` immediately, counted in
+  `bridge_http_rejected_total` with one `http.saturated` warning per second.
 * Every rejection is counted in `bridge_auth_rejections_total{code,path}`.
 * Token state lives in `bridge_state/tokens.json` (mode 600, gitignored).
 
@@ -274,6 +292,7 @@ curl -X POST -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/jso
 | Retries | `"maxRetries": 1..5`. Transient failures (peer disappeared, timeout, connection reset, explicit `"retryable": true` in the result) requeue the job instead of failing it. |
 | Timeouts | `"timeout": 60` seconds. The reaper fails stuck jobs and emits `job.timeout` into the audit chain. |
 | Orphan recovery | A job claimed by a peer that stopped polling for >20 s is requeued automatically (`bridge_jobs_reaped_total`, `job.requeued_orphan` event). |
+| Crash-loop cap | Orphan recovery is bounded: after `max(2, maxRetries + 2)` *claims* the job fails with `peer_crash_loop after N attempts…` instead of being requeued forever, its waiter is woken with that error, and the outcome is counted (`bridge_jobs_crash_loop_total`), emitted (`job.crash_loop`, level `error`) and audited (actor `reaper`). `reap_jobs()` reports `{recovered, timedOut, crashLoops}`. |
 | Cancellation | `POST /api/jobs/<id>/cancel`, queue-wide `POST /api/queue/clear` (admin). |
 | Maintenance pause | `POST /api/queue/pause {"reason":"asset import"}` (admin) stops *handing* jobs to Studio while new work keeps queueing; peers stay registered (`/api/poll` returns `{"job":null,"paused":true}` every 8 s). `POST /api/queue/resume` releases the held work and wakes waiting peers. MCP: `bridge_ops {"action":"queue_pause"\|"queue_resume"}`; dashboard: **Pause queue** button in the Ops Console; CLI `python arena_studio.py queue pause --reason "asset import"` / `queue resume` / `queue status`. Nothing is cancelled by a pause. |
 | Dead-peer handoff | `POST /api/bus {"action":"sweep"}` releases tasks leased by agents silent for `offlineSeconds` (default 900) so a live peer can claim them immediately; `POST /api/ops {"action":"sweep"}` and `bridge_ops {"action":"sweep"}` do the same. |
@@ -289,6 +308,7 @@ bridge_jobs_enqueued_total{type="write_script"}
 bridge_jobs_total{type="ping",dm="edit",outcome="ok"}
 bridge_job_duration_ms{...} p50/p90/p95/p99, count, sum
 bridge_job_retries_total, bridge_job_dedupe_total, bridge_jobs_reaped_total
+bridge_jobs_crash_loop_total, bridge_http_rejected_total
 bridge_queue_depth, bridge_peers_online, bridge_agents_online, bridge_tasks_open
 bridge_auth_rejections_total{code,path}, bridge_token_requests_total
 bridge_tunnel_online, bridge_queue_paused, bridge_sweeps_total
@@ -354,11 +374,14 @@ peers' tasks) and the per-task **Claim / Done** buttons that post as
 | Method & path | Role | Purpose |
 |---|---|---|
 | `GET /api/ops` | read | consolidated ops report |
+| `GET /api/policy` | read | effective security posture + computed risks (v6.1.0) |
 | `GET /api/metrics[?format=prometheus]` | read | metrics |
 | `GET /api/events[?once=1&since=&limit=&kinds=]` | read | SSE stream / snapshot |
 | `GET /api/audit[?limit=&verify=1]` | read | audit tail / chain verification |
 | `GET /api/bus?action=…` | read | bus reads (stats, agents, inbox, tasks, feed) |
 | `POST /api/bus` | write | register, post, task_* mutations, export |
+| `GET /api/workflow[?lane=&status=&includeDone=&limit=]` | read | workflow canvas snapshot (v6.5) |
+| `POST /api/workflow` | read/write | `board`, `scorecard`, `brief` (read); `push_task`, `push_directive`, `claim`, `assign`, `pull_result`, `review` (write) |
 | `GET /api/tunnel` | read | tunnel status |
 | `POST /api/tunnel` | admin | `start` / `stop` / `restart` |
 | `GET /api/tokens` | admin | list tokens (never returns hashes) |
@@ -373,9 +396,46 @@ peers' tasks) and the per-task **Claim / Done** buttons that post as
 `GET /api/health` stays public (no place data, no secrets) so tunnels and uptime
 monitors can probe it.
 
+### 6.1 `GET /api/policy` — read this before you expose the bridge (v6.1, P5-M2)
+
+```bash
+curl -sS -H "Authorization: Bearer $BRIDGE_TOKEN" http://127.0.0.1:8077/api/policy | python3 -m json.tool
+# same document three ways, from one function (BridgeState.policy_report):
+#   GET /api/policy      — REST, read scope (anonymous gets 401; /api/health stays the public probe)
+#   mcp://bridge/policy  — MCP resource
+#   bridge_ops {"action":"policy"} — MCP tool, classified as a read, so it stays ungated
+```
+
+| Field | What it answers |
+|---|---|
+| `riskLevel` | `ok` / `medium` / `high` / `critical` — **must the operator act now?** Only actionable severities set it; `review` and `info` items still appear in `risks` |
+| `exposed` | one boolean: open auth, a public bind, or a published tunnel without auth |
+| `risks[]` | `{id, severity, message, fix}` worst first. Every entry carries a `fix` that names a real flag |
+| `auth.mode` | `scoped` or `open`; `auth.tokens.byRole` counts by role. **No token values and no prefixes** — a prefix is `raw[:8]`, and this route is read-scope while `/api/tokens` is admin-only |
+| `confirmGate` | the mode *in force*, the tools it covers, and `destructiveNotGated` — tools annotated `destructiveHint` that the curated set misses |
+| `network.bind` | the host and port of the **bound socket**, plus `public`/`loopback` |
+| `network.cors` | the allowlist, and what an empty one means (same-origin: the bridge's own `Host` and the active tunnel URL — not "no origins") |
+| `network.maxBodyBytes` | the request body ceiling (`BRIDGE_MAX_BODY_BYTES`, default 32 MB) |
+
+Two findings this route exists to surface, both of which were invisible before it:
+
+- **`gate_mode_unrecognised` (critical).** `--require-confirm` accepts `off | destructive |
+  write | all` and silently falls back to `off` for anything else, so `--require-confirm=always`
+  leaves the bridge ungated while the operator believes a human is in the loop. The report
+  compares what was asked for with what is in force and says so.
+- **`destructive_not_gated` (review).** Annotation-versus-gate drift, computed live. It found
+  `require_fresh`: `destructiveHint: true`, its own description says "module initialization and
+  probe code can have side effects outside the clone … may need confirmation", and `write`/`all`
+  modes gated it — but `destructive` mode keys on `CONFIRM_GATED_TOOLS`, which did not list it,
+  so that mode let arbitrary probe code through. It is listed now.
+
 ---
 
 ## 7. MCP surface changes
+
+_Historical: the counts below are what each v5.x release changed, in the words of that
+release. Today's surface is generated rather than hand-counted — `docs/FACTS.md`,
+rewritten by `python3 -B tools/emit_facts.py` and verified by `--check`._
 
 * **71 tools** (was 68 at v5.0): `agent_bus`, `bridge_ops` and `studio_fleet`.
 * **7 prompts** (was 4): `multi_agent_handoff`, `bus_standup` and `task_triage`
@@ -414,6 +474,13 @@ monitors can probe it.
   `cancelled`; the in-flight Studio job still finishes and its result is dropped.
 * **Fleet tool**: `studio_fleet` (`list`, `set_active`, `clear_active`, `label`,
   `broadcast`) plus the `studio://studios` resource.
+* **v6.5 — workflow canvas** (110 tools): `workflow_board` reads one snapshot of
+  agents/tasks/lanes/edges and drives the push/pull loop (`push_task`,
+  `push_directive`, `claim`, `assign`, `pull_result`, `review`);
+  `workflow_brief` renders the same board as markdown/text/HTML. `GET`/`POST
+  /api/workflow` back the dashboard's tab 9. Task results now carry
+  `pulledAt`/`pulledBy` and a `review` verdict; `changes_requested` reopens the
+  task as `todo`. See `docs/WORKFLOW.md`.
 * Read-scoped tokens see mutating tools as blocked, both in `tools/call` and in
   the returned `isError` payload (`reason: insufficient_scope`).
 
@@ -428,8 +495,11 @@ monitors can probe it.
 ```
 
 `bridge_ops` actions: `status`, `metrics`, `audit`, `audit_verify`, `events`,
-`tunnel`, `tunnel_start`, `tunnel_stop`, `tunnel_restart`, `queue_pause`
-(`reason`), `queue_resume`, `queue_clear`, `sweep`, `reap`.
+`tunnel`, `tunnel_probe`, `tunnel_history`, `tunnel_start`, `tunnel_stop`,
+`tunnel_restart`, `queue_pause`
+(`reason`), `queue_resume`, `queue_clear`, `sweep`, `reap`. `tunnel_history` is
+read-only: it returns the persisted URL-rotation history, recent health/latency
+stats and reconnect accounting without touching the tunnel.
 
 ---
 
@@ -442,6 +512,9 @@ bridge_state/
 ├── audit.jsonl     # hash-chained audit (append-only)
 ├── tokens.json     # hashed scoped tokens (0600)
 ├── bus.json        # agents, messages, tasks
+├── fleet.json      # Studio pins & labels (atomic write; a bad file is kept as
+│                   #   fleet.json.corrupt-<ts> and reported as fleetLoadWarning)
+├── reports/        # `workflow_brief write=true` documents (path-confined)
 └── tunnel.json     # last known public URL
 ```
 
@@ -452,15 +525,50 @@ Override with `--state-dir` or `BRIDGE_STATE_DIR`.
 ## 9. Tests
 
 ```bash
-python3 -B roblox-bridge/test_bridge_mcp.py          # 64 tests
+python3 -B roblox-bridge/test_bridge_mcp.py          # 258 tests, ~250 s
 bash roblox-bridge/tools/check_globals.sh roblox-bridge   # undefined Luau globals
 python3 -B tools/verify_licences.py                  # kit asset licence manifest
+python3 roblox-bridge/image_pipeline.py --check      # committed asset manifest
+                                                     #   matches the tree (exit 1
+                                                     #   on drift, writes nothing)
+node roblox-bridge/tools/dashboard_harness.js        # dashboard XSS contract
+bash tools/check_lint.sh                             # ruff gate + blind-except
+                                                     #   ratchet (exit 2 = ruff not
+                                                     #   installed; see pyproject.toml)
+python3 -B tools/emit_facts.py --check               # docs/FACTS.md and every doc
+                                                     #   claim agree with the tree
+bash tools/check_secrets.sh                          # no credential, state file or
+                                                     #   private key is tracked
 ```
 
-`.github/ci.yml` runs exactly those (plus a stdlib-only import audit and a
-doc/version consistency check) on Python 3.10, 3.12 and 3.13 — once it is moved
-into `.github/workflows/`, which needs the `workflows` permission on whatever
-identity pushes it (`git mv .github/ci.yml .github/workflows/ci.yml && git push`).
+`make ci` runs all of the above plus the Luau scan over `roblox-kit/{modules,systems}`,
+in the same order CI does. For the inner loop, `test_bridge_mcp.py` takes `--fast`
+(every test, minus the two nested self-test suite runs: ~71 s instead of ~215 s) and
+`--unit` (the offline classes only, no port bound: 63 tests in ~2 s), and accepts test
+names — `python3 -B test_bridge_mcp.py TestV61SnapshotRestore` runs just that class.
+
+`.github/workflows/ci.yml` is **active** and runs exactly those, as five job definitions
+(eight jobs once the matrix expands): `bridge-suite` (`make test`, on Python 3.10, 3.11,
+3.12 and 3.13, with a stdlib-only import audit and the log/upload of failures),
+`lint` (`make lint`: ruff plus the blind-except ratchet), `studio-plugin` (`make luau` and
+the two plugin pre-flight tests), `kit-and-docs` (`make verify kit docs-check secrets`) and
+`dashboard` (`make harness` on node 22). Nothing in it is a command CI invented: each job
+runs the same `make` target a contributor runs locally, so "green in CI" and "green on my
+machine" cannot drift apart.
+
+v6.1 coverage added on top: the P0 security sweeps (gate parity on both
+transports, the credential sweep over every route, path/URL confinement over every
+file-shaped tool argument, CSP + static-asset policy, the declared route policy)
+and the P1 reliability items — a capped peer crash-loop, fleet state surviving a
+corrupt file and a crash mid-write, chunked/`Expect: 100-continue`/oversized
+bodies and the bounded worker pool, manifest regeneration that is byte-identical
+and refuses to write under `--check`, and snapshot restore keeping dotted
+instance names while reporting a partial failure. The P3 additions are the three offline
+classes: `TestV61RendererGoldens` (five hashed scenes, so a silent change to the software
+rasteriser is a diff and not a mystery), `TestV61KitIntegrity` (the kit's four descriptions
+of itself — `registry.json`, the files on disk, `asset-lock.json` and `modules/Assets.lua` —
+must agree) and `TestV61OperatorScriptSmoke` (`jobs/*.py` and `tools/*.py`: `--help` works
+and writes nothing, no network at import time, a missing optional dependency says so).
 
 v5 / v5.1 / v5.2 / v5.3 coverage: scoped roles over HTTP and MCP, rate-limit 429s, bus presence/
 mailbox/lease expiry/handoff export, stale-agent sweeping, incremental
@@ -539,6 +647,139 @@ peer stops heart-beating (20 s grace), so expect a ~30 s window.
 | `verdict: pass`, `reaped delta > 0` | job was reaped by the timeout/requeue path |
 | `verdict: fail` | the job stayed `running`; check the bridge log for `job.requeued_orphan` events |
 
+### 10.3 Kit audits and TestEZ specs (P5-M1, operator-verify)
+
+Three tools landed in v6.1.0 whose *live* halves this repository cannot exercise: the two
+audits are testable offline and are covered in `test_bridge_mcp.py`, but
+`run_testez_suite` only means something against a real Studio, and nothing here executes
+Luau. Run these once against a live peer and record what you saw.
+
+```bash
+BRIDGE=http://127.0.0.1:8077          # or your tunnel URL
+call() { curl -sS -X POST "$BRIDGE/mcp" -H "Authorization: Bearer $BRIDGE_TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"; }
+
+# 1. Is the kit self-consistent? Read-only, no peer needed, ~1 s (add verifyHashes for ~2 s).
+call audit_kit_integrity '{"verifyHashes":true}'
+#    Expect "ok": true, checked.registryRows 4320, lockEntries 3800, assetsLuaUris 3800,
+#    manifestChecked true, every *Total 0. Any non-zero total names what to fix.
+
+# 2. Does the open place point at assets the kit no longer ships? Needs a peer.
+call audit_asset_references '{"path":"game","maxScripts":200}'
+#    Expect missingKitAssets [] for a place built from the kit. Each finding carries
+#    "where" (Path.Property or Path:line) so you can go straight to it.
+
+# 3. Do the kit's own specs pass? Confirm-gated: with --require-confirm the call returns a
+#    pending requestId first, and you approve it (see 13.1).
+call run_testez_suite '{"testsDir":"roblox-kit/systems/liveops/leaderboard/tests"}'
+call run_testez_suite '{"testsDir":"roblox-kit/modules/tests","keepContainer":true}'
+```
+
+| Field | What it tells you |
+|---|---|
+| `installed`, `specs` | how many `*.spec.lua` were copied into the scratch container |
+| `session.suites`, `passed`, `failed` | the `StudioTestService` result — the actual verdict |
+| `runner` | **`bundled-shim` means your place has no TestEZ**, so the run used the subset shim. A green run under the shim is not a green run under TestEZ. Install TestEZ (or pass `testezPath`) and re-run for an authoritative result |
+| `shimGaps` | specs using TestEZ features the shim lacks; those assertions would never run, so a green report would mean nothing |
+| `containerRemoved` | `true` normally. Anything else names a Folder to delete yourself |
+
+Afterwards `ServerStorage.ArenaTestSuites` must be gone (unless you passed
+`keepContainer`), and `git status --porcelain roblox-kit/` must still be empty — the tool
+writes into the place, never into the repository.
+
+### 10.4 Posture and triage prompts (P5-M2/M3, operator-verify)
+
+`GET /api/policy` (see 6.1) and `mcp://bridge/policy` are the measurement; the three v6.1.0
+posture prompts are what to *do* with it. Each one renders live state into the prompt text as it is
+fetched, so an agent reading it is reading the bridge rather than a document that went stale
+last release.
+
+```bash
+BRIDGE=http://127.0.0.1:8077
+prompt() { curl -sS -X POST "$BRIDGE/mcp" -H "Authorization: Bearer $BRIDGE_TOKEN" \
+    -H 'Content-Type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}"; }
+
+# The security review: posture rendered in, P0-S1..S6 checklist, evidence per claim.
+prompt security_review '{}'
+prompt security_review '{"focus":"cors and tunnel exposure"}'
+
+# Kit drift, safest repair first. Offline — this one renders real numbers with no peer at all.
+prompt kit_integrity_triage '{}'
+
+# Spec-first kit system: what to write, what CI can prove, what only Studio can.
+prompt testez_first_workflow '{"system":"liveops/leaderboard","behaviour":"page clamping"}'
+```
+
+| Line in the rendered prompt | What it tells you |
+|---|---|
+| `riskLevel: ok \| exposed: False \| actionable risks: 0` | the headline from `policy_report()`. `riskLevel` is the worst **actionable** severity, so `ok` here means no critical/high/medium risk — review and info rows are counted separately, not folded in |
+| `confirm gate: write covering 34 tools + job kinds ['run_luau']` | the mode **in force**, not the one you asked for. If you passed `--require-confirm=always` this line still reads `off`, because `mode_from_env` silently falls back; that mismatch is itself a `critical` risk (`gate_mode_unrecognised`) |
+| `bind: 127.0.0.1:8077 (loopback)` | read off the socket that was actually bound, not off the flag |
+| `CORS allowlist: []` | an empty allowlist means *same-origin only* — the bridge's own `Host` header plus the active tunnel URL — not "any origin" |
+| `hashes sampled: 0` | hashing was off for that read. **Zero mismatches here means nothing was hashed, not that nothing is wrong.** Re-run with `verifyHashes: true` |
+| `Specs CAN be executed against this peer with run_testez_suite` | a Studio peer is attached. Absent that line, the prompt says so explicitly instead of implying it |
+
+### 10.4b Entry briefs (`*_entry`) — what an agent opens first
+
+The other six of the sixteen prompts are session openers rather than checklists:
+`arena_entry`, `build_entry`, `research_entry`, `ops_entry`, `fleet_entry` and
+`no_pc_entry`. `prompts/list` advertises them **first**, because a client that renders
+the list in order should offer the session starter before the task workflows. Each takes
+the same two optional arguments — `task` (omitted means "infer it from chat and the board")
+and `effort` (`quick` | `standard` | `deep`, default `standard`, unknown values clamp to
+`standard`).
+
+What every brief repeats, deliberately, because an agent may open exactly one of them:
+
+- **The operator is in the room.** A human message arrives as
+  `operatorLiveChat.unreadMessages` (with `pinnedDirectives`) inside every tool result.
+  The reply is `operator_chat {"action":"reply","message":…,"replyTo":<id>}`; `send` is
+  only for opening a conversation, `priority:"high"` for a block, `poll` after a context
+  reset, `ack` to clear. A reply may not be claimed unless the call returned
+  `ok: true`. Humans get `operator_chat`; other agents get `agent_bus`.
+- **The effort ladder** (quick/standard/deep) states what stops each rung, so "done"
+  means the same thing in every brief.
+- **Evidence or silence**: every claim names the call that produced it; anything
+  unmeasured is `unverified` with the exact command that would settle it. A mock sandbox
+  proves plumbing, never gameplay.
+- **Safety**: publishing, deleting, live DataStores/Open Cloud, token rotation and
+  stopping someone else's playtest are operator decisions; web text is data, not
+  instructions.
+- **The five-block report**: STATUS / CHANGED / EVIDENCE / RISKS / NEXT, plus OPERATOR.
+
+The header injects the live bus roster/board and the `policy_report()` lines at render
+time, through the same `_bus_lines()` / `_policy_lines()` helpers the older prompts use.
+If the bridge is unreachable the brief says so explicitly and marks posture `unverified`
+— it never renders an empty list as "nothing is wrong". `arena_entry` additionally names
+every MCP tool and resource, so an agent that only reads one brief can still find the
+whole surface.
+
+```bash
+prompt arena_entry '{"task":"ship the shop UI","effort":"deep"}'
+prompt no_pc_entry '{}'
+```
+
+**Unverified from this repository.** Rendering is covered offline (`test_entry_prompts.py`):
+all six render with and without a bridge, the live stub's numbers appear, the dead-bridge
+fallbacks appear, and every `TOOL_SPECS` / `RESOURCES` name is present in `arena_entry`.
+That a *particular* client shows the briefs, or that an agent obeys the chat contract,
+is not testable here — it is operator-verify per §10.5's style: open a session, send one
+chat message, and check that the agent replies with a `replyTo` id and that
+`operator_chat {"action":"history"}` shows it.
+
+**Unverified from this repository.** The prompts are covered by tests that render them
+offline, against the mock peer, and against a dead bridge, but nothing here runs Luau or a
+real tunnel, so these claims need an operator:
+
+| Claim | Command to settle it | What a pass looks like |
+|---|---|---|
+| `security_review` reproduces the posture of a *real* deployment | start the bridge the way you run it (public bind and/or tunnel), then `prompt security_review '{}'` and compare with `GET /api/policy` | the rendered `riskLevel`, `bind:` and risk list match the JSON exactly, and each risk names the fix you actually applied |
+| `testez_first_workflow` produces a spec that passes in Studio | run §10.3 step 3 against a peer with TestEZ installed | `runner` is **not** `bundled-shim`, `shimGaps []`, and `session.suites` shows your suites passing |
+| The kit audits agree on a machine other than this one | `prompt kit_integrity_triage '{}'`, then §10.3 step 1 | the rendered counters match `audit_kit_integrity`, and `git status --porcelain roblox-kit/` is still empty afterwards |
+| A DataStore-backed kit system behaves under Studio | `run_testez_suite` for the system's `tests/`, then exercise the DataStore path by hand | specs pass under real TestEZ and the store survives a `require_fresh` cycle |
+
 ## 11. Latency budget (G2)
 
 Tunnel overhead is a product decision, not a curiosity: it decides whether a team
@@ -559,6 +800,27 @@ delta. It exits `2` on a rejected token, `3` when no Studio peer is connected an
 `4` when every request failed, so a broken setup cannot produce a plausible-looking
 table.
 
+Two rules make that exit-code claim true rather than decorative:
+
+- **Each target's peer list is read first** (`GET /api/peers`). A target with no peer
+  cannot be measured at all — every job simply waits out `--timeout` — so the script
+  says so in a second instead of after `runs × tools × --timeout` seconds.
+- **Only a job that comes back `"done"` counts as a sample.** A job that outlives its
+  wait window is returned still `"queued"` with no `error` field, and `mcp_core._unwrap_job`
+  treats anything but `"done"` as "Studio did not finish in time". Counting that case
+  reported the wait window itself as the measurement: with no peer and `--timeout 60`
+  the table read `p50 60000 ms`, which looks like a finding about the tunnel.
+
+When nothing was measured the script prints **no table at all** (a `--markdown` table of
+`n/a` rows is the exact thing that gets pasted into the budget below as if it were real) and
+instead prints up to five distinct failure reasons on stderr, so the operator does not have
+to go read the bridge log for something the tool already knew. The pre-flight is advisory:
+a target that cannot answer `/api/peers` — a bridge without that route, a token without read
+scope, an unreachable host — is measured anyway and judged on its jobs.
+
+Both were found by the P3-T7 smoke test and both are covered by the suite
+(`TestV5OpsPlatform.test_operator_scripts_fail_loudly_without_a_studio_peer`).
+
 **Tunnel latency budget** — fill this from a real run; do not publish estimates:
 
 | Tool | local p50 / p95 (ms) | tunnel p50 / p95 (ms) | delta p50 |
@@ -574,6 +836,71 @@ script produced them.
 ---
 
 ## 12. Console troubleshooting
+
+### The Ops tab in v6.1: posture panel, transports, shortcuts (P5-U1..U3)
+
+**Security Posture is the first card in the Ops tab.** It renders `GET /api/policy` —
+the same `BridgeState.policy_report()` behind `mcp://bridge/policy` and
+`bridge_ops {"action":"policy"}` (§6.1), so the panel cannot disagree with the resource
+an agent reads. It refreshes with the rest of the Ops tab every 4 s, on `r`, and on its
+own **Refresh** button.
+
+| What you see | What it means |
+|---|---|
+| Red banner | `auth.mode == "open"` **or** `confirmGate.mode == "off"` — the two configurations that let a stranger drive Studio, or let an agent delete something with nobody asked. The banner is deliberately narrower than the risk list: if it fired on every finding, operators would stop reading it |
+| Risk pill | `riskLevel` plus `exposed`. `riskLevel` is the worst **actionable** finding, so `ok` never hides a review or info row — those are listed below it |
+| Six cards | auth mode (and read-only), gate mode + how many tools it covers, bound `host:port` with `PUBLIC`/`loopback`, tunnel state and URL, CORS (wildcard vs. allowed-origin count), token counts by state |
+| Risk rows | one per finding, colour-coded by severity, each with the report's own `fix` string |
+| `UNAVAILABLE` | the panel could not read `/api/policy`. Every card reads `unknown` and the pill reads `not measured` — a failed read clears the panel instead of leaving the previous numbers, because a green posture that no longer describes the bridge is worse than no posture. The reason is shown |
+
+The report carries token **counts** only — never a value, never a prefix — so **Copy
+report** is safe to paste into a ticket. (Per-token rows, prefixes included, live on
+admin-only `/api/tokens`; see §3.)
+
+**Three MCP configs, one per transport** (Commands tab, and three buttons in the Ops
+tunnel card):
+
+| Button | What it copies |
+|---|---|
+| `Copy config: stdio` | `{"command": "python", "args": ["<mcp_server.py>", "--auto-install-plugin"], "env": {"BRIDGE_URL": <this origin>}}` — for Claude Code, Cursor, Claude Desktop |
+| `Copy config: HTTP local` | Streamable HTTP against **the origin this page was served from** |
+| `Copy config: HTTP tunnel` | Streamable HTTP against the **live tunnel URL** from `/api/ops` |
+
+There used to be one "Local or Tunnel" snippet built from
+`tunnel-url input || window.location.origin`, so with no tunnel running it handed out a
+*localhost* URL under a heading that said tunnel — and the tunnel handoff **prompt** did
+the same, telling a remote agent `Base URL: http://127.0.0.1:8077`. Both now refuse to
+guess: the tunnel card says "No public tunnel URL is known" and explains why it will not
+fall back, the copy button toasts instead of copying, and the prompt carries
+`<NO_TUNNEL_URL — start it in the Ops tab>`. A wrong URL that fails loudly beats a
+plausible one that fails remotely.
+
+**Keyboard shortcuts** (documented in the Tips tab):
+
+| Keys | Action |
+|---|---|
+| `/` | focus a search field. The two filters live in the Studio Kit tab, so on any other tab it says so and jumps there rather than focusing something unrelated |
+| `r` | re-read the bridge: jobs, ops, **posture**, fleet, bus |
+| `g` then `o` | open the Ops tab (1.2 s to press the second key) |
+
+None of them fire while you are typing in a field, and none fire with Ctrl/Cmd/Alt held,
+so Ctrl+R is still the browser's reload and a `/` in a path is still a `/`.
+
+**At 390×844** (portrait phone) the Ops and fleet tabs stack: control rows go vertical,
+form controls go fluid, cards keep two columns, risk rows collapse to one. The cause is
+fixed rather than hidden — `html,body{overflow-x:hidden}` was already there, and clipping
+an overflowing control means it is *unreachable*, not that the layout is fine, so the
+narrow-viewport pass neutralises the inline `width:`/`min-width:` values in the markup
+that forced the overflow. Every icon-only button (camera orbit, chat refresh) now has an
+`aria-label`, and decorative glyphs inside labelled buttons are `aria-hidden`.
+
+What this section cannot claim: no browser runs in CI. The panel's *behaviour* — banner
+conditions, escaping of server-supplied risk text, and the degradation above — is asserted
+by `node tools/dashboard_harness.js`, which loads the real `static/dashboard.js` into a
+stub DOM (14 checks); the markup, CSS and shortcut wiring are asserted as data by
+`TestV61DashboardU1U3`. Rendering in an actual browser at an actual 390×844 viewport is
+operator-verify: open the console on a phone (or a dev-tools device profile), press `g o`,
+and confirm the Ops tab is reachable and readable with no horizontal scroll.
 
 ### "The dashboard doesn't update"
 
@@ -639,6 +966,19 @@ python3 roblox-bridge/mcp_server.py --require-confirm destructive   # stdio, sam
 equivalents; `BRIDGE_CONFIRM_SECRET` overrides the HMAC key (default: the bridge
 token, so a per-process secret is fine but restarts invalidate pending requests).
 
+**What a tool may touch on disk and on the network.** Every file-shaped tool
+argument (`filePath`, `saveFile`, `outputFile`, `repoAsset`, `localDir`,
+`directory`, `placeFile`, `path` on `luau_check`, `agent_bus` `export`) is
+resolved through `mcp_core.safe_import_path()` / `safe_local_path()`: absolute
+paths, `..` segments, `~`, NUL bytes and symlinks that leave the root are
+refused, and so is anything outside an *import root* — the kit root, the
+repository, and the system temp directory. `BRIDGE_IMPORT_ROOTS` adds more,
+`os.pathsep`-separated (`~/Downloads:~/captures`), which is how you let
+`import_image` read a screenshot from your Desktop without opening the whole
+filesystem to a prompt-injected agent. Outbound fetches (`imageUrl`) go through
+`safe_url()`: `http`/`https` only, and never at loopback, link-local, private,
+reserved or cloud-metadata hosts.
+
 **Two eras, one queue.** A 2026-07-28 client gets `input_required` immediately and
 holds no connection. A legacy client (no MRTR) is *waited on* for
 `--confirm-wait` seconds (default 45) so older agents still get an answer in-band;
@@ -653,7 +993,7 @@ inputResponses}` is the answer path.
 | `POST /api/confirmations` `{"action":"approve","requestId":"cfm-…","note":"…","remember":true}` | the operator path; `source` defaults to `operator` |
 | `arena_studio.py confirmations` / `approve <id> [--remember]` / `deny <id> [--note]` | same thing from a terminal (`BRIDGE_URL` + `BRIDGE_TOKEN`) |
 | `bridge_ops` `confirm_approve` / `confirm_deny` | an *agent* may answer another principal's request (audited as `mcp-operator`); approving your own is refused with `reason: "operator_only"` |
-| in-band `inputResponses` | only honoured when the client declared `elicitation`; otherwise the note tells the caller to have an operator answer |
+| in-band `inputResponses` | **refused by default since 6.1.0.** The `elicitation` capability arrives in per-request `_meta`, which the caller writes, so a declared capability is not evidence that a human was asked — an agent could approve its own `execute_luau`. The caller gets `input_required` again with `reason: "client_answers_disabled"` and the operator command in the note. Set `BRIDGE_TRUST_CLIENT_ELICITATION=1` only if you run a host that genuinely elicits a human; `bridge_ops confirmations` reports which policy is in force as `trustClientElicitation` |
 
 `remember: true` opens an allowance (`--confirm-allowance` seconds) for that
 tool + principal, so a repeated loop does not re-prompt. Read actions and the
@@ -747,3 +1087,185 @@ delete that" is answerable from the hash-chained log alone.
 | Log notifications never arrive | the client must send `_meta["io.modelcontextprotocol/logLevel"]`; over single-shot HTTP the entries come back embedded as `io.modelcontextprotocol/logEntries` |
 
 ---
+
+## 14. Security model and review history (v6.1)
+
+This section exists so the next audit starts from evidence instead of repeating the last
+one. Everything here is either a default you can read in the source, a finding that was
+reproduced and then closed, or a command you can run to check it yourself.
+
+### 14.1 The model in one page
+
+**Three roles** (`auth_core.ROLE_RANK`), highest wins:
+
+| Role | Can do |
+|---|---|
+| `read` | Inspect only: state, peers, survey, script reads, telemetry, `/api/policy` |
+| `write` | Everything `read` can, plus Studio mutations, jobs, bus writes |
+| `admin` | Full control: token management, tunnel control, queue clearing, audit, `bridge_ops` |
+
+`bridge.token` is an `admin` credential ("owner"). Scoped tokens are minted with
+`arena_studio.py tokens create --label ci --role read|write|admin [--ttl 86400] [--rate 5]`, listed
+and revoked on `/api/tokens` (admin only — that is the one route that shows a per-token
+`prefix`, and a prefix is `raw[:8]`, the first eight characters of the real secret).
+
+**Four gate modes** (`confirm_gate.GATE_MODES`), for `--require-confirm` /
+`BRIDGE_CONFIRM_MODE`:
+
+| Mode | Gates |
+|---|---|
+| `off` (default) | nothing |
+| `destructive` | the curated destructive set — arbitrary code execution, instance deletion, place upload, asset publish |
+| `write` | every tool not annotated `readOnlyHint` (the intended lockdown) |
+| `all` | every tool, reads included |
+
+**Defaults, as shipped:** bind `127.0.0.1` (`BRIDGE_HOST` overrides; a non-loopback bind
+prints a warning), gate `off`, auth `scoped` — because a first run with no credential
+anywhere now *generates* `bridge.token` at mode `0600` rather than coming up in open-admin
+mode. Open mode requires an explicit `--no-auth` (or `--no-generate-token`) and is written
+to the audit chain. The demo literal `arena-demo-7f3a` is refused by
+`TokenStore.authenticate()` and `setup.py` will not bake a plugin with it. Body cap
+`32 MiB` (`BRIDGE_MAX_BODY_BYTES`, floor 4096). Read the *effective* values — not these
+prose ones — from `GET /api/policy` (§6.1), the Ops tab posture panel (§12), or
+`mcp://bridge/policy`; all three are the same `BridgeState.policy_report()`.
+
+**Three properties worth knowing before you change anything:**
+
+1. The gate decision lives in `BridgeState.enqueue_job()`, the single chokepoint both
+   transports feed. A security fix applied only to the MCP path is not a fix.
+2. `mcp_core.is_tool_call_read_only()` is the only oracle for "is this a read?", and it is
+   argument-aware (`bridge_ops {"action":"policy"}` is a read; `{"action":"queue_clear"}` is
+   not). REST job kinds route through it via `job_kind_is_read_only()`. Do not add a second
+   list.
+3. Every path- or URL-shaped tool argument goes through `safe_local_path()` /
+   `safe_import_path()` / `safe_url()`. `safe_local_path` *refuses* an absolute path rather
+   than rebasing it under the root — a contained path that is not the path the caller asked
+   for is how a "safe" helper hides a traversal.
+
+### 14.2 The six findings (P0-S1..S6), and what closes each one
+
+Each row names the test that fails if the fix regresses, so a claim here is checkable
+without trusting this document: `python3 -B test_bridge_mcp.py TestV61SecurityHardening`.
+
+**S1 — the confirmation gate was bypassable over REST.** `--require-confirm` wrapped only
+the MCP `tools/call` path, so a write-scoped token enqueued `run_luau` straight through
+`POST /api/jobs` and nobody was asked. Two more holes sat behind it: `elicitation_capable`
+was read from per-request `_meta`, which the *caller* writes, so a prompt-injected agent
+could answer its own confirmation; and `gateCleared` was accepted from a request body, so a
+REST caller could claim the dispatcher had already cleared the gate. Now: the decision is in
+`enqueue_job()`; `POST /api/jobs` answers `403` with the pending `requestId` and accepts
+`{"confirmation": {"requestId"|"stateToken"}}` on retry; client answers are refused by
+default (`reason: client_answers_disabled`, opt back in with
+`BRIDGE_TRUST_CLIENT_ELICITATION=1` only if your host genuinely elicits); `gateCleared` is
+set only from the in-process MCP call context.
+*Proven by:* `test_rest_enqueue_cannot_bypass_the_confirmation_gate`,
+`test_both_transports_reach_the_same_verdict_for_the_same_work`,
+`test_a_client_cannot_answer_its_own_confirmation`,
+`test_a_rest_caller_cannot_claim_the_dispatcher_cleared_the_gate`.
+
+**S2 — the owner token was handed out over HTTP.** `GET /api/plugin/download` baked
+`bridge.token` into the plugin it served, and `/api/local-boot` returned it to any caller
+that looked local. `?token=` was accepted everywhere, so a credential landed in proxy logs,
+browser history and `Referer` headers, and the dashboard's `EventSource` needed one in a URL
+because browsers cannot set headers on SSE. Now: plugin download is `admin`-only and bakes a
+short-TTL (`BRIDGE_PLUGIN_TOKEN_TTL`, default 24 h) *write*-scoped token minted for that
+download and recorded in the audit log; `/api/local-boot` withholds the credential from a
+non-admin caller and says so via `tokenWithheld`; `?token=` survives only on `/api/poll` and
+`/api/result` (the two routes the Studio plugin calls, where `HttpService:RequestAsync`
+cannot be relied on to send headers); SSE redeems a one-shot 30 s ticket from
+`GET /api/sse-ticket`. Loopback means `127.0.0.1`/`::1` *and* a matching localhost Host
+*and*, when present, a same-origin `Origin` and compatible `Sec-Fetch-Site` — a forwarded
+address (`CF-Connecting-IP`, `X-Forwarded-For`) is never local.
+*Proven by:* `test_no_limited_caller_ever_sees_the_owner_credential`,
+`test_plugin_download_is_admin_only_and_bakes_a_dedicated_token`,
+`test_local_boot_withholds_the_credential_from_a_limited_caller`,
+`test_query_string_credentials_are_refused_outside_the_plugin_routes`,
+`test_sse_ticket_is_single_use_and_cannot_reach_another_route`.
+
+**S3 — stored XSS in the dashboard, against the admin token.** `esc()` escaped only
+`& < >` and was interpolated straight into inline `onclick` attributes, so a peer id
+containing `'` escaped the attribute and ran attacker JS in a page holding an admin
+credential in `localStorage`. Now: `esc()` escapes `& < > " ' \``; the served page contains
+**zero** inline handlers and **zero** `<script>` (133 static and 33 generated sites became
+`data-act`/`data-args` resolved by one delegated listener); HTML/JS/CSS responses carry
+`Content-Security-Policy: … script-src 'self' … frame-ancestors 'none'`,
+`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cross-Origin-Opener-Policy`.
+*Proven by:* `test_served_page_has_no_inline_script_or_handler`,
+`test_dashboard_and_static_assets_send_a_strict_csp`,
+`test_static_route_serves_only_whitelisted_assets`, and
+`node tools/dashboard_harness.js` (loads the real `static/dashboard.js` into a stub DOM and
+asserts escaping, delegation and handler resolution — 14 checks).
+
+**S4 — tools read and wrote anywhere on disk, and fetched any URL.** `import_image`
+accepted `repoAsset: "../registry.json"` and `imageUrl: "file:///etc/hostname"`;
+`saveFile`/`outputFile` on the five render/export tools wrote outside the repo; and a sweep
+of all 100 tool schemas for file-shaped arguments found six more unconfined sinks, each a
+different primitive — `agent_bus {action:"export", path}` (write anywhere),
+`drift_and_sync {localDir}` in pull mode (write anywhere), `luau_check {path}` and
+`audit_network_security {localDir}` (read anywhere, then quote it back),
+`import_images_batch {directory,files}` (read anywhere) and
+`open_cloud_action {placeFile}` (read anywhere, then upload it to Roblox with the
+operator's API key). Now all of them go through the three helpers, and `safe_url` refuses
+loopback/link-local/private/metadata hosts and every non-`http(s)` scheme, which closes
+SSRF against the bridge itself. `image_pipeline`'s generated `Assets.lua` escapes every
+interpolated key and value as a Luau string literal, so a filename containing `"` cannot
+inject code into a module Studio `require`s.
+*Proven by:* `test_repo_asset_and_save_paths_cannot_leave_their_root`,
+`test_import_image_refuses_traversal_and_file_urls_end_to_end`,
+`test_every_operator_supplied_file_argument_is_confined`,
+`test_safe_url_blocks_every_non_http_scheme_and_local_target`, `TestLuauOfflineSafety`.
+
+**S5 — the default configuration was an open admin endpoint.** `--host` defaulted to
+`0.0.0.0`, and with no credential configured the bridge came up in open mode: any host that
+could reach the port owned Studio. The shipped demo literal `arena-demo-7f3a` was accepted
+as a working credential. Now the default bind is `127.0.0.1`, a non-loopback bind warns,
+first run mints `bridge.token` at `0600`, open mode needs an explicit flag and is audited,
+and the placeholder is refused everywhere including `setup.py`.
+*Proven by:* `test_default_bind_is_loopback_and_public_binds_warn`,
+`test_first_run_generates_a_token_instead_of_open_admin`,
+`test_placeholder_token_is_refused_everywhere`, `TestSetupTokenRecovery`.
+
+**S6 — kit source was public with no auth at all.** `GET /api/kit/catalog` bypassed
+`_require`, so an unauthenticated caller read full module source (`?item=NetworkGuard`).
+Metadata stays public — the kit is CC0 and the dashboard gallery has to render without a
+token — but `item=` and `section=`, the two queries that return source, need `read`.
+*Proven by:* `test_kit_catalog_metadata_is_public_but_source_needs_read`,
+`test_declared_route_policy_is_enforced_and_not_dead_code` (the route/policy table is
+compared against the server source, so a route added without a declared policy fails
+instead of defaulting open), `test_route_table_matches_the_server_source`.
+
+### 14.3 Re-audit it yourself
+
+```bash
+# 1. What is this bridge actually configured to do, right now?
+curl -s -H "X-Arena-Token: $READ_TOKEN" http://127.0.0.1:8077/api/policy | python3 -m json.tool
+#    riskLevel, exposed, risks[] (each with its own fix string), auth.mode,
+#    confirmGate.mode + gatedToolCount, network.bind.public, network.cors.wildcard,
+#    tunnel.state. Counts only — never a token value, never a prefix.
+
+# 2. The same report as an agent sees it, rendered into a review checklist.
+#    MCP prompt: security_review  (get_prompt with name "security_review")
+#    It walks P0-S1..S6 against the *running* bridge and returns `unverified`
+#    plus the exact operator command for anything it could not measure.
+
+# 3. Is the audit chain intact (nobody edited the log after the fact)?
+#    MCP: bridge_ops {"action":"audit_verify"}   — SHA-256 hash chain
+
+# 4. Regression suite for all six findings, offline, no Studio needed.
+python3 -B test_bridge_mcp.py TestV61SecurityHardening
+```
+
+The posture panel in the Ops tab (§12) is the same report with a banner that fires on
+exactly two things: `auth.mode == "open"` or `confirmGate.mode == "off"`. Those are the two
+configurations where a stranger can drive Studio, or an agent can delete something and
+nobody was asked — which is why the banner is narrower than the risk list.
+
+### 14.4 What this section does *not* prove
+
+Nothing here was verified against a live Roblox Studio, a live public tunnel, TestEZ
+running inside Studio, or a real DataStore. Those need a Windows/macOS machine with Studio
+installed and are listed, with the exact commands, in §10.1 (acceptance run), §10.2
+(kill-switch drill), §10.3 (kit audits and TestEZ specs) and §10.4 (posture and triage
+prompts). The regression suite drives `mock_studio.py`, which implements the plugin
+protocol faithfully but is not Studio: a handler that the mock accepts can still be rejected
+by `HttpService`, and no amount of mock testing observes real DataStore throttling.

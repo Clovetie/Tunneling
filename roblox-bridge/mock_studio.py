@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-mock_studio.py — Stateful Roblox Studio v6.0.0 simulator for testing the bridge,
+mock_studio.py — Stateful Roblox Studio v6.1.0 simulator for testing the bridge,
 CLI, and all registered MCP tools without Roblox Studio open.
 
 Simulates:
@@ -25,15 +25,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from auth_core import PLACEHOLDER_TOKEN
 from mcp_core import fnv1a_32, fnv1a_hex, normalize_newlines
 
 BASE = os.environ.get("BRIDGE_URL", "http://127.0.0.1:8077").rstrip("/")
-TOKEN = os.environ.get("BRIDGE_TOKEN", "arena-demo-7f3a")
+# The mock defaults to the *demo* literal on purpose: it stands in for an
+# unconfigured plugin. A real server refuses that token (v6.1.0, P0-S5), so
+# BRIDGE_TOKEN must be set — or bridge.token present — to talk to one.
+TOKEN = os.environ.get("BRIDGE_TOKEN") or PLACEHOLDER_TOKEN
 #: The plugin version the mock claims. It must match `local PLUGIN_VERSION` in
 #: ArenaBridge.lua: the mock stands in for that plugin, reports this as its
 #: `pluginVersion` in every info result, and registers it as `pv` like the real
 #: one does — which is what /api/peers and the studio strip display.
-PLUGIN_VERSION = os.environ.get("MOCK_PLUGIN_VERSION", "6.0.0")
+PLUGIN_VERSION = os.environ.get("MOCK_PLUGIN_VERSION", "6.5.0")
 
 PLACE = os.environ.get("MOCK_PLACE", "DemoPlace (simulated Studio v%s)" % PLUGIN_VERSION)
 # The engine build the mock pretends to be, reported by playtest_caps. Real
@@ -46,6 +50,10 @@ INPUT_ACTIONS_LUA = {
     "type": "SendTextInput", "move": "SendMousePosition", "wheel": "SendMouseWheel",
 }
 PLACE_ID = int(os.environ.get("MOCK_PLACE_ID", "110457957229133"))
+#: Peer id the mock registers under. Unique per process so several mocks can
+#: share one bridge (sandbox_up.py --peers N, fleet routing tests); the default
+#: stays the historical id every existing doc and test refers to.
+PEER_ID = os.environ.get("MOCK_PEER_ID", "edit-mock0001")
 
 SCRIPT_CLASSES = {"Script", "LocalScript", "ModuleScript"}
 
@@ -190,18 +198,36 @@ class MockWorld:
         clean = path.replace("/", ".")
         parts = [p for p in clean.split(".") if p]
         cur = self.root
-        for idx, seg in enumerate(parts):
+        idx = 0
+        while idx < len(parts):
+            seg = parts[idx]
             if idx == 0 and seg == "game":
+                idx += 1
                 continue
             if cur is self.root and seg == "workspace":
                 seg = "Workspace"
-            nxt = cur.find_child(seg)
+            # v6.1.0 (P1-B2): an instance name may itself contain a dot ("A.B",
+            # "Part 1.5", "UI.Shell"), which a dot-joined full name cannot express.
+            # Try the single segment first — every path that resolves today keeps
+            # resolving identically — then progressively longer joins of the
+            # remaining segments before giving up. Mirrors ArenaBridge.lua.
+            window = [seg] + parts[idx + 1:]
+            nxt = None
+            used = idx
+            for last in range(len(window)):
+                candidate = window[0] if last == 0 else ".".join(window[:last + 1])
+                nxt = cur.find_child(candidate)
+                if nxt is not None:
+                    used = idx + last
+                    break
             if nxt is None and cur is self.root:
                 # Auto-create requested service like game:GetService()
                 nxt = cur.add(MockNode(seg, seg))
+                used = idx
             if nxt is None:
                 return None
             cur = nxt
+            idx = used + 1
         return cur
 
     def must_resolve(self, path: str) -> MockNode:
@@ -479,7 +505,7 @@ class MockWorld:
                     for k, delta in (p.get("relative") or {}).items():
                         cur = n.props.get(k, [0, 0, 0] if isinstance(delta, list) else 0)
                         if isinstance(cur, list) and isinstance(delta, list):
-                            n.props[k] = [a + b for a, b in zip(cur, delta)]
+                            n.props[k] = [a + b for a, b in zip(cur, delta, strict=False)]
                         else:
                             n.props[k] = cur + delta
                         applied.append(k)
@@ -518,6 +544,11 @@ class MockWorld:
                     spent += len(src)
                     out.append({
                         "path": n.full_name(),
+                        # v6.1.0 (P1-B2): the instance's own name and its parent
+                        # path, reported separately — a dotted `path` cannot be
+                        # split back apart when a name itself contains a dot.
+                        "name": n.name,
+                        "parent": n.parent.full_name() if n.parent else "game",
                         "className": n.class_name,
                         "bytes": len(src.encode("utf-8")),
                         "lines": src.count("\n") + 1,
@@ -568,7 +599,8 @@ class MockWorld:
                     old = parent.find_child(name)
                     if old and spec.get("expectedHash") and fnv1a_hex(old.source or "") != spec["expectedHash"]:
                         raise RuntimeError(f"hash mismatch on {old.full_name()}")
-                    if old: parent.children.remove(old)
+                    if old:
+                        parent.children.remove(old)
                     target = parent.add(MockNode(name, cls, source=src))
                     written.append({"path": target.full_name(), "hash": fnv1a_hex(src), "bytes": len(src.encode("utf-8"))})
             except Exception:
@@ -820,7 +852,8 @@ class MockWorld:
                     missing.append(path)
                     continue
                 full_p = inst.full_name()
-                if inst.parent: inst.parent.children.remove(inst)
+                if inst.parent:
+                    inst.parent.children.remove(inst)
                 deleted.append(full_p)
             return {"ok": len(missing) == 0, "deleted": deleted, "paths": deleted, "missing": missing, "count": len(deleted)}
 
@@ -1483,7 +1516,7 @@ def make_http_requester(base_url: str, token: str):
 
 
 def run_mock_loop(base_url: str = BASE, token: str = TOKEN, stop_event: threading.Event = None):
-    world = MockWorld(dm="edit", peer_id="edit-mock0001")
+    world = MockWorld(dm="edit", peer_id=PEER_ID)
     req = make_http_requester(base_url, token)
     qs = urllib.parse.urlencode({
         "place": PLACE,
@@ -1531,7 +1564,7 @@ def run_mock_loop(base_url: str = BASE, token: str = TOKEN, stop_event: threadin
 
 
 def main():
-    print(f"mock Studio v6.0.0 -> {BASE} (place: {PLACE})", flush=True)
+    print(f"mock Studio v6.1.0 -> {BASE} (place: {PLACE})", flush=True)
     run_mock_loop(BASE, TOKEN)
 
 

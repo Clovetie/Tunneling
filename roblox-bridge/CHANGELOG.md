@@ -2,6 +2,1239 @@
 
 All notable changes for the Roblox Studio bridge are documented here.
 
+## Unreleased
+
+### Added
+- **Tunnel URL history** (`urlHistory`) — the supervisor now persists a capped
+  (10-entry) history of every public URL it adopts, with `firstSeen`, `lastSeen`
+  and an adoption `count`, in `bridge_state/tunnel.json`. Survives restarts;
+  exposed in `GET /api/tunnel`, the new `POST /api/tunnel {"action":"history"}`
+  (read scope), and the Ops tab's "Recent URLs" line.
+- **Rolling latency window** — the last 50 `/api/health` probe latencies are
+  summarised in `health.latency` (`samples`, `minMs`, `avgMs`, `p50Ms`, `p95Ms`,
+  `maxMs`; nearest-rank percentiles) alongside the existing last-probe
+  `latencyMs`. `health.probes` counts probes and `health.versionMatch` reports
+  whether the bridge answering through the tunnel runs the same version as the
+  tunnel manager (a stale-tunnel detector); `health.lastOkAt` timestamps the
+  last good probe.
+- **Probe on connect** — a public URL scraped from the child (or a named-tunnel
+  edge registration) is probed immediately instead of only after the first
+  20 s interval. Set `BRIDGE_TUNNEL_PROBE_ON_CONNECT=0` (or
+  `probe_on_connect=False`) to disable.
+- **Named-tunnel token log redaction** — the token is scrubbed to
+  `[redacted-token]` from supervisor output before lines reach the in-memory
+  `logTail` the dashboard renders.
+- **`bridge_ops` `tunnel_history`** (read-only) — the URL-rotation history plus
+  health/latency snapshot over MCP and the direct-dispatch bus; added to the
+  read-only action set. `tunnel_probe` was already documented but missing from
+  the `bridge_ops` action list in `docs/OPS.md`; both are listed now.
+- **`arena_studio.py tunnel history`** — CLI passthrough for the new action.
+- **`BRIDGE_TUNNEL_HEALTH_INTERVAL`** — probe cadence override in seconds
+  (2–600, default 20); invalid values fall back to the default.
+
+### Changed
+- **Tunnel reconnect backoff** is now decorrelated with ±25% jitter so bridges
+  restarting together do not reconnect in lockstep; the 30 s cap is unchanged.
+- Test suite grows from 254 to 258 tests (new tunnel latency/history/redaction/probe-on-connect,
+  named-edge adoption, version-match and read-scope contracts).
+
+### Fixed
+- The immediate post-connect probe and the periodic prober no longer
+  double-count failures: `_probe_once` now stamps `_last_health`, so the
+  supervisor will not re-probe inside the same interval.
+
+## 6.5.0 — Workflow canvas, push/pull agent control, image → mesh → skinned rig
+
+### Added
+- **Workflow canvas** (dashboard tab 9, `GET`/`POST /api/workflow`, `workflow_core.py`). One
+  board for every agent and task the bus knows about:
+  - **lanes** — queued / active / blocked / needs-review / done, derived from the task
+    status and its review state, so the board and the canvas cannot disagree about what
+    "open" means;
+  - **edges** — `assigned` (agent → task), `created` and `depends_on` (task → task), drawn
+    as SVG under the cards; a dependency that is not on screen is dropped rather than
+    drawn to nowhere;
+  - **push** — `push_task` (title, detail, assignee, priority, tags, dependencies, and an
+    optional operator directive that is also sent over the chat channel), `push_directive`
+    (one agent or everyone, pinnable), `assign` and `claim`;
+  - **pull** — `pull_result` takes a finished task's result and artifacts off the board
+    (recorded as `pulledAt`/`pulledBy`, never a status change, so a pull cannot silently
+    complete work), and `review` records `approved` or `changes_requested`, which reopens
+    the task as `todo` for its assignee;
+  - **KPIs, scorecard and brief** — `scorecard` reports claimed/completed/cancelled,
+    changes requested, pulls and average/median cycle time per agent; `brief` renders the
+    whole board as markdown, plain text or a self-contained HTML page (writes are confined
+    to `bridge_state/reports/`).
+- **`workflow_board`** (tools 108 → 109) — the board, scorecard and the whole push/pull
+  loop as one MCP tool; read-only for `board`/`scorecard`, write-scoped for everything else.
+- **`workflow_brief`** (tools 109 → 110) — the board as a standup document a human can
+  paste into a handoff note.
+- `static/workflow_canvas.js` — a dependency-free canvas: drag-to-place cards remembered in
+  `localStorage`, lane filter, search, zoom/fit, pan, a 2.5 s refresh that stops when the
+  tab is hidden, an inspector that pushes, pulls, assigns, claims, approves and sends work
+  back, and a tray of pulled results. `tools/dashboard_harness.js` loads it in the stub DOM
+  and checks the layout model, escaping, wiring and lazy mount (20 checks).
+- `docs/WORKFLOW.md`; `test_workflow_core.py` (22 tests) covering the model, the push/pull
+  loop, the brief, the HTTP scopes and the MCP wiring; `make workflow-test` runs it.
+
+### Fixed
+- `import_ui_from_web` matched `<pre>` as a `<p>`: without a word boundary after the tag
+  alternation, one `<pre>` block swallowed every sibling up to the next `</p>`. The
+  dashboard page converted 127 "elements" instead of 224, and any page with a `<pre>` lost
+  most of its text. Caught when the canvas added a `<p>` after one.
+
+### Changed
+- Version 6.1.0 → 6.5.0 across the bridge, MCP server, plugin (`ArenaBridge.lua`), mock
+  Studio, auth/bus/gate/telemetry/tunnel stamps, `setup.py` and the docs. The plugin
+  version matrix gains a 6.5.0 entry and keeps 6.1.0 as `legacy_supported`.
+
+- **`image_to_mesh`** (tools 107 → 108). Rebuilds one image as a closed, skinnable Roblox
+  mesh, offline and deterministically:
+  - **mask** — `alpha`, background keying or luma (auto picks alpha when the image has
+    transparency), trimmed to the subject and mirror-symmetrised into an occupancy grid;
+  - **reconstruct** — `shape: auto|limbs|inflate|relief|loft|lathe|extrude`. `limbs`
+    (the default for upright figures) thins the silhouette to a medial axis and sweeps a
+    tapered tube along each branch with rotation-minimising frames; the plate modes puff
+    the silhouette, the revolutions cover vessels and props;
+  - **rig** — `rig: auto` gives an upright figure an 18-bone skinned humanoid skeleton
+    (Root/Hips/Spine/Chest/Neck/Head, arms and legs) with at most three inverse-distance
+    influences per vertex, normalised to 1 and restricted to the nearest bone and its
+    immediate neighbours; wide silhouettes stay static;
+  - **sinks** — files (OBJ + MTL + mask PNG + preview + manifest, no peer needed) or one
+    `execute_luau` job that builds the MeshPart, its bones (`AddBone` with the bind-pose
+    CFrame in mesh-local space), `SetVertexBones`/`SetVertexBoneWeights`, mirrored `Bone`
+    instances and an `AnimationController`/`Animator` — one Ctrl+Z for the whole result.
+    Status is `created_skinned`/`created`/`editable_mesh_unavailable`/`unverified_response`
+    /… exactly as `generate_mesh` reports it.
+- `imagemesh.py` (stdlib only) holds masking, reconstruction, rigging, the mask PNG writer
+  and the Luau builder; `image_to_mesh_tool.py` is the tool body; `test_imagemesh.py`
+  (40 tests) covers masks, closures, determinism, classification, weight invariants,
+  Luau compilation for both rigs, and every file/studio sink and fallback. Docs:
+  `roblox-bridge/docs/IMAGE_TO_MESH.md`. `make image-test` runs it; it is part of
+  `make test`/`test-fast`.
+- **Texturing is explicitly not part of this stage.** Each part gets one material and the
+  image's average colour; the manifest records an eight-colour palette and
+  `texturing.state = "deferred"` so a later UV/texture pass has an input.
+
+### Changed
+- `meshgen.render_preview_png` now tests depth with a larger-is-nearer z-buffer and lights
+  from the camera side. The old convention drew the *far* surface of a thin object and
+  shaded front faces as cavities, which only looked plausible on convex props.
+
+## Unreleased — procedural mesh generation
+
+### Added
+- **`generate_mesh`** (tools 106 → 107). Turns a kind, seed and detail level into a
+  deterministic, closed, outward-wound low-poly prop — `rock`, `crystal`, `stalagmite`,
+  `tree`, `bush`, `mushroom`, `crate`, `barrel`, `column`, `arch`, `fence_post`, `coin` — and
+  sends it to one of two sinks:
+  - **files** (`mode='file'`, or any mode with no writable peer): Wavefront OBJ + MTL,
+    metadata JSON and a flat-shaded preview PNG under `bridge_state/meshes/`, with a
+    SHA-256 of the OBJ and a `geometryHash` of the geometry. No Studio, no network.
+  - **Studio** (`mode='studio'`/`'auto'`): one `execute_luau` job (one undo step) that
+    builds a `MeshPart` per group with `AssetService:CreateEditableMesh()` +
+    `AssetService:CreateMeshPartAsync(Content.fromObject(mesh))`, per-face normals, material,
+    colour, collision/render fidelity. The generated Luau is syntax- and undefined-global
+    checked on the bridge host *before* it is sent. A build without the API returns
+    `status: "editable_mesh_unavailable"` and the OBJ remains the fallback; a response with
+    no mesh status is reported as `unverified_response`, never as success.
+- `meshgen.py` (stdlib only) holds the geometry engine, OBJ/MTL writer, PNG preview
+  renderer and the Luau builder; `test_meshgen.py` covers closure, winding, determinism,
+  OBJ/MTL agreement, PNG structure, Luau compilation for all twelve kinds, and every
+  tool sink/fallback. Docs: `roblox-bridge/docs/MESH.md`. `make mesh-test` runs it, and it
+  is part of `make test`/`test-fast`.
+
+## 6.1.0 — Security hardening, REST/MCP gate parity, dashboard extraction, and NightLoop removal
+
+### Security (P0)
+- **Confirmation-gate parity across transports (`P0-S1`).** The `--require-confirm`
+  human-in-the-loop gate used to wrap only the MCP `tools/call` path. The decision now
+  lives in `BridgeState.enqueue_job()`, the single chokepoint both transports feed, so a
+  write-scoped token can no longer enqueue `run_luau` over `POST /api/jobs` with the gate
+  on. `POST /api/jobs` answers `403` with the pending `requestId` and accepts
+  `{"confirmation": {"requestId"|"stateToken"}}` on retry. `run_luau`, `execute_luau` and
+  `probe` joined `CONFIRM_GATED_TOOLS`, and `mcp_core.job_kind_is_read_only()` routes every
+  REST job kind through `is_tool_call_read_only()` — the same argument-aware oracle the MCP
+  path uses — instead of a job-type string list. A client can no longer answer its own
+  confirmation either: `elicitation_capable` is read from per-request `_meta`, which the
+  *caller* writes, so accepting `inputResponses` from it let a prompt-injected agent approve
+  its own `execute_luau`. Client answers are now refused by default
+  (`reason: client_answers_disabled`, with the operator command in the message) and an
+  operator who runs a host that genuinely elicits can opt back in with
+  `BRIDGE_TRUST_CLIENT_ELICITATION=1`; `ConfirmGate.status()` reports which policy is in
+  force. `gateCleared` is likewise never read from a request body — it is set only from the
+  in-process MCP call context — so a REST caller cannot claim the dispatcher already cleared
+  the gate.
+- **No more owner-token disclosure (`P0-S2`).** `GET /api/plugin/download` is now
+  `admin`-only and bakes a short-TTL (`BRIDGE_PLUGIN_TOKEN_TTL`, default 24 h) write-scoped
+  token minted for that download, recorded in the audit log — never `bridge.token`.
+  `GET /api/local-boot` still returns the boot payload but withholds the credential unless
+  the caller is admin, and says so via `tokenWithheld`. `?token=` is accepted only on
+  `/api/poll` and `/api/result` (the two routes the Studio plugin calls, where
+  `HttpService:RequestAsync` cannot be relied on to send headers); every other route,
+  including `arena_studio.py`, is header-only. The dashboard's `EventSource` now redeems a
+  one-shot 30 s ticket from `GET /api/sse-ticket` instead of putting a token in a URL.
+- **Dashboard XSS closed (`P0-S3`).** `esc()` escaped only `& < >` and was interpolated
+  straight into inline `onclick` attributes, so a peer id containing `'` escaped the
+  attribute and executed attacker JS against the admin token in `localStorage`. `esc()` now
+  escapes `& < > " ' \``, the dashboard emits **zero** inline event handlers (133 static and
+  33 generated sites converted to `data-act` / `data-args` resolved by one delegated
+  listener), and every HTML/JS/CSS response carries
+  `Content-Security-Policy: … script-src 'self' … frame-ancestors 'none'`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `Cross-Origin-Opener-Policy`.
+- **Path and URL confinement (`P0-S4`).** New `mcp_core.safe_local_path()`,
+  `safe_import_path()` and `safe_url()` are now the only way a tool argument reaches the
+  filesystem or the network. `import_image` no longer accepts `repoAsset: "../registry.json"`
+  or `imageUrl: "file:///etc/hostname"`, and `saveFile` / `outputFile` on `render_offline`,
+  `capture_viewport`, `screenshot_gui`, `export_rbxmx` and `export_place_rbxlx` cannot write
+  outside an allowed import root (`BRIDGE_IMPORT_ROOTS` extends it). `safe_url` also refuses
+  loopback/link-local/private/metadata hosts, closing SSRF against the bridge itself.
+  `safe_local_path` *refuses* an absolute path (`/etc/passwd`, `\\server\share`,
+  `C:\Windows\win.ini`) instead of silently rebasing it under the root, which used to hand
+  back a contained path that was not the path the caller asked for. A sweep of all 100 tool
+  schemas for file-shaped arguments found six more unconfined sinks, each a different
+  primitive, and all now go through the same helpers: `agent_bus {action:"export", path}`
+  (write anywhere), `drift_and_sync {localDir}` in pull mode (write anywhere),
+  `luau_check {path}` and `audit_network_security {localDir}` (read anywhere and quote it
+  back), `import_images_batch {directory,files}` (read anywhere), and
+  `open_cloud_action {placeFile}` (read anywhere, then upload it to Roblox with the
+  operator's API key). `image_pipeline`'s generated `Assets.lua` now escapes every
+  interpolated key and value as a Luau string literal, so a filename containing `"` cannot
+  inject code into a module Studio `require`s — and a lock-file row with no `relPath` no
+  longer aborts the import with `KeyError`.
+- **Safe defaults (`P0-S5`).** `--host` defaults to `127.0.0.1`; binding a non-loopback
+  address prints a warning. A first run with no credential anywhere now generates
+  `bridge.token` at mode `0600` instead of coming up in open-admin mode; open mode requires
+  an explicit `--no-auth` (or `--no-generate-token`) and is written to the audit chain. The
+  demo literal `arena-demo-7f3a` is defined once (`auth_core.PLACEHOLDER_TOKEN`), refused by
+  `TokenStore.authenticate()`, and `setup.py` refuses to bake a plugin with it.
+- **Kit source is no longer public (`P0-S6`).** `GET /api/kit/catalog` bypassed `_require`
+  entirely, so an unauthenticated caller could read full module source
+  (`?item=NetworkGuard`). Kit *metadata* stays public (the kit is CC0 and the dashboard
+  gallery renders without a token); only `item=` and `section=` — the two queries that return
+  source — require `read`. A category listing returns name/path/bytes even at
+  `format=full`, so gating it would have broken the gallery without protecting anything.
+  `auth_core.READ_ONLY_PATHS` / `ADMIN_PATHS` were dead code and are now the written-down
+  route policy: `server.py` raises every request's required scope to the declared floor, so a
+  new `/api/*` route that forgets `_require(...)` still gets its declared scope enforced.
+  The tables are also honest now — a public prefix wins over a `read` entry (`/api/health`
+  was declared read-only while its handler never called `_require`), three declarations for
+  routes the server does not dispatch were dropped (`/api/fleet`, `/api/audit/verify`,
+  `/api/kit/model`), and routes whose scope depends on the query or the peer
+  (`/api/kit/catalog`, `/api/local-boot`, the kit binary routes, `/mcp`) are listed in
+  `ROUTE_DECIDES_PATHS` instead of being given a floor they do not honour. A test walks every
+  route as an anonymous *cross-site* caller — the header
+  `_is_local_convenience_request()` uses to spot a hostile web page talking to localhost — and
+  fails if anything outside those lists answers without a credential.
+
+### Changed
+- **The dashboard moved out of Python (`P4-D1`).** `dashboard_html()` was ~3,000 lines of
+  HTML/CSS/JS inside a Python raw string. It is now `roblox-bridge/static/{index.html,
+  dashboard.css,dashboard.js}`, served from `/static/` through a filename whitelist, with
+  Python substituting only the version stamp. This is what makes the strict
+  `script-src 'self'` CSP possible and cuts ~168 KB from `server.py`.
+- `arena_studio.py` sends `X-Arena-Token` only; the redundant `?token=` append is gone.
+- The dashboard's six kit calls (`/api/kit/catalog`, `/api/kit/cloud-icons`,
+  `/api/kit/viewport-preview`) go through `apiFetch`, so they carry the token and surface the
+  auth banner instead of rendering an empty gallery; `downloadPluginFile()` fetches the plugin
+  as a `Blob` rather than opening `/api/plugin/download?token=…` in a new tab.
+- New `roblox-bridge/tools/dashboard_harness.js`: a dependency-free Node harness that loads
+  `static/dashboard.js` into a stub DOM and checks the XSS contract (`esc()` coverage, hostile
+  peer data rendered inert, every `data-act` resolving, no token in a URL). Run
+  `node tools/dashboard_harness.js`; it exits non-zero, and restoring the pre-6.1.0 `esc()`
+  plus one inline `onclick` makes it fail with the original exploit string.
+- `test_bridge_mcp.py` gained `TestV61SecurityHardening` (25 tests) covering each P0 item
+  end-to-end against a live server: gate parity across both transports, the credential sweep
+  over every route, the path/URL confinement sweep over every file-shaped tool argument, the
+  CSP and static-asset policy, and the declared route policy — plus `TestV61ManifestIntegrity`
+  and `TestV61SnapshotRestore` for the P1 reliability work below. Suite total 117 → 152.
+- Plugin version matrix gained a `6.1.0` "current" row; `6.0.0` moved to `legacy_supported`.
+- **Reliability surface (`P1`).** `reap_jobs()` now returns `{recovered, timedOut,
+  crashLoops}`; `fleet_snapshot()` gained `fleetLoadWarning`; `read_scripts` results gained
+  `name` and `parent` (plugin *and* mock peer); `manage_snapshots(action="restore")` gained
+  `stopOnError`/`dryRun` and returns `results`/`failedCount`/`notAttempted`;
+  `update_repo_asset_manifest()` gained `check=True` and returns `checked`/`drift`/`ok`/
+  `written`; new metric counters `bridge_jobs_crash_loop_total` and
+  `bridge_http_rejected_total`; new env knob `BRIDGE_MAX_CONCURRENT_REQUESTS`.
+
+### Fixed
+- `BridgeState._gate_principal_ok()` did `from confirm_gate import same_principal`, but
+  `same_principal` is a `ConfirmGate` **staticmethod** — so the branch that compares
+  principals on a `confirmation.stateToken` retry raised `ImportError` instead of enforcing
+  the self-approval ban.
+- `update_repo_asset_manifest()` raised `KeyError: 'relPath'` on a lock-file row written
+  before that field existed, which aborted the whole image import; such rows are now emitted
+  with an empty `relPath`, and rows with neither a cloud nor a local URI are left out of
+  `Assets.lua` instead of being emitted as `key = ""`.
+
+### Reliability (P1)
+- **A crashing peer could hold a job hostage forever (`P1-B1`).** `reap_jobs()` requeued an
+  orphaned job every time it saw one, with no ceiling: a Studio that claims a write and dies
+  on it — a place that crashes the plugin, a script that kills the peer — was requeued
+  forever, burning a claim cycle each time and never telling the caller anything. Orphan
+  recovery is now capped at `max(2, maxRetries + 2)` *claims*. Past the cap the job fails with
+  `peer_crash_loop after N attempts: peer X took the job and stopped responding each time
+  (cap M)`, its waiter is woken with that error instead of hanging until the client gives up,
+  and the outcome is emitted (`job.crash_loop`, level `error`), audited (actor `reaper`) and
+  counted (`bridge_jobs_crash_loop_total`). `reap_jobs()` returns
+  `{recovered, timedOut, crashLoops}`. The two job counters also have one owner each now:
+  `attempts` is incremented only on the claim path (`complete_job` had a dead
+  `attempts = int(job.get("attempts") or 0)` read that never wrote anything back) and
+  `requeues` counts recoveries only, so `requeues == attempts - 1` instead of drifting.
+- **A truncated `fleet.json` silently reset every pin and label (`P1-B4`).** `_save_fleet()`
+  wrote the live file in place, so a kill or a full disk mid-write left a partial file that
+  `_load_fleet()` swallowed with a bare `except: pass` — the next start came up with default
+  pins and no hint that an operator's routing choices had been lost. Saves now go to
+  `fleet.json.tmp` + `os.replace()`, loads distinguish "no file yet" from "unreadable", and an
+  unreadable file is quarantined as `fleet.json.corrupt-<unix ts>` rather than overwritten, so
+  the evidence survives. The condition is recorded on `fleet_load_warning`, returned as
+  `fleetLoadWarning` by `fleet_snapshot()`/`GET /api/fleet`, and emitted as `fleet.load_failed`
+  / `fleet.save_failed` warnings instead of disappearing.
+- **A chunked or oversized body was read as `b""` and dispatched as a no-op (`P1-B5`).**
+  `_read_body_raw()` returned empty bytes whenever `Content-Length` was absent, so a
+  `Transfer-Encoding: chunked` POST reached the routes as `{}`: `POST /api/jobs` answered a
+  confusing `400` about a missing `type`, and `POST /api/confirmations` without a `requestId`
+  silently did nothing at all — an approval that looks accepted and never happens. Chunked
+  bodies are now refused with `411` and a message that names the fix. `Expect:
+  100-continue` is answered only *after* the declared size is checked, so an oversized body is
+  rejected before it is uploaded instead of after, and a malformed `Content-Length` on such a
+  request is a `400` rather than a guess. Finally, `ThreadingHTTPServer` spawned a thread per
+  connection with no ceiling (and several SSE streams could be held open indefinitely), so
+  `BoundedThreadingHTTPServer` caps in-flight requests — default 64, override with
+  `BRIDGE_MAX_CONCURRENT_REQUESTS` or `create_http_server(max_concurrent_requests=…)` — and
+  refuses the excess immediately with `503` + `Retry-After: 1`, counting
+  `bridge_http_rejected_total` and emitting at most one `http.saturated` warning per second so
+  a flood cannot drown the event stream it is being reported to.
+- **The asset manifest was written in place, and only after the bytes it indexes (`P1-B3`).**
+  `asset-lock.json` and `modules/Assets.lua` were rewritten directly, so a crash between the
+  two — or the `KeyError` above — left a truncated manifest that the next import parsed as
+  empty and Studio `require`d as broken Luau; repo images and audio were written the same way,
+  so a half-written PNG could be indexed with a sha that did not match its bytes. Both manifest
+  files and every repo asset write now go through a sibling temp file plus `os.replace()`, the
+  asset bytes land before the manifest that describes them, and regeneration stays
+  write-only-on-change (an unchanged file is not even touched, so its mtime is stable).
+  `update_repo_asset_manifest(check=True)` computes both documents and reports
+  `drift`/`ok`/`written` without writing or creating anything; `python3 image_pipeline.py
+  --check` is that call as a CI gate and exits non-zero on drift.
+- **`manage_snapshots(action="restore")` mangled dotted names and swallowed partial failure
+  (`P1-B2`).** Restore rebuilt every target by splitting the snapshot's dot-joined path, so a
+  script whose *own name* contains a dot (`A.B`, `Part 1.5`, `UI.Shell`) was written under an
+  invented parent with a truncated name — and since each write was a separate job in a bare
+  loop, the first failure raised out of the tool with the place half-restored and no record of
+  which half. `read_scripts` now reports `name` and `parent` alongside `path` (in
+  `ArenaBridge.lua` and the mock peer), snapshots capture them, and restore writes to exactly
+  those; the dot-split survives only as a fallback for snapshots taken before 6.1.0 and is
+  flagged per row as `legacySplit` plus a warning that says so. Both peers' path `resolve()`
+  also re-joins segments when a single segment does not match, which is what makes a dotted
+  name addressable at all — a path that resolved before resolves identically. Every attempt is
+  collected into `results: [{path, parent, name, ok, error, legacySplit}]` with
+  `restoredCount`/`failedCount`/`notAttemptedCount`/`notAttempted`, `stopOnError` (default
+  `true`) halts at the first failure instead of grinding through 200 × 30 s timeouts against a
+  dead peer, and `dryRun` resolves every target and reports the plan without touching Studio
+  (and is classified read-only, like `find_and_replace_scripts(dryRun=true)`).
+
+### Developer tooling (P1-B6)
+- **There is a lint gate now.** `pyproject.toml` configures `ruff` over
+  `roblox-bridge/`, `jobs/` and `tools/` with `select = ["E", "F", "B", "BLE"]`, and
+  `bash tools/check_lint.sh` is the single command that runs it — the same string
+  locally and in CI. It exits `0` clean, `1` on a violation, `2` when ruff is not
+  installed (with the two install commands printed), so a missing dev dependency is
+  never silently a pass.
+  - Two rules are ignored, both on purpose and both documented in the config:
+    `E501` (3,994 hits — the tree embeds Luau source, dense report tables and prose
+    docstrings; wrapping them changes strings the tools emit verbatim) and `BLE001`,
+    the 63 blind `except Exception` handlers that P1-B6 was really about.
+  - `BLE001` is **ratcheted, not forgiven**: gate 2 counts the handlers and compares
+    against `tools/lint_ble_baseline.txt` (63 today). Adding one fails the build;
+    removing one prints a reminder to lower the baseline so the gain sticks. That is
+    the honest shape of this debt — rewriting 63 handlers in one pass is a larger
+    regression risk than the handlers themselves, and a silently-ignored rule is how
+    the count got to 63.
+  - The 50 non-`E501`/non-`BLE001` findings were fixed rather than ignored, and one
+    was a genuine latent bug: `tools/fetch_assets.py` defined `get_json()` inside a
+    loop closing over that iteration's `headers` dict (`B023`) — now bound as a
+    default argument. Also: 10 unused imports removed (including a dead
+    `mode_from_env` re-import in `server.py`; 5 more stay and are annotated — see
+    below), 4 unused-assignment findings deleted as 6 dead lines
+    (`existing_agents` was fetched twice and never read, so the seeding tool now
+    makes one fewer request), 15 compound `if x: y` / `a; b` lines split (each
+    rewrite AST-checked against the original before being written), 3 `raise`
+    statements given `from None` / `from exc` so the original cause is either
+    explicitly suppressed or preserved, 4 `zip()` calls given `strict=False` to pin
+    today's truncating behaviour, 6 unused loop variables `_`-prefixed, and 2
+    placeholder-free f-strings de-`f`'d. `build_handoff_pdfs.py`'s five
+    reportlab/pygments imports carry `# noqa: F401` — they are availability probes
+    for the optional PDF toolchain, not dead code.
+  - ruff is a **lint-time** dependency only: nothing in `pyproject.toml` is read at
+    runtime and the stdlib-only import audit in CI still applies to every module the
+    bridge loads (AGENTS.md rule 1).
+
+### Documentation, licence and developer ergonomics (P4-D2/D3/D4/D6, P3-C3)
+- **The repository has a licence (`P4-D3`).** `LICENSE` at the root, MIT, covering this
+  repo's own code — the bridge, `jobs/`, `tools/` and the docs — and linked from
+  `README.md` and `THIRD_PARTY_LICENSES.md`. Until now the tree shipped a third-party
+  licence catalogue and no licence of its own, which contradicted the "commercial-safe"
+  pitch for anyone adopting the bridge or the kit. Bundled kit assets and skills are
+  unaffected: they keep their per-asset licences recorded in
+  `roblox-kit/assets/registry.json` and verified by `tools/verify_licences.py`.
+- **Doc counts are generated now, not typed (`P4-D2`).** `python3 -B
+  tools/emit_facts.py` writes `docs/FACTS.md` from `len(TOOL_SPECS)`,
+  `RESOURCES`/`RESOURCE_TEMPLATES`/`PROMPTS`, `search_skills_helper()`, the
+  `roblox-kit/` directories and `registry.json`; `--check` rewrites nothing and fails
+  when the committed file is stale, when the release carries more than one version
+  across its nine stamps, or when a doc states a number the tree contradicts. Writing it
+  found the drift the handoff predicted and more: `roblox-bridge/README.md` still
+  described the plugin as **v4.1.0** in its file-role table and its `ab.ps1` example,
+  listed **8** prefabs against 36, and listed 8 of 12 resources, 2 of 3 resource
+  templates and 4 of 7 prompts; `AGENTS.md` claimed **20** ready-to-spawn prefabs against
+  36; `OPS.md` claimed **11** resources against 12; `CONNECT.md` claimed **95** tools
+  against 100. Every current-state `v6.0.0` claim in `README.md`, `AGENTS.md` and
+  `roblox-bridge/README.md` is now `v6.1.0`. Dated history is deliberately left alone —
+  `CONNECT.md` keeps descending release notes and only its newest one is a claim about
+  today, and `OPS.md` §7 records what each v5.x release changed.
+- **The docs version guard is fixed and can no longer go blind (`P3-C2.1`).** Run
+  verbatim it exited 1 with `CONNECT.md: carries no version claim any more (guard is
+  blind)`, because none of its three patterns matched that doc's phrasing. It now also
+  scans `README.md` (which was not in the list at all), matches `ArenaBridge.lua …
+  vX.Y.Z` and version-bearing headings, and falls back to every bare `X.Y.Z` in a doc
+  that carries no precise claim — with lookarounds, because a naive fallback matches the
+  `127.0.0` inside every loopback URL in these docs. A pattern that stops matching
+  anything is itself a failure. The guard lives in `tools/emit_facts.py` now rather than
+  in a YAML heredoc, so it can be run and tested locally.
+- **Three test tiers instead of one (`P4-D6.3`).** `python3 -B test_bridge_mcp.py` is
+  unchanged (152 tests, ~215 s, what CI runs); `--fast` runs every test but skips the two
+  blocks that re-spawn this whole suite in a child process — `self_test` and
+  `GET /api/self-test`, which measurement showed are ~200 s of the ~215 s — for ~71 s;
+  `--unit` runs only the classes that never bind a port, 45 tests in under a second. The
+  handoff asked for a sub-15 s inner loop by skipping the live-HTTP E2E classes, and
+  measurement says that trade is wrong: three of those classes
+  (`TestV61SecurityHardening` 31.5 s, `TestV5OpsPlatform` 22.8 s,
+  `TestV55DiscoveryTunnelAndSecurity` 10.4 s) hold ~65 s of the ~71 s and are exactly the
+  P0 security sweeps, so `--fast` keeps them and `--unit` is the sub-second tier. Naming
+  tests now works too — `test_bridge_mcp.py TestV61SnapshotRestore` runs that class
+  instead of the whole module, which removes the need for a separate loader script.
+- **`arena_studio.py guide` (`P4-D6.4`).** Prints the ten commands worth knowing first
+  across the 79 subcommands, with usage lines formatted by `argparse` itself and the tool
+  / module / prefab counts computed from `TOOL_SPECS` and the kit directories, so the
+  cheat sheet cannot drift; a renamed subcommand fails loudly instead of printing a
+  command that no longer exists. It runs offline — no client, no token, no request.
+- **`Makefile` (`P4-D6.2`).** `make ci` runs every gate in CI order, and each target is
+  the same string CI runs: `test`, `test-fast`, `test-unit`, `lint`, `verify`,
+  `docs-check`, `facts`, `luau` (now over `roblox-kit/modules` and `roblox-kit/systems`
+  as well as `roblox-bridge/`, both clean), `kit`, `harness`, `secrets`.
+- **`.gitignore` covers credentials wherever they land (`P4-D4`).** Runtime state and
+  secrets are ignored by name, not just by directory: `tokens.json`, `audit.jsonl`,
+  `fleet.json`, `fleet.json.corrupt-*`, `bus.json`, `tunnel.json`, `*.pem` and
+  `SESSION.md` (deleted in this release; ignoring it stops a future session re-adding a
+  tracked credentials file), plus `.venv/`, `.ruff_cache/`, `node_modules/` and the kit's
+  generated artifacts (`roblox-kit/**/*.tmp` from `image_pipeline`'s atomic write, and
+  `assets/images/generated/`, which holds no tracked files). The handoff's suggested
+  `roblox-kit/assets/images/**/__probe*` was **not** added: nothing in the code produces
+  that name — the path-confinement test writes `probe*` and cleans up after itself,
+  verified by `find` after a full run.
+- **A leak guard (`P3-C3`).** `bash tools/check_secrets.sh` fails if a credential or
+  state file is tracked (`bridge.token`, `bridge_state/`, `tokens.json`, `audit.jsonl`,
+  `fleet.json`, `bus.json`, `tunnel.json`, `SESSION.md`, any `*.pem`), if a literal that
+  looks like a live owner token appears in any tracked file, or if a PEM private-key block
+  does. The token rule requires 20+ characters after `arb_` because `auth_core` mints
+  `arb_` + `token_urlsafe(30)` while docs and tests legitimately contain `arb_…` and
+  `startswith("arb_")`; the key rule restricts the PEM label to `[A-Z0-9 ]` because the
+  work order that asked for this guard is itself tracked and quotes
+  `-----BEGIN … PRIVATE KEY-----` in prose, which a loose `.*` label matched. Both rules
+  were negative-tested in a scratch clone: planted `bridge.token` and `tokens.json` fail
+  on two rules at once, a planted `ops.pem` fails on two, and the clean tree passes. It
+  guards the current tree only — a secret that was ever committed stays in history, so the
+  script says to rotate (`python3 setup.py --rotate`) rather than implying a deletion
+  fixed anything.
+
+### Fixed (P3)
+- **`jobs/measure_tunnel_latency.py` could report the wait window as the tunnel's latency.**
+  A Studio job that outlives `--timeout` comes back HTTP 200 with `status: "queued"` and
+  **no `error` field**, and the sampling loop only treated `status == "error"` as a failure —
+  so the timed-out wait was appended to the samples. With no peer at all and the default
+  `--timeout 60`, the tool printed `ping_studio n=1 p50 60000 ms errors 0` and exited `0`:
+  a plausible-looking latency table measured from nothing, contradicting its own docstring
+  promise that "a broken setup cannot produce a plausible-looking table". Now only a
+  `"done"` job is a sample (matching `mcp_core._unwrap_job`, for which `"done"` is the only
+  success), anything else records the status as an error, and a `no_peer`/`no_client_peer`
+  reason or a no-peer message sets the documented exit `3`. Each target's peer list is also
+  read up front (`GET /api/peers`, as `drill_studio_kill.py` already did), so the operator
+  hears "no Studio peer … nothing to time" in about a second instead of after
+  `runs × tools × --timeout`. The live no-peer test covers it.
+  Two follow-ons from the same investigation: when **nothing** was measured the script now
+  prints **no table** (it used to render one first and decide the exit code after, so
+  `--markdown` emitted a table of `n/a` rows — the thing that gets pasted into `OPS.md` §11
+  as a latency budget), and it prints up to five distinct failure reasons on stderr instead
+  of only "check the URL and the bridge log" for something it already knew. The pre-flight
+  is **advisory**: a target that cannot answer `/api/peers` (no such route, a token without
+  read scope, unreachable host) is still measured and judged on its jobs — only an
+  authoritative empty peer list short-circuits.
+  - The `--transport mcp` benchmarking assertion in
+    `TestV55DiscoveryTunnelAndSecurity.test_setup_token_chmod_http_mcp_config_and_operator_scripts`
+    was passing for the wrong reason: that bridge has no Studio peer, so the "measurement"
+    was the bridge's own refusal, timed. It now asserts exit `3` and "nothing to time", and
+    benchmarking a **successful** `/mcp` call moved to the fake-bridge test in
+    `TestV5OpsPlatform.test_latency_script_measures_percentiles_and_reports_auth_errors`,
+    which also gained a stalled-bridge case (`status: "queued"`, one peer advertised) that
+    pins exit `4` with no table.
+
+### Test coverage (P3-T5/T6/T7)
+- **18 new tests in three offline classes** (152 → 170, all inside `--unit`, so they run
+  in under two seconds and bind no port): `TestV61RendererGoldens`,
+  `TestV61KitIntegrity`, `TestV61OperatorScriptSmoke`. T1–T4 needed no new classes — the
+  P0 sweeps already assert transport parity for every policy decision, the credential
+  sweep over every route, path/URL confinement over every file-shaped argument, and
+  manifest idempotency (`TestV61ManifestIntegrity`, from P1-B3).
+- **The software rasteriser is now pinned (`P3-T5`).** `viewport_renderer.render_scene_png`
+  had no direct test, and `rbxmx_pipeline.py` had zero references in the suite. Five fixed
+  scenes — a single part, a three-part stack with labels and grid, neon/glass/force-field
+  materials with transparency, a HUD overlay, and the real `spawn_plaza` + `hud_modern_shell`
+  kit models — are hashed with the repo's own FNV-1a and compared against committed goldens.
+  The hash is over the **decoded RGBA buffer**, not the PNG, because zlib output is not
+  guaranteed stable across builds and a golden that fails only on another machine is worse
+  than no golden. Also asserted: render determinism within a run, PNG magic, the
+  240×160/1280×800 dimension clamps, `partsRendered`/`facesRasterized`/
+  `hudElementsComposited` for every scene, and an rbxmx round trip
+  (`parse_rbxmx_to_tree` → `serialize_tree_to_rbxmx` → parse) that must be a fixed point on
+  six real kit models with serialization idempotent.
+  - Writing it found that the **tracked** `roblox-kit/assets/screenshots/self-test-viewport.png`
+    was stale: it predated the renderer's `meshPartsRendered`/`primitivePartsRendered`
+    fields and 6.2% of its pixels (32,386 of 518,400) differed from a fresh render. It is
+    regenerated, and `tools/build_self_test_viewport.py --check` now guards it by comparing
+    decoded pixels and metadata while ignoring wall-clock fields (`renderMs`), so it can
+    neither pass on a stale image nor fail on a faster machine.
+- **The kit's four descriptions of itself must agree (`P3-T6`).** `registry.json` ↔ files on
+  disk ↔ `asset-lock.json` ↔ `modules/Assets.lua`: every registry row is complete, unique
+  and present; the type counts are the 6.1.0 kit (3,705 images / 520 models / 50 skies /
+  45 audio = 4,320, with 500 GLB + 20 `.rbxmx` matching `models/` exactly); every lock row
+  resolves to a registry row with equal bytes and a sha256 the registry's full digest
+  extends; `Assets.lua`'s 3,800 `rbxasset://arena_assets/…` URIs are exactly the lock's and
+  all resolve on disk; no asset-shaped file hides unregistered under the registry's roots
+  (the only two exceptions are named in the test, so the allowlist cannot grow quietly);
+  all 36 prefabs parse with their `requiredImages` present *and* registered; and a
+  deterministic sample — six rows per asset type — is re-hashed against the registry, so
+  the numbers are checked rather than trusted (`tools/verify_licences.py` still hashes all
+  4,320 in CI).
+  - The lock's two buckets prefix their `relPath`s differently (an image URI is
+    `arena_assets/<relPath>`, an audio URI is `arena_assets/audio/<relPath>`); the test
+    encodes that asymmetry instead of assuming one rule, because both resolve and Studio
+    depends on both.
+  - It found **two real kit bugs**, both fixed. `prefabs/ui_input_prompt_bar.json` required
+    `kenney_inputs/keyboard_wasd.png`, which is not in the kit — and `spawn_prefab` skips
+    missing images silently, so the prefab would have spawned untextured with no warning;
+    its tree only ever referenced `keyboard_e`, `keyboard_shift` and `keyboard_q`, so the
+    dead entry is removed and the description no longer advertises WASD and a gamepad
+    button it does not contain. Four prefabs declared **`targetParent`**, a key nothing
+    reads (`mcp_core` only *reports* `targetParent`; `spawn_prefab` reads `defaultParent`),
+    so `ui_visual_clarity_hud` — a HUD — spawned into `Workspace` instead of `StarterGui`.
+    All four are renamed to the documented key and the two prefabs that declared nothing
+    now declare `Workspace`, so all 36 say where they land. Seven files, seven lines.
+- **Operator scripts are smoke-tested (`P3-T7`).** `jobs/*.py` and `tools/*.py` (1,004
+  lines between them) had no tests. All 11 are now checked for three properties, offline:
+  `--help` works and **writes nothing** (verified by comparing `git status --porcelain`
+  before and after, because two scripts did the work instead of printing help —
+  `tools/build_self_test_viewport.py --help` rewrote two *tracked* kit artifacts and
+  `tools/emit_facts.py --help` rewrote `docs/FACTS.md`; both now use `argparse`); nothing
+  reaches the network at import time (probed in a subprocess with `socket.socket`,
+  `create_connection`, `getaddrinfo`, `gethostbyname` and `urllib.request.urlopen`
+  replaced by a raiser, importing via `runpy` under a non-`__main__` name so no script
+  runs its real work); and a script missing an optional dependency says so without a
+  traceback (`build_handoff_pdfs.py` exits 1 with "missing PDF dependency" and the pip
+  command). Against a dead bridge all three jobs fail non-zero with a message rather than
+  a traceback, and the existing live no-peer test now covers `measure_tunnel_latency.py`
+  (exit 3, "no Studio peer … nothing to time") alongside `live_acceptance.py` and
+  `drill_studio_kill.py`. The owner token in that test is built by concatenation so the
+  literal never appears in a tracked file — `tools/check_secrets.sh` would otherwise fail
+  on the test itself.
+
+### Added (P5-K1 — `mechanics/checkpoint-respawn`)
+- **Server-authoritative checkpoints.** The kit had 24 systems and none of them answered
+  "where does this player come back?" — a genre gap for obbies, towers and any level-based
+  game. `CheckpointService` discovers checkpoints by the `Checkpoint` collection tag or a
+  `Workspace.Checkpoints` folder, orders them by an explicit `CheckpointOrder` attribute
+  (falling back to name), and records claims per player. Touching a checkpoint claims it
+  only when the toucher has a living `Humanoid`; the remote path adds a distance check
+  (`CLAIM_RADIUS` 24 studs) and a 0.5 s cooldown, and is rate-limited through
+  `NetGuard.allowRate(player, "CheckpointClaim", 8, 2)` — the first system in the kit to
+  ship with a network guard on its own remote. **The client never tells the server what it
+  has claimed**: it asks, and the server answers with state it computed itself.
+- **Strict order is a config switch, not a rewrite.** `STRICT_ORDER = true` refuses
+  out-of-order claims with a reason (`bad_id`, `unknown_checkpoint`, `already_claimed`,
+  `out_of_order`, `cooldown`), which is what a tower wants; `false` lets any checkpoint
+  claim, which is what a hub wants. Stale ids — a checkpoint renamed since the last save —
+  are ignored by `highestClaimed`, `progress` and `respawnId` rather than throwing, so a
+  level edit cannot corrupt a save.
+- **Respawning does not hijack the game's spawns.** `DEFAULT_CHECKPOINT_ID` is `nil` by
+  default, meaning a player who has claimed nothing respawns wherever the game's own
+  `SpawnLocation`s put them. Once something is claimed, respawn moves `HumanoidRootPart`
+  with a `RESPAWN_OFFSET_Y` of 3 so the player does not start inside the pad. `PARTY_SHARE`
+  (off by default, radius 60) extends a claim to nearby players, which is what a co-op
+  obby wants and what a competitive one does not.
+- **Claims survive, and survive a data-service outage.** They are written to
+  `data.checkpoints.claimed` through `shared.DataServiceAPI`; if that API has not appeared
+  after 10 s the system warns **once** and keeps an in-memory ledger instead of erroring in
+  a loop, and claims made before the profile loaded are merged in afterwards.
+- **`shared/CheckpointOrder.lua` is pure and `tests/CheckpointOrder.spec.lua` covers it** —
+  28 cases, 93 assertions in total across the new specs this release — including the audit
+  that warns on duplicate or non-integer orders: 28 cases and 63 assertions. It is the
+  first system under `roblox-kit/systems/**` to ship a spec, closing a gap the other
+  systems' READMEs had promised since before 6.1.0: 17 READMEs reference a
+  `tests/<name>.spec.lua`, 15 of them do not exist on disk, and three of those name a
+  module that never existed anywhere in the kit (`BadgeData`, `EconomyMath`, `HatchOdds`).
+
+### Added (P5-K2 — `ui/settings-menu`, plus reduce-motion switches)
+- **A settings window the kit can actually ship.** Volume sliders (master/music/SFX, driven
+  through `SoundGroup`s, the Roblox-idiomatic way), camera sensitivity
+  (`UserInputService.MouseDeltaSensitivity`), invert-Y, reduce motion, on-screen hints, a
+  colour-blind palette picker, rebindable actions, and a "Restore defaults" button that is
+  greyed out until something genuinely differs. Every change applies immediately, so a
+  player hears the volume they just set instead of guessing.
+- **`SettingsConfig.SCHEMA` is one table three consumers derive from** — what the menu
+  renders, what the server accepts and what a save may contain — so they cannot drift.
+  `SettingsData` (pure, no Roblox types) does every conversion and returns a *reason*
+  rather than silently storing garbage: `normalizeValue` refuses to coerce `"true"` or `1`
+  into a toggle, checks enums against their option list, and `normalize` repairs a corrupt
+  or older save by dropping unknown keys and defaulting missing ones.
+- **A snapping bug found while writing the spec.** `snap` clamps to `[min, max]` and then
+  snaps to `step`; when the step does not divide the range, snapping the top of the range
+  lands *under* max, so a `0..1` slider with `step = 0.3` could never reach `1.0`. Snapping
+  is now skipped at max. A volume control that cannot be maxed is the kind of defect no
+  playtest finds.
+- **The server is the authority for what is saved.** It re-normalises every incoming table,
+  writes it onto the live profile at `data.settings` so `core/data` auto-saves it with its
+  session lock, retries and `BindToClose` flush (a raw DataStore call would race all
+  three), and replies with the *normalised* table, so a client that sent `5` for a `0..1`
+  slider converges on what was stored. Saves cost one request per player per 0.5 s, plus an
+  optional `NetworkGuard` endpoint (1/s, burst 4) that warns once and carries on without it.
+- **A slider drag saves on release, not per move.** Applying locally per move and firing per
+  move would trip that rate limit, and the limiter could drop the *final* value — leaving
+  the player looking at `0.4` and stored at `0.2`. Two more client defects fixed while
+  writing it: `function render()` at file scope in a `.client.lua` creates a **global**
+  (now a forward-declared local), and `player:SetAttribute` from a client is a silent
+  no-op, not a write, so those calls were removed rather than kept as decoration.
+- **Key names are strings (`"LeftShift"`), not `Enum.KeyCode`,** and the palette values are
+  plain numbers, so `SettingsConfig` and `SettingsData` stay free of Roblox types — that is
+  what lets `tests/SettingsData.spec.lua` (33 cases, 93 assertions) run without a
+  DataModel. `Menu`
+  defaults to `F1` rather than `Escape`, because `Escape` opens Roblox's core menu, which
+  this window cannot draw over: the player would press it and see nothing happen.
+- **`SpringUI.ReduceMotion` / `SetReduceMotion(on)` and `StudMotion.REDUCE_MOTION` /
+  `SetReduceMotion(on)`.** Both default to **off**, so a game that never installs
+  `settings-menu` keeps the reference timings untouched. Suppressed: hover and press
+  springs, shake, float travel, pop-ins, and the idle spin/sway/pulse effects. Deliberately
+  **not** suppressed: `StudMotion.Window` open/close and `SelectTab` slides, which are the
+  load-bearing part of the Stud UI feel rather than decoration. Turning reduce motion on
+  also parks every idle object back at its recorded base scale before clearing the effect
+  tables, so nothing is left spinning at scale 0; that required `spins[obj]` to carry
+  `{ speed, base }` instead of a bare number.
+- **Optional `ui/kit` integration.** With the kit installed, the window registers with
+  `UIManager` (so `UIManager.open("Settings")` works, one panel shows at a time, and the
+  tutorial lock is honoured instead of the menu opening over a tutorial) and a HUD tile is
+  added. Without it the window still works standalone — the reason it draws its own GUI.
+- **Honest about the palette.** The colour-blind options are a coarse saturation/tint aid,
+  **not** a simulation of the deficiency: Roblox has no stock LUT effect, and shipping a
+  fake simulation would be worse than saying so. A game with real LUTs replaces
+  `PALETTE_ADJUSTMENTS` or drives its own effect from
+  `SettingsAPI.onChanged("ColorBlindPalette", fn)`.
+
+### Added (P5-K3 — `liveops/leaderboard`)
+- **The ordered-store pattern the kit documented but never demonstrated.**
+  `.claude/skills/roblox-lessons/references/data.md` says *"OrderedDataStore values must be
+  integers; keep display metadata in a normal store; refresh on a timer"*, and `core/data`
+  plus `DataStoreSafe` existed — but nothing put those together. Now a system does: one
+  ordered store per board (`<STORE_PREFIX>_<board key>_<STORE_VERSION>`) holding integer
+  scores keyed `Player_<UserId>`, and one plain store holding display names.
+- **`DataStoreSafe.createOrderedStore(storeName, options)`** is the new half of that
+  module: `Set` (throttled per key by `minWriteInterval`, with `force`), `Remove`, `GetTop`
+  (plain rows rather than DataStore row objects, so no caller has to know what a page
+  entry is), `GetName` (cached), `Flush`, `Pending` and `Available`. It follows the
+  module's existing conventions exactly — three retries with backoff, one `warn` and an
+  in-memory fallback when the cloud is unavailable, a `BindToClose` flush — and
+  `createProfileStore` is untouched. Names are only rewritten when they change, so a score
+  write does not cost two calls.
+- **Writes are sampled, not event-driven.** Values are read every 5 s, the best seen is
+  kept in memory, and one write per player per board per 30 s reaches the store — enforced
+  twice, once by the service and once per key by `DataStoreSafe`. A write per currency gain
+  exhausts the DataStore budget and drops the writes that matter. Two `Submit`s inside one
+  interval cost one write and leave one queued, which `Status().pendingWrites` reports.
+- **Degradation is a warning, never an error** — the convention this repo keeps and the one
+  thing the work order singled out. Without `DataStoreSafe` the service warns once, the
+  per-server board keeps working, and global requests answer with
+  `warning = "missing_module"`. In Studio with API access off the first store call fails,
+  `DataStoreSafe` switches to memory with a single warning, and the client shows a banner
+  (`"datastore_unavailable"`). The game still runs; the board is just smaller.
+- **Nothing out of a store is trusted on the way to a client.** Every row passes
+  `LeaderboardMath.sanitizeRow`, which floors the score, trims the name and drops rows with
+  a missing, negative or non-numeric id or score, so one hand-edited entry costs one row
+  instead of the board. Names are trimmed on **codepoint** boundaries rather than by byte
+  count: cutting trailing continuation bytes is not enough, because a cut landing exactly
+  on a boundary would delete a character that was already complete (`"aébc"` at a 3-byte
+  budget must keep `"aé"`, not fall back to `"a"`).
+- **Equal scores cannot reshuffle.** Rows sort by score, then name, then id. Without the
+  tie-breaks two players on the same score swap places on every refresh, which reads as a
+  bug even when nothing is wrong. Board tab order is deterministic for the same reason:
+  `table.sort` is not stable, so a board missing from `BOARD_ORDER` would swap with its
+  neighbours between runs, and each board now carries one precomputed position.
+- **Opt-out means removed, not hidden.** Ticking the box stops writes, hides the player
+  from both boards, and deletes their keys from the ordered *and* name stores — a toggle
+  that only stopped new writes would leave the old score up forever. It is mirrored onto
+  the `LeaderboardOptOut` attribute, persisted at `data.leaderboardOptOut` when `core/data`
+  is installed, honoured on join before the first sample, and it rides its own remote
+  (sharing the fetch cooldown, so it cannot be used to force uncached global reads) which
+  carries the view the client was looking at so a toggle does not throw the player back to
+  page 1.
+- **Names are resolved for the page being sent, not for the fetch.** A board is cached for
+  30 s and fetched 100 deep, but name lookups happen only for the 20 rows a client is about
+  to see, cached 300 s inside `DataStoreSafe` — otherwise one refresh would cost a hundred
+  reads against a rate-limited store.
+- **`shared/LeaderboardMath.lua` is pure and ships `tests/Leaderboard.spec.lua`** — 46
+  cases, 162 assertions — covering sanitising, merging the live per-server board onto the
+  cached global one (dedupe by id, higher score wins, primary wins ties so the result does
+  not depend on argument order), ranking, pagination, the around-me slice, best-of and the
+  write throttle's decision. `GetRank` deliberately reports a rank only within the fetched
+  top 100: an exact global rank would need a scan of the whole store per query, and `nil`
+  there means "outside the top 100", not "last".
+
+### Added (P5-K4/K5 — kit modules)
+- **`roblox-kit/modules/Throttle.lua`** (`--!strict`) — the two rate-limiting primitives
+  the kit shares. `Throttle.new(rate, burst)` is a token bucket (refills continuously,
+  allows a short burst); `Throttle.fixedWindow(limit, windowSeconds)` counts calls inside a
+  window and hard-stops at the limit. They are **not** two implementations of one thing —
+  they make different promises, which is exactly why both exist and both are named. Each
+  returns the same four methods, so a caller can swap one for the other: `:attempt()` →
+  `(allowed, retryAfter)` and never yields, `:wait()` yields until allowed and returns how
+  long it waited, `:peek()` reports capacity left without consuming, `:reset()`. Both take
+  an optional `{ now = fn }` clock, which is what makes them testable without sleeping.
+  Documented defaults when an argument is `nil`, `0`, negative, `NaN` or infinite: rate
+  `10`/s, burst `max(3, rate * 2)`, window limit `8`, window `1s` — a limiter that refuses
+  everything because someone passed `0` is a worse accident than one that runs at the
+  documented default, and an emergency stop is `FeatureFlags`' job.
+- **`roblox-kit/modules/FeatureFlags.lua`** (`--!strict`) — stage a system without editing
+  code. Flags are **attributes on `ReplicatedStorage.FeatureFlags`**, so the server writes
+  one attribute and normal replication carries it to every client: no remote, no polling,
+  nothing to keep in sync. `Flags.configure(defaults)` (additive, returns how many it
+  applied), `Flags.get(name)` (attribute → default → `false`; never yields, never creates
+  the Folder), `Flags.set(name, value)` (server-only, the only path that creates it),
+  `Flags.onChanged(name, fn)` → `{ Disconnect = … }`, `Flags.all()`, and a pure
+  `Flags.resolve(defaults, attributes)` so precedence is testable without a DataModel.
+  Non-boolean attributes are **ignored, not coerced** — in Lua the string `"false"` is
+  truthy, so an attribute set from a text field would otherwise switch a feature *on*. A
+  listener registered before the Folder replicates fires once when it appears (attributes
+  already set never fire `AttributeChanged`), and callbacks run in `pcall` so one throwing
+  listener cannot deafen the others. The convention for a system that ships flags is a
+  plain `{ FlagName = boolean }` table in `shared/FlagsConfig.lua`, required by both sides
+  so the client's defaults match the server's before anything is set.
+- **`NetGuard` and `NetworkGuard` refactored onto `Throttle`**, which is the point of
+  extracting it: `NetworkGuard:CheckRateLimit` was a hand-rolled bucket and
+  `NetGuard.allowRate` a hand-rolled window counter, and neither was reusable. Both public
+  APIs are unchanged and both make the same allow/deny decisions as before (a fresh bucket
+  starts full and the first `attempt` consumes one token — exactly the old
+  `tokens = burst - 1` first call). `NetworkGuard.new` gained an optional `{ now = fn }`
+  clock, `NetworkGuard:RetryAfter(playerKey, endpoint)` and
+  `NetGuard.rateRetryAfter(player, actionKey)` are new accessors, and per-player limiter
+  cleanup on `PlayerRemoving` is unchanged. **One deliberate behaviour change:** the first
+  limit and window given for an `actionKey` now govern it; passing different numbers for
+  the same key later used to mix the new limit with the old window's start, which half
+  applied a caller bug — now it is ignored. Because the kit has no linker, both guards
+  `require` their sibling `Throttle` through a `FindFirstChild` + `assert` whose message
+  names the file to copy; the kit's "every module is standalone" rule now has this one
+  documented exception.
+- **The kit's first TestEZ specs**: `roblox-kit/modules/tests/Throttle.spec.lua` — 11 cases,
+  47 `expect` calls: burst then refuse, refill timing, the burst cap however long it idles,
+  a shrinking `retryAfter`, `peek`/`reset`, nonsense-input defaults, a clock that goes
+  backwards, the window boundary at `start + window` rather than "a second after the last
+  call", no gradual refill, a floored fractional limit, the `0` → `8` fallback, and method
+  parity between the two primitives — and `FeatureFlags.spec.lua` — 14 cases, 26 `expect`
+  calls: precedence, junk rejection, the `"false"`-string trap, additive `configure`,
+  unknown/empty/`nil` names, `onChanged` argument checks and idempotent `Disconnect`. Both are written to need no running game —
+  the clock is injected and the flag names are ones no game would use, so the specs neither
+  create `ReplicatedStorage.FeatureFlags` nor mutate a place.
+  - They have **not been executed**: the sandbox has `luau-analyze` (parse, type and
+    undefined-global check — clean) but no Luau *runtime*, and GitHub release assets are
+    not reachable from here. The arithmetic was verified instead by transliterating
+    `Throttle.lua` and `FeatureFlags.resolve`/`configure`/`get` line by line into Python
+    and replaying **71 of their expectations** (57 for `Throttle`, 14 for `FeatureFlags`;
+    all reproduced — the transliteration checks the arithmetic the specs depend on, not
+    every `expect` line, since some assert Lua types rather than numbers).
+    Running them for real needs Studio, which is what P5-M1's `run_testez_suite` is for.
+- **`tools/check_globals.sh` learned TestEZ's injected globals** (`describe`, `it`, `xit`,
+  `fit`, `expect`, `beforeEach`/`afterEach`/`beforeAll`/`afterAll`). `CONVENTIONS.md`
+  already required `tests/*.spec.lua` for pure modules, so the `make luau` scan would have
+  reported every clean spec in the kit as full of undefined globals — a guard that rejects
+  the convention it is supposed to protect.
+- **`roblox-kit/modules/README.md`** (new): what the module layer is, the copy rule and its
+  one v6.1.0 exception, an index of all **35** modules with each one's strictness mode and
+  a line describing it, the rate-limiting consolidation with the before/after semantics,
+  the feature-flag rules, how to run the specs, and a checklist for adding a module.
+  `tools/emit_facts.py --check` gained **gate 5**: every `modules/*.lua` must appear in that
+  index, so a new module cannot ship undocumented. Proved by planting
+  `ZzUnindexedProbe.lua` (`no index row for modules/ZzUnindexedProbe.lua`, exit 1) and
+  removing it.
+- Module count 33 → **35** in `README.md` (both places), `CONNECT.md`, the generated
+  `docs/FACTS.md` and the P3-T6 golden in `test_bridge_mcp.py` (whose message now says what
+  the 33 was).
+- **A race in the P3-T7 `--help` oracle, found by running the gates.** That test proved
+  "`--help` writes nothing" by diffing a repo-wide `git status --porcelain` before and after
+  — but `self_test` runs a *second concurrent copy* of the whole suite as a subprocess, and
+  that copy's tests legitimately rewrite `roblox-kit/assets/asset-lock.json`,
+  `modules/Assets.lua` and the generated images. So the outer copy blamed the inner copy's
+  writes on `--help` and failed an otherwise clean run (one failure in `make ci`, gone on
+  the next run — the signature of a race, not of a regression). The oracle is now scoped to
+  the paths these eleven scripts actually own (`docs/FACTS.md`, `assets/registry.json`, the
+  two `screenshots/self-test-viewport.*` artifacts, and the file lists of `docs/`,
+  `handoff/`, `assets/screenshots/` and `assets/images/arena_skies/`), hashed by content,
+  plus a second cheap oracle: help output must not start a line with `wrote`/`written`/
+  `regenerated`. Both were proved to fire by sabotaging `emit_facts.py --help` twice — once
+  to append to `docs/FACTS.md` silently (caught by the hash diff) and once to print
+  `wrote docs/FACTS.md (21 facts)` before argparse ran (caught by the announcement check) —
+  then restoring the file byte-identically (`md5sum -c`).
+
+### Added (P5-M1 — three MCP tools: kit integrity, asset references, TestEZ)
+- **`audit_kit_integrity`** (`readOnlyHint: true`) — the P3-T6 kit cross-check behind an
+  agent-facing tool, built as **one function with two callers**: `audit_kit_integrity_report`
+  is what the tool runs *and* what `TestV61KitIntegrityAuditTool` asserts against, so an
+  agent asking "is the kit intact?" and `make ci` asking it cannot drift apart. It compares
+  all four self-descriptions of the kit — `assets/registry.json`, the files on disk,
+  `assets/asset-lock.json`, `modules/Assets.lua` — plus the manifest leg, and reports
+  `missingFromDisk`, `unregisteredOnDisk`, `rowProblems`, `lockDrift`, `assetsLuaDrift`,
+  `manifestDrift`, `hashMismatches` and `checked`, each as a clipped list beside an
+  unclipped `*Total` so a short list never reads as "few findings". `ok` is false when any
+  total is non-zero, when `errors` is non-empty, or when the manifest leg did not run
+  *without* saying why: for a `kitRoot` other than the repository's own kit the manifest
+  check is skipped and reported as skipped, because that check always reads the real repo
+  and quietly answering for another directory would be a lie. `verifyHashes` samples four
+  rows per `assetType` (first, last, third, two-thirds) rather than a fixed stride over the
+  registry — a stride can skip a small category entirely and report a clean kit. `kitRoot`
+  goes through `safe_local_path`, so `/etc`, `~`, `../../etc` and `roblox-kit/../../..` are
+  refused instead of read and quoted back.
+- **`audit_asset_references`** (`readOnlyHint: true`, live peer *or* a supplied tree) —
+  catches the classic "the image was deleted from the kit but the place still points at it".
+  Scans instance `properties`, `structuredProperties`, `attributes` and script sources for
+  `rbxasset://arena_assets/…` and `rbxassetid://…`, and reports `missingKitAssets`,
+  `unresolvedKitFiles`, `unknownCloudIds`, `duplicateReferences`, `conflictingIds`,
+  `cloudIds` and `commentedReferences` — every finding carrying `where` (a list of
+  `Path.Property` or `Path:line`) and `references`, because "this asset is missing" without
+  its locations leaves an agent grepping. Works offline from `{tree, scripts}` so the whole
+  report is replayable in a test, and live by `inspect` → `hash_scripts` → batched
+  `read_scripts` with `depth`, `maxChildren` and `maxScripts` bounding the payload; the
+  report says which path ran. Three details that were wrong once and are now tested: kit
+  asset paths legitimately contain spaces (`kenney_fetched/2d/Flag Pack/AD.png`), so
+  extraction is context-aware — a *string* property value is the whole URI, a serialised or
+  script value is matched quoted, and only free text falls back to whitespace delimiting;
+  a reference behind a `--` comment is tagged `comment: true` and listed but never counted
+  as a finding; and two line-tagged hits are two references, not one, so a script that
+  requires the same asset on three lines reports a count of three places to fix.
+  **The kit publishes no Roblox cloud ids** — all 3,800 `asset-lock.json` entries carry
+  `cloudUri: null`, and `registry.json`'s `sourceId` is fetch provenance, not an asset id —
+  so `rbxassetid://` references are listed but *not* judged: the report carries
+  `manifestTracksCloudIds: false` and a `note` saying so rather than inventing thousands of
+  false positives.
+- **`run_testez_suite`** (`readOnlyHint: false`, **confirm-gated**) — the kit ships
+  TestEZ-style `tests/*.spec.lua` and nothing ran them. This composes primitives that
+  already exist instead of adding a Studio capability: build a scratch container
+  (`ServerStorage.ArenaTestSuites` by default) holding one ModuleScript per spec plus a
+  runner, hand the runner to `run_studio_tests` — the `StudioTestService` path, so the
+  session is reported and its injected runner torn down by that machinery — then delete the
+  container, whether the suite passed, failed or threw. The place is left exactly as it was
+  found unless `keepContainer` is set (for follow-up `execute_luau`), and the report says
+  what it installed, what it removed, and `maxSpecs` as applied. `maxSpecs` clamps toward
+  the *stricter* bound: `0` means 1, never the 50-spec default, and the cap slices the list
+  before batching so it bounds how many scripts are read rather than just how many batches
+  run.
+- **`roblox-bridge/testez_runner.py`** — the Luau that gets installed, and the reason the
+  tool can be honest about what ran. TestEZ is nowhere in this repository, so the runner
+  looks for the place's own copy first (`testezPath`, then a `TestEZ` ModuleScript under
+  `ReplicatedStorage`/`ServerStorage`, then `Packages/TestEZ`) and otherwise falls back to a
+  bundled shim covering the subset the kit actually uses: `describe`/`it`/`itFOCUS`/`itSKIP`/
+  `fit`/`expect`/`beforeEach`/`afterEach`/`FOCUS`/`SKIP` with `equal`, `ok()`, `truthy()`,
+  `near(expected, tolerance)`, `greater`, `less`, `throw([message])` and a `never` chain.
+  `runner` in the report always names which one ran — **a green run under the shim is not a
+  green run under TestEZ** and the report refuses to let the two be confused.
+  `scan_spec_dsl` cross-checks a spec's source against `SUPPORTED_DSL`/`SUPPORTED_MATCHERS`
+  and the tool reports `shimGaps`: a spec using a construct the shim lacks would otherwise
+  have its assertions skipped and still report green. That gate found a real gap while being
+  written — `modules/tests/FeatureFlags.spec.lua` asserts with `.to.throw()`, which the shim
+  did not implement — and all five specs in the repository are now covered.
+- **`roblox-bridge/asset_reference_audit.py`** — the pure half of `audit_asset_references`
+  (`load_kit_manifest`, `collect_references`, `audit_asset_reference_report`), following the
+  `scene_auditor.py` + `audit_3d_scene` precedent: live fetch in the helper, judgement in a
+  module that takes plain data, so the logic is testable without a peer.
+- **Neither audit is in `INSPECTOR_MIXED_TOOLS`, and that is deliberate.** That set exists
+  for tools annotated as writers that nevertheless have read-only *modes*, which a read-only
+  Inspector token may use. The two audits are annotated `readOnlyHint: true` and are visible
+  without it; `run_testez_suite` has no read-only mode at all, so listing it would hand a
+  read-only token a write. `test_a_read_only_inspector_token_sees_the_audits_and_not_the_suite_runner`
+  asserts both halves.
+- **What CI proves and what it does not.** 33 tests cover the report functions against the
+  real kit (4,320 registry rows, 3,800 lock entries, 3,800 `Assets.lua` URIs, 16 sampled
+  hashes), 17 sabotage mutations of a synthetic four-asset kit each asserted against the
+  counter it must move, the offline and live reference paths against the mock peer, the
+  install/run/cleanup plumbing, every refusal, and the runner source through the
+  repository's own `luau-compile`/`luau-analyze` (syntax clean, zero undefined globals,
+  zero unused locals). **Nothing here executes Luau**, so per-spec results under
+  `run_testez_suite` — and any use of these tools against a live place — remain
+  operator-verify.
+
+### Added (P5-M2 — two MCP resources, and the posture report behind one of them)
+- **`mcp://bridge/policy`** — the *effective* security posture, and the resource an operator
+  should read before exposing a bridge. `authMode`, gate mode, the tool set the gate
+  actually covers, token counts by role, the bound address, tunnel state, the request body
+  cap and the CORS allowlist, plus a computed `risks` list (`{id, severity, message, fix}`,
+  worst first, every entry naming a real flag), one `exposed` boolean, and a `riskLevel`
+  that answers "must the operator act now?" rather than "is anything worth reading" — so
+  `review` and `info` items are listed without owning the headline, because a level that can
+  never read `ok` trains everyone to ignore it. P0-S5 made an open bridge on a public bind
+  loud at *startup*; this makes it readable at any time, which is the difference between a
+  warning that scrolls past and one an operator can go and look at.
+- **One function, three surfaces.** `BridgeState.policy_report()` is read by
+  `mcp://bridge/policy`, `GET /api/policy` (read scope — anonymous gets 401, and
+  `/api/health` stays the minimal public probe) and `bridge_ops {"action": "policy"}`, which
+  is classified as a read so it stays ungated. They cannot disagree, which was the
+  requirement: a dashboard that computes its own posture is a second opinion.
+- **No secret material, and no prefix of any.** `/api/policy` is read-scope while
+  `/api/tokens` (which does show prefixes) is admin-only, and `TokenRecord.prefix` is
+  `raw[:8]` — the first eight characters of the real secret. So the report aggregates tokens
+  by role and exposes no per-token rows at all; `test_tokens_are_counted_by_role_and_never_quoted`
+  asserts neither a value nor a prefix appears anywhere in the JSON.
+- **Two findings this resource exists to surface, both invisible before it.**
+  `gate_mode_unrecognised` (critical): `--require-confirm` accepts `off | destructive | write
+  | all` and silently falls back to `off` for anything else, so `--require-confirm=always`
+  leaves the bridge ungated while the operator believes a human is in the loop — the report
+  compares the requested mode with the one in force. And `destructive_not_gated`, computed
+  live from `destructiveHint` annotations against `CONFIRM_GATED_TOOLS`, which found
+  **`require_fresh` outside the curated set**: annotated destructive, described as running a
+  probe whose "module initialization and probe code can have side effects outside the clone
+  … may need confirmation", gated in `write` and `all` modes but not in `destructive`, which
+  keys on that list. It is the same bug class P0-S1 closed for `run_luau`/`execute_luau`/
+  `probe`, and it is now gated too; the existing destructive-mode test covers it.
+- **`mcp://kit/integrity`** — the P5-M1 kit cross-check as a pollable resource: the same
+  `audit_kit_integrity_report()` the tool and CI use, cached 30 s because it re-reads 4,320
+  registry rows, 3,800 lock entries and all of `modules/Assets.lua` (~0.7 s). The payload
+  carries `cacheAgeSeconds`, `cacheSeconds` and `cached`, because a cached answer that does
+  not admit it is a stale report wearing a fresh timestamp. The computation happens outside
+  the cache lock: holding it for 0.7 s would serialise every concurrent reader behind one
+  filesystem walk, and the worst case of two overlapping misses is a duplicate computation,
+  not a wrong answer.
+- **19 new tests, 222 total**: the risk matrix offline (open auth, public bind, tunnel
+  published without auth, wildcard CORS, read-only mode, four unrecognised gate modes,
+  revoked tokens, worst-first ordering, every risk carrying a fix), and the transport claims
+  live (401 anonymous / 200 read-scoped, all three surfaces returning the same document, the
+  cache hitting and expiring, `resources/list` at 14 with both new URIs reachable through the
+  cursor).
+
+### Added (P5-M3 — three MCP prompts that render live state and degrade without lying)
+- **`security_review`** — walks the P0-S1..S6 checklist against the *running* bridge and
+  renders `BridgeState.policy_report()` into the prompt as it is fetched: `riskLevel`,
+  `exposed`, auth mode and token population by role, the gate mode in force and how many
+  tools it covers, `destructiveNotGated`, the bound socket, the tunnel, the body cap and the
+  CORS allowlist, then every risk worst-first with its fix. It sends the agent to the three
+  evidence sources the handoff names (`mcp://bridge/policy`, `/api/audit?verify=1`,
+  `/api/tokens`), gives each P0 item a concrete check whose *refusal* is the pass condition,
+  and states the ground rule that matters more than the checklist: **every claim cites the
+  call that produced it, and anything unchecked comes back as `unverified` with the exact
+  command an operator must run**. It also forbids pasting a token value, hash or prefix into
+  the report, and says out loud that it is read-only by intent and must not drift into a
+  remediation run.
+- **`kit_integrity_triage`** — renders the live `audit_kit_integrity` counters (offline, so
+  it works with no bridge and no Studio at all) and orders the repairs so that none of them
+  can make things worse. It carries the four rules this repository learned the hard way:
+  `modules/Assets.lua` is generated by `image_pipeline.py` and must be regenerated, never
+  hand-edited; a kit JSON must never be re-serialised with `json.dumps`, because the
+  committed files keep short arrays inline and a default dump explodes them across thousands
+  of lines; a `tools/verify_licences.py` failure means a file **moved**, not that the fetcher
+  is broken; and `git checkout --` is the whole repair when the drift is uncommitted churn.
+  Every finding class gets its own repair — including the one that must not happen, deleting
+  a registry row to silence a `missingFromDisk` error, which is how an asset quietly leaves
+  the licence registry. It also warns that `hashMismatches: 0` with `verifyHashes` off means
+  nothing was hashed, not that nothing is wrong.
+- **`testez_first_workflow`** — the spec-first loop for a kit system: write
+  `tests/Xxx.spec.lua` against a pure `shared/XxxMath.lua` so it can run without a
+  DataModel, static-check with `luau_check` and `tools/check_globals.sh` (noting that
+  `luau-analyze` reports `game`/`Instance`/`warn`/`task` as baseline noise on kit Lua),
+  *then* write the feature, then execute with `run_testez_suite` — and read `runner` and
+  `shimGaps` before believing a green result, because `bundled-shim` is not TestEZ's verdict.
+  It names TestEZ's `to.equal` trap (reference equality on tables, so comparing against a
+  literal asserts nothing) and closes with the limits in order of strength: what is proved
+  here (parses, types, no undefined globals, pure arithmetic replayable outside Studio) and
+  what is **not** (any spec passing under TestEZ in Studio, anything needing a DataModel,
+  replication, `task.wait`, players or DataStore — those are operator-verify, with the exact
+  call to hand over).
+- **Degradation is a statement, not a blank.** `POLICY_FALLBACK`, `KIT_INTEGRITY_FALLBACK`
+  and `PEER_FALLBACK` follow `BUS_FALLBACK`'s contract: a prompt that cannot read live state
+  says so in the text it hands the agent. An absent measurement must never look like a clean
+  one — an empty posture section reads as "nothing wrong here", which is the opposite of the
+  truth. All three renderers never raise, so a dead bridge degrades a prompt instead of
+  failing `prompts/get`.
+- **14 new tests, 236 total**, and one stale golden retired rather than re-typed: the prompt
+  test asserted `len(PROMPTS) == 7`, a literal that goes stale every time a prompt lands. It
+  now asserts the invariant that actually matters — **every advertised prompt renders**, with
+  its description matching its `PROMPTS` entry — so a prompt registered without a branch in
+  `get_mcp_prompt` (which would raise `KeyError` the moment a client asked for it) fails
+  immediately, and adding one does not. The rest cover the checklist content, argument
+  substitution, offline rendering of the real kit numbers, live rendering of the posture and
+  the attached peer, and degradation against a dead bridge.
+
+### Added (P5-SK1/SK2 — two skills, written against this repository's code)
+- **`.claude/skills/roblox-observability-and-telemetry/`** (+ `references/logging-patterns.md`,
+  `references/budgets-and-sampling.md`) — client and server logging discipline, FPS and memory
+  budget checks, crash detection, and what Studio's output window can and cannot tell you. The
+  organising idea is that observability here has **two halves** which a confusing report usually
+  conflates: Studio-side (`get_console_output`'s `level`/`source`/`search`/`sinceIndex`/`dm`
+  filters, and `get_studio_state`'s `memoryMb` from `Stats:GetTotalMemoryUsageMb()` and
+  `physicsFps` from `workspace:GetRealPhysicsFPS()`) and bridge-side (`/api/metrics`,
+  `studio://jobs`, `/api/events`, `/api/audit?verify=1`). A tool call that "took 12 seconds" is
+  either a slow script or a job queued behind a paused queue, and only both halves together say
+  which.
+  - **`nil` is not `0`.** Both samples are `pcall`-guarded in the plugin and come back `nil`
+    when the read failed, so reporting "0 FPS" from an absent field is a false negative exactly
+    where a budget check is supposed to catch one. The neighbouring `dm`/`isEdit`/`isRunning`/
+    `playtestActive` fields decide whether a number is a measurement at all.
+  - **Crash reporting is inference, and the skill says so.** The process that would have logged
+    a crash is the one that died, so the only signal is bridge-side: an orphaned job, the
+    reaper's ~30 s grace, `peer_crash_loop`, `job.crash_loop`, `bridge_jobs_crash_loop_total`,
+    and `bridge_peers_online` falling to 0. A crash inside your own `execute_luau` probe is
+    self-inflicted and must be declared as such, because the counter cannot tell the difference.
+  - **What `perf_audit` will not tell you**, from its implementation rather than its
+    description: `triangleCount` and `textureMemoryEstimateMB` are always `null` (its own
+    `warnings` field says the plugin does not expose that metadata), `uniqueMeshCount` counts
+    `MeshPart` *instances* rather than distinct meshes, `mobileVerdict` is a threshold over a
+    walk bounded by `depth: 20` and `maxChildren: 500` — so a `low` verdict on a deep or wide
+    place can be an artifact of the child cap — and it reads the **edit** DataModel, i.e. the
+    authored place rather than what a streaming client holds.
+- **`.claude/skills/roblox-save-migration/`** (+ `references/migration-steps.md`,
+  `references/datastoresafe-gaps.md`) — DataStore schema versioning, migration-step guarantees
+  and rollback, built on the kit's real engine in `systems/core/data` (`DataConfig`,
+  `DataTemplate`, `DataMigrations`, `SaveMigrations`, `DataService`, vendored `ProfileStore`).
+  Pairs with `roblox-data-reliability`, which covers persistence broadly and only mentions
+  migration; this is the deep end on versioning.
+  - **The central lesson is the kit's own comment:** *migrate before Reconcile, which would
+    fill a missing `dataVersion` from the template*. Reconcile first and the engine sees
+    `version == targetVersion`, returns `current`, and no step ever runs — every old save reads
+    as migrated while still holding the old shape.
+  - All six statuses documented against the engine that returns them (`current`, `migrated`,
+    `reset`, `newer`, `missingStep`, `failed`), with the guarantee that a refusal ends the
+    session **with the save untouched**; steps keyed by the version migrated *from*; the version
+    stamped after each successful step so a step never stamps itself; and `pcall` around each
+    step, which is why a step must not raise to signal a special row.
+  - **Rollback is the `newer` status, not a down-migration** — there is none here by design —
+    which makes writing the refusal path part of shipping a migration rather than part of
+    undoing it. `DataService` deliberately does *not* warn on `newer` while it does on
+    `missingStep`/`failed`, because during a staged rollback `newer` is expected traffic; a log
+    that treats it as an error trains everyone to ignore the two statuses that are real.
+  - **Studio never touches production:** the store gains `DataConfig.STUDIO_SUFFIX`, so a
+    playtest proves `PlayerData_Studio`, and with API access off ProfileStore falls back to
+    memory by itself. A migration "verified" that way never met a DataStore, and the skill
+    requires saying which of the two you had.
+  - `references/datastoresafe-gaps.md` covers the kit's *other* persistence module, which has no
+    migration hook at all, and three behaviours that silently defeat one: `reconcile` iterates
+    the template so it stamps a `dataVersion` before `Get` can return the row; `Save()` **returns
+    `true` after three failed cloud writes** (the retry loop falls through to `return true`), so
+    its return value is not evidence of persistence; and the memory copy is written *before* the
+    cloud attempt, so after a failed save `Get` shows the new data while the store still holds
+    the old row and the next session migrates it again. That is why idempotence is mandatory
+    here rather than tidy. In Studio the first failed `GetAsync` also latches `cloudAvailable`
+    false for the rest of the process.
+- **A gap stated rather than glossed:** `systems/core/data/README.md` promises
+  `tests/SaveMigrations.spec.lua` and says it fails until every version from
+  `MIGRATION_BASELINE` to `DATA_VERSION - 1` has a step, but the system ships **no `tests/`
+  directory**, so that guard does not run today. The skill says so, and
+  `references/migration-steps.md` supplies the spec to write — including the note that
+  `run_testez_suite` copies only `*.spec.lua` plus a runner into its scratch container, so a
+  spec resolving its subject via `script.Parent.Parent` needs the modules installed in the
+  place's ReplicatedStorage, and the two-branch `findShared` helper the other kit specs use is
+  what makes a spec work in both layouts.
+
+### Fixed (P5-SK1/SK2 — a frontmatter name nothing parsed)
+- `.claude/skills/roblox-stud-ui-design/SKILL.md` declared `name: stud-ui-clean-roblox`. Nothing
+  reads that field — `_skill_files()` keys skills by directory — so `search_skills` and
+  `apply_skill` were unaffected, and the mismatch was invisible to every existing test. An agent
+  that read the frontmatter and trusted it would have called `apply_skill("stud-ui-clean-roblox")`
+  and got `KeyError: Skill not found`. Corrected to match the directory, and the invariant
+  (frontmatter `name` == directory == the identifier the tools use) is now asserted for all 35
+  skills rather than assumed.
+
+### Test coverage (P5-SK1/SK2)
+- `TestV61NewSkills` (8 tests, 244 total) covers pack-wide frontmatter shape, the
+  `## Verification` requirement, topic discovery for both new skills, and the reference files
+  (listed, readable, and findable by reference search with `referenceSearch.complete` true).
+- Two tests tie each factual claim to the source that makes it true, so stale prose fails a
+  test instead of misleading an agent: the observability skill's claims against
+  `ArenaBridge.lua` (`GetTotalMemoryUsageMb`, `GetRealPhysicsFPS`, `memoryMb = okMem`),
+  `mcp_core.py` (`"triangleCount": None`, `"maxChildren": 500`) and `server.py`
+  (`peer_crash_loop`, `job.crash_loop`, `bridge_jobs_crash_loop_total`); the migration skill's
+  against `SaveMigrations.lua` (the six statuses, extracted with a regex so a renamed status
+  fails), `DataService.server.lua` (the migrate-before-Reconcile comment, the `~= "newer"` warn
+  guard), `DataConfig.lua` (`STUDIO_SUFFIX = "_Studio"`) and the README. Every tool either skill
+  names is asserted to be a registered `TOOL_SPECS` entry, and `run_luau` is asserted *not* to
+  be one — it is a job kind, verified through `policy_report()["confirmGate"]["gatedJobKinds"]`.
+- Adding a skill changes every IDF in the search index, so the pack's documented top hits are
+  re-asserted rather than assumed: "failed datastore load" and "persistence" still resolve to
+  `roblox-data-reliability`, "performance profiling" to `roblox-performance-profiling`,
+  "receipts and duplicate purchase rewards" to `roblox-monetization`. New: "telemetry",
+  "observability", "logging", "crash reporting" and "memory budget on mobile" resolve to
+  `roblox-observability-and-telemetry`; "migration", "schema version" and every natural
+  save-format phrasing resolve to `roblox-save-migration` with `roblox-data-reliability`
+  consistently second, so the pairing is visible instead of one skill hiding the other.
+- One assertion was scoped down after the pack disagreed with it: `## Verification` is **not**
+  universal — 14 of 35 skills have one (12 pre-existing plus these two) and 21 do not, while the
+  older test asserted it for three named skills only. Rewriting the other 21 is out of scope, so
+  the test pins the requirement where the handoff puts it, guards the skills that do carry one,
+  and asserts the count (14) so the number can only move deliberately. The gap and the ratchet
+  plan are recorded in `docs/SKILLS_ROADMAP.md` §5.
+
+### Added (P5-U1/U2/U3 — the Ops tab shows what is exposed, hands out the right URL, and answers to a keyboard)
+
+- **U1 — a Security Posture panel, first card in the Ops tab.** It renders `GET /api/policy`,
+  the same `BridgeState.policy_report()` behind `mcp://bridge/policy` and
+  `bridge_ops {"action":"policy"}` (P5-M2), so the console cannot disagree with the resource an
+  agent reads. Six cards (auth mode, gate mode + gated tool count, bound `host:port` with
+  `PUBLIC`/`loopback`, tunnel state and URL, CORS wildcard-or-allowlist, token counts by state),
+  a `riskLevel` + `exposed` pill, and one row per finding in severity colour with the report's
+  own `fix` string. The banner is deliberately **narrower** than the risk list — it fires only on
+  `auth.mode == "open"` or `confirmGate.mode == "off"`, the two configurations that let a stranger
+  drive Studio or let an agent delete something nobody asked about; a panel that shouted at every
+  finding would be ignored by week two. `risks` and `fix` come from the server and are rendered
+  through `esc()`, so a message can describe an attack without becoming one. The report carries
+  counts only — never a token value, never a prefix — so **Copy report** is safe to paste.
+  Refreshes with the Ops tab every 4 s, on `r`, and on its own button.
+  - **A failed read clears the panel instead of keeping the last numbers.** `policyUnavailable()`
+    sets every card to `unknown`, the pill to `not measured`, prints the reason, and nulls the
+    cached report: a green posture that no longer describes the bridge is worse than no posture.
+    Malformed JSON degrades the same way as a 401. This matters because `/api/policy` is
+    read-scope — a dashboard opened through the tunnel or a LAN address cannot authenticate
+    itself (`/api/local-boot` withholds the token off loopback), so the panel is unreachable
+    exactly in the case where an operator is most likely to be looking at it.
+  - The panel reads the route; it does not recompute the verdict in JS. Two regex assertions in
+    `TestV61DashboardU1U3` forbid assigning `riskLevel`/`exposed` (outside `report.…`) and forbid
+    reading `health.authMode`, so a second, drifting opinion of "are we exposed?" cannot appear.
+- **U2 — one config per transport, and the tunnel one stops guessing.** The single
+  "Local or Tunnel" snippet built from `tunnel-url input || window.location.origin` is now three:
+  **stdio** (`python <mcp_server.py> --auto-install-plugin` + `BRIDGE_URL`, for Claude Code /
+  Cursor / Claude Desktop), **HTTP local** (`type: "http"` against the origin this page was served
+  from), and **HTTP tunnel** (the live tunnel URL from `/api/ops`, trailing slash stripped).
+  `copyMcpConfig(transport)` backs all three buttons; `copyMcpConfig(null)` behaves as `tunnel`
+  because that is what the old button did.
+  - **A real bug, found by the new test rather than by inspection:** `renderPrompts()` computed
+    its handoff prompt's `pubUrl` the same way, so the *"Direct Tunnel / Streamable HTTP MCP"*
+    prompt — the text an operator copies to tell a **remote** agent how to reach this bridge —
+    could say `Base URL: http://127.0.0.1:8077`. That URL is not wrong from the operator's
+    machine, which is why nobody noticed; it is wrong for every recipient. The prompt and the card
+    now prefer the live `publicUrl`, then the typed URL, then refuse: `<NO_TUNNEL_URL — start it in
+    the Ops tab>`, with the tunnel card explaining why it will not fall back and the copy button
+    toasting instead of copying a plausible-looking localhost address.
+- **U3 — keyboard shortcuts.** `/` focuses a search field (the two filters live in the Studio Kit
+  tab, so elsewhere it says so and jumps there rather than focusing something unrelated), `r`
+  re-reads jobs/ops/policy/fleet/bus, `g` then `o` opens the Ops tab (1.2 s chord). All three are
+  inert while typing in `INPUT`/`TEXTAREA`/`SELECT`/`contentEditable`, inert with Ctrl/Meta/Alt
+  held — Ctrl+R stays the browser's reload — and inert on `defaultPrevented`. They are listed in
+  the Tips tab, so they are discoverable from the page that has them.
+- **Narrow-viewport pass (390×844).** A `@media (max-width: 430px)` block stacks the Ops/fleet
+  control rows, makes form controls fluid and collapses risk rows to one column. The cause is
+  fixed rather than hidden: `html,body{overflow-x:hidden}` was already in the stylesheet, and
+  clipping an overflowing control means it is *unreachable*, not that the layout is fine — the
+  new block neutralises the inline `width:`/`min-width:` values in the markup that forced the
+  overflow (largest inline width in the page is 366 px, so 430 px holds). Every icon-only button
+  (camera orbit, chat refresh) gained an `aria-label`; decorative glyphs inside labelled buttons
+  are `aria-hidden`.
+
+### Test coverage (P5-U1/U2/U3)
+- `node roblox-bridge/tools/dashboard_harness.js` grows from 8 to **14 checks**, loading the real
+  `static/dashboard.js` into a stub DOM: banner conditions (open auth, off gate — and *not* for a
+  public bind that is scoped and gated, which is a risk row rather than a banner), pill class and
+  suffix, hostile `message`/`fix` rendering inert, `policyUnavailable` clearing every field,
+  malformed payload degrading identically, the three transport configs and the tunnel refusal, and
+  shortcut guarding. `POLICY_REPORT_KEYS` is asserted equal to `sorted(BridgeState.policy_report())`
+  so a new report field breaks the harness on purpose.
+- `TestV61DashboardU1U3` (9 tests) asserts the markup and CSS as data — panel present in the served
+  document, `data-act` sites resolving, every glyph-only button labelled, the two regexes above, and
+  the media query's contents — because no browser runs in CI. `TestV5OpsPlatform`'s
+  dashboard-token test now also pins the panel's presence *and* the 401 that makes its
+  `UNAVAILABLE` state reachable.
+- 253 tests, ~250 s. Nothing here spends network time: the new tests read files and one stub DOM.
+
+### Documentation (release mechanics — README security posture, OPS.md §14)
+
+- **`README.md` gained a `## Security posture` section**, which is the thing a new user needs
+  most and which until now existed only as scattered prose: the shipped defaults in a table
+  (bind `127.0.0.1`, auth `scoped` because a first run *generates* `bridge.token` at `0600`,
+  gate `off`, 32 MiB body cap, no credentials in URLs except the two plugin routes) each with
+  the flag or env var that changes it; the three roles and why an agent should get a scoped
+  token rather than the owner credential; the three properties the code depends on
+  (`enqueue_job()` as the single gate chokepoint, `is_tool_call_read_only()` as the only
+  read oracle, the three `safe_*` path/URL helpers); the dashboard's response headers; and a
+  pointer to the six findings. It states the defaults and tells you to read the *effective*
+  ones from `/api/policy`, because prose goes stale and a running bridge does not.
+- **`docs/OPS.md` gained §14 "Security model and review history"** so the next audit starts
+  from evidence rather than repeating this one: §14.1 the model in one page (roles, gate modes,
+  defaults, the three invariants), §14.2 each of P0-S1..S6 written as *what you could do →
+  what changed → the test names that fail if it regresses*, including the secondary holes
+  behind each headline finding (S1's caller-written `elicitation_capable` and body-supplied
+  `gateCleared`; S4's six further unconfined sinks found by sweeping all 100 schemas),
+  §14.3 four commands to re-audit a running bridge, and §14.4 what none of it proves — no
+  live Studio, no live tunnel, no TestEZ inside Studio, no real DataStore, with pointers to
+  §10.1..§10.4 where those commands live.
+- **P5-X1 (`bridge_ops` write actions for the kit) was skipped, deliberately.** The handoff
+  offers "skip if P5-M1 is enough", and the write half is the part that should not exist:
+  `kit_sync_manifest` would rewrite `roblox-kit/assets/asset-lock.json` (3,800 rows) and
+  `roblox-kit/modules/Assets.lua` from a remote agent over a public tunnel, and the repair it
+  performs is a *git* operation — regenerate in a working tree, read the diff, commit. An
+  agent that can rewrite the kit manifest remotely can make 4,320 hash-verified assets look
+  verified without anyone seeing the change, which is the one capability the licence registry
+  exists to prevent. Detection is already agent-facing and offline-testable
+  (`audit_kit_integrity`, `mcp://bridge/kit-integrity`, the `kit_integrity_triage` prompt);
+  repair stays with `python3 roblox-bridge/image_pipeline.py` and a human reading
+  `git diff`. `bridge_ops action=kit_integrity` as a *read* alias was also skipped — it would
+  be a second name for a tool that already exists, and §14.1's second invariant is that there
+  is one oracle per question.
+
+### Removed (P2 — NightLoop)
+- **`nightloop/` is gone**, with its in-repo copies and every reference: 125
+  tracked files, −37,441 lines. That is the reference horror-survival experience
+  (8 entities + 6 night modifiers), its static Luau analysis workbench
+  (`nightloop/tools/audit.sh`; the equivalent check that stays is
+  `bash roblox-bridge/tools/check_globals.sh <dir>`), the `roblox-bridge/nightloop/`
+  export mirror, `roblox-bridge/patches/` (four Place1 patch scripts plus their
+  `ORIGINAL_*` backups), and the twelve NightLoop-specific operator jobs in `jobs/`
+  (`baseline_survey`, `climb_check`, `drift_audit`, `hash_diagnostic`,
+  `night_watch`, `preview_climb`, `push_climb`, `set_config_flag`,
+  `set_whisperer_ids`, `whisperer_check`, `make_push.py`,
+  `repo_hashes_2026-10-07.txt`). The three general drills stay:
+  `jobs/{live_acceptance,drill_studio_kill,measure_tunnel_latency}.py`.
+  `roblox-bridge/tools/{render_posesheet.py,capture_poses.lua}` went with it — the
+  NightLoop monster rig was their only subject.
+  - 12,985 lines of that Python were a *third* divergent copy of the bridge
+    (v3.4.0 against 6.1.0), which is the reason to delete rather than archive:
+    three copies of `server.py` are three places to miss a security fix — the P0
+    work in this same release would otherwise have had to be applied twice more.
+    `roblox-bridge/` is now the only bridge.
+  - Kit content is untouched: `roblox-kit/systems/mechanics/horror-director/`, the
+    `horror_*` prefabs and `ui_horror_sanity_vitals_hud.json` are kit material, not
+    NightLoop. The horror showcase still renders — it was always hardcoded geometry
+    plus those kit prefabs, never a read of that tree — under its new canonical key
+    `showcase:horror_cabin`, labelled "Horror Cabin, FuseBox, SafeRoom &
+    Generator"; `showcase:horror_nightloop` stays as a deprecated alias so a saved
+    command keeps working.
+  - References were repointed, not just deleted: the Luau tool-binary search path
+    lost `nightloop/.tools/bin`; `drift_and_sync`'s examples, the completion
+    candidates, the `arena_studio.py` and `ab.ps1` usage lines now say
+    `roblox-kit/modules` and `ServerScriptService.GameSystems` (the container the
+    mock world actually builds) instead of `nightloop/src` and
+    `ServerScriptService.NightLoop`; `README.md` lost the NightLoop feature row, the
+    layout row and the `audit.sh` command, and the rows that stayed had their stale
+    counts corrected to what the tree holds — 100 tools, 33 modules, 24 systems, 36
+    prefabs, 20 `.rbxmx` models.
+- **`SESSION.md` is deleted** (P4-D5). It was a *tracked* file titled "live
+  connector credentials" holding machine-local paths, dead tunnel hostnames and a
+  NightLoop-era session journal — a credential-shaped file in Git history is a leak
+  surface whether or not a secret survived in it, and its own header claimed it was
+  gitignored while `CONNECT.md` recorded that it was not. `CONNECT.md` now points at
+  the canonical source, `roblox-bridge/bridge.token` (mode 0600, gitignored), and no
+  longer asks anyone to record session state in the repo. **If a token was ever
+  pasted into `SESSION.md`, run `python setup.py --rotate`** — deleting the file
+  does not remove it from history. `roblox-bridge/CHANGES.md` is kept, because
+  history is history, with a note that the `patches/ORIGINAL_*.lua` backups it cites
+  were removed and now live only in Git history.
+
 ## 6.0.0 — Studio Plugin v6 (`ArenaBridge.lua` DockWidget UI + Bulletproof Playtest Stop), 90 MCP Tools, Network Security Auditor, Cutscene Sequencer, and V6 Control Center Overhaul
 
 ### Added

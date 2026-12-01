@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-arena_studio.py — Full-featured CLI for the Arena <-> Roblox Studio MCP Bridge (v6.0.0).
+arena_studio.py — Full-featured CLI for the Arena <-> Roblox Studio MCP Bridge (v6.5.0).
 
 Supports every MCP tool and bridge operation from your terminal or HANDS MODE (`ab.ps1`),
 with strict UTF-8 handling on Windows, macOS, and Linux.
@@ -10,14 +10,14 @@ Core commands:
     python3 arena_studio.py survey [--out survey.json]
     python3 arena_studio.py inspect [Workspace] [--depth 2] [--summary]
     python3 arena_studio.py search [query] [--root game] [--is-a BasePart] [--tag Spot]
-    python3 arena_studio.py read ServerScriptService.NightLoop.Config [--start 1 --end 50]
-    python3 arena_studio.py script ServerScriptService.NightLoop Config Config.lua --class ModuleScript --replace
-    python3 arena_studio.py edit ServerScriptService.NightLoop.Config --old "ShowPhase = true" --new "ShowPhase = false" --replace
+    python3 arena_studio.py read ServerScriptService.GameSystems.Config [--start 1 --end 50]
+    python3 arena_studio.py script ServerScriptService.GameSystems Config Config.lua --class ModuleScript --replace
+    python3 arena_studio.py edit ServerScriptService.GameSystems.Config --old "ShowPhase = true" --new "ShowPhase = false" --replace
     python3 arena_studio.py grep "TurnSpeed" [--root ServerScriptService]
-    python3 arena_studio.py require-fresh ServerScriptService.NightLoop.Config --code "return MODULE.Hud"
-    python3 arena_studio.py check ../nightloop/src
-    python3 arena_studio.py drift ../nightloop/src ServerScriptService.NightLoop
-    python3 arena_studio.py sync  ../nightloop/src ServerScriptService.NightLoop
+    python3 arena_studio.py require-fresh ServerScriptService.GameSystems.Config --code "return MODULE.Hud"
+    python3 arena_studio.py check ../roblox-kit/modules
+    python3 arena_studio.py drift ../roblox-kit/modules ServerScriptService.GameSystems
+    python3 arena_studio.py sync  ../roblox-kit/modules ServerScriptService.GameSystems
     python3 arena_studio.py run "return {place = game.Name}" [--dm edit|server|client]
     python3 arena_studio.py runfile ../jobs/baseline_survey.lua
 
@@ -29,7 +29,7 @@ v5 ops & multi-agent commands:
     python3 arena_studio.py approve cfm-91ab3f0c2d11 [--remember] [--note "pair-tested"]
     python3 arena_studio.py deny cfm-91ab3f0c2d11 --note "wrong place"
     python3 arena_studio.py subscriptions [--close sub-7c2f]
-    python3 arena_studio.py tunnel status|probe|start|stop|restart [--protocol auto|http2|quic]
+    python3 arena_studio.py tunnel status|probe|history|start|stop|restart [--protocol auto|http2|quic]
     python3 arena_studio.py tokens list|create --label ci --role write --ttl 86400|revoke --id tok-123
     python3 arena_studio.py bus register --name "Gemini 4 Argon" --role partner
     python3 arena_studio.py bus agents|tasks|feed|export
@@ -48,6 +48,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from auth_core import PLACEHOLDER_TOKEN
 from mcp_core import BridgeClient, TOOL_SPECS, execute_tool, run_luau_check
 
 # Ensure Windows consoles never corrupt UTF-8 output with cp1252
@@ -68,7 +69,10 @@ def _resolve_token() -> str:
         txt = local_tok.read_text(encoding="utf-8").strip()
         if txt:
             return txt
-    return "arena-demo-7f3a"
+    # Last resort: the demo literal. `TokenStore.authenticate` refuses it
+    # (v6.1.0, P0-S5), so a CLI pointed at a real bridge with no credential
+    # gets a clean 401 instead of silently working with a shared secret.
+    return PLACEHOLDER_TOKEN
 
 
 BASE = os.environ.get("BRIDGE_URL", "http://127.0.0.1:8077").rstrip("/")
@@ -79,8 +83,10 @@ def call(method: str, path: str, payload=None, timeout: float = 140.0):
     url = f"{BASE}{path}"
     headers = {}
     if TOKEN:
+        # v6.1.0 (P0-S2): header-only. A credential in a query string leaks into
+        # proxy logs, browser history and Referer. The bridge stopped accepting
+        # `?token=` outside the SSE stream, so appending it is now dead weight.
         headers["X-Arena-Token"] = TOKEN
-        url += ("&" if "?" in url else "?") + f"token={TOKEN}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     if data is not None:
         headers["Content-Type"] = "application/json"
@@ -100,8 +106,10 @@ def call_text(method: str, path: str, payload=None, timeout: float = 60.0) -> st
     url = f"{BASE}{path}"
     headers = {}
     if TOKEN:
+        # v6.1.0 (P0-S2): header-only. A credential in a query string leaks into
+        # proxy logs, browser history and Referer. The bridge stopped accepting
+        # `?token=` outside the SSE stream, so appending it is now dead weight.
         headers["X-Arena-Token"] = TOKEN
-        url += ("&" if "?" in url else "?") + f"token={TOKEN}"
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     if data is not None:
         headers["Content-Type"] = "application/json"
@@ -170,6 +178,57 @@ def show_tool_output(label: str, client: BridgeClient, tool_name: str, tool_args
     print(formatted if full else formatted[:6000])
     return 0
 
+# The ten commands worth knowing first (P4-D6.4). Usage lines are formatted by the
+# parser itself and the counts are computed, so this cannot drift the way a
+# hand-written cheat sheet does; a renamed subcommand fails loudly instead of
+# printing a command that no longer exists.
+GUIDE_COMMANDS = (
+    ("doctor", "bridge access, peer registry and token state - no Studio job, no credentials printed"),
+    ("health", "one-line liveness check; the fastest way to see whether the bridge is up"),
+    ("mcp-tools", "every registered MCP tool with its read-only annotation, as JSON"),
+    ("survey", "read the whole place in one job (pass includeSource=false for just the tree)"),
+    ("check", "offline Luau syntax + undefined-global audit; run it before any write"),
+    ("drift", "compare repo Luau against Studio with exact 32-bit FNV-1a hashes"),
+    ("edit", "surgical multi_edit on a live script (read it first with `script`)"),
+    ("snapshots", "save/restore a script snapshot; restore reports per-script results"),
+    ("confirmations", "pending human-in-the-loop confirmations (`approve`/`deny` decide them)"),
+    ("kit", "browse the offline roblox-kit catalogue (`prefab`, `template`, `system` spawn from it)"),
+)
+
+
+def print_guide(ap) -> int:
+    """Print the shortlist, with usage lines taken from the parser itself."""
+    subs = next((a for a in ap._actions  # noqa: SLF001 - argparse keeps choices here
+                 if hasattr(a, "choices") and isinstance(getattr(a, "choices", None), dict)
+                 and "doctor" in a.choices), None)
+    if subs is None:
+        print("cannot find the subparser choices; `--help` still lists every command", file=sys.stderr)
+        return 1
+    kit = Path(__file__).resolve().parents[1] / "roblox-kit"
+    prefabs = len(list((kit / "prefabs").glob("*.json")))
+    modules = len(list((kit / "modules").glob("*.lua")))
+    print(f"arena_studio.py - the {len(GUIDE_COMMANDS)} commands worth knowing first "
+          f"({len(subs.choices)} exist; --help lists them all)")
+    print()
+    broken = []
+    for index, (name, why) in enumerate(GUIDE_COMMANDS, 1):
+        choice = subs.choices.get(name)
+        if choice is None:
+            broken.append(name)
+            continue
+        print(f"{index:2d}. {choice.format_usage().strip().replace('usage: ', '', 1)}")
+        print(f"      {why}")
+    if broken:
+        print(f"\nGUIDE_COMMANDS names subcommand(s) that no longer exist: {', '.join(broken)}",
+              file=sys.stderr)
+        return 1
+    print()
+    print(f"Behind these: {len(TOOL_SPECS)} registered MCP tools, and a kit of {modules} modules "
+          f"with {prefabs} ready-to-spawn prefabs.")
+    print("Writes are gated when the bridge runs with --require-confirm: `confirmations` lists, "
+          "`approve`/`deny` decide.")
+    return 0
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -182,6 +241,7 @@ def main() -> int:
 
     sub.add_parser("health")
     sub.add_parser("doctor", help="diagnose bridge access and peer registry without sending Studio jobs or showing credentials")
+    sub.add_parser("guide", help="print the ten most useful commands, generated from this parser")
     sub.add_parser("peers")
     sub.add_parser("state")
     sub.add_parser("ping")
@@ -487,7 +547,8 @@ def main() -> int:
     p.add_argument("--reason", default=None, help="Why the queue is paused (recorded in the audit log)")
 
     p = sub.add_parser("tunnel", help="supervised public tunnel (cloudflared/ngrok)")
-    p.add_argument("action", nargs="?", default="status", choices=["status", "probe", "start", "stop", "restart"])
+    p.add_argument("action", nargs="?", default="status",
+                   choices=["status", "probe", "history", "start", "stop", "restart"])
     p.add_argument("--protocol", default=None, choices=["auto", "http2", "quic"],
                    help="Cloudflare tunnel edge transport (auto falls back to http2 when UDP is blocked)")
 
@@ -560,6 +621,8 @@ def main() -> int:
     p.add_argument("--fix", action="store_true", help="Auto-fix live Studio UI labels")
 
     args = ap.parse_args()
+    if args.cmd == "guide":
+        return print_guide(ap)   # offline: no client, no token, no request
     client = BridgeClient(base_url=BASE, token=TOKEN)
 
     if args.cmd == "mcp-tools":

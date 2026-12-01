@@ -10,8 +10,16 @@ tunnel_manager.py — Supervised public tunnel for the Arena Roblox Studio bridg
     when UDP 7844 is blocked by corporate/container/Windows firewalls,
   * scrapes quick-tunnel URLs from stdout AND recognizes named-tunnel edge
     registrations (`cloudflared tunnel run --token ...`),
+  * records every public URL it sees in a persisted, capped `urlHistory`
+    (`POST /api/tunnel {"action":"history"}`) so quick-tunnel rotations are
+    recoverable after a restart,
   * probes `<publicUrl>/api/health` (verifying HTTP 200 + `{"ok": true}` JSON,
-    not merely `< 500`) and restarts the tunnel after repeated failures,
+    not merely `< 500`) — once immediately on connect and then every
+    `health_interval` seconds (`BRIDGE_TUNNEL_HEALTH_INTERVAL`) — keeps a
+    rolling p50/p95/max latency window, and restarts the tunnel after
+    repeated failures,
+  * scrubs the named-tunnel token from supervisor logs before they land in
+    the in-memory `logTail` shown by the dashboard,
   * never leaks dead quick-tunnel URLs from prior sessions as active `publicUrl`,
   * reports LAN URLs so phones/tablets on the same Wi-Fi can reach the dashboard,
   * exposes everything as JSON for `GET /api/tunnel` and the Control Center.
@@ -20,7 +28,9 @@ Zero dependencies; works on Windows, macOS and Linux.
 """
 
 import json
+import math
 import os
+import random
 import re
 import shutil
 import socket
@@ -32,7 +42,7 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-TUNNEL_VERSION = "6.0.0"
+TUNNEL_VERSION = "6.5.0"
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "bridge_state"
 
 CLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com", re.I)
@@ -145,6 +155,23 @@ def validate_named_token(token: str):
     return True, "ok"
 
 
+PROBE_ON_CONNECT_ENV = "BRIDGE_TUNNEL_PROBE_ON_CONNECT"
+HEALTH_INTERVAL_ENV = "BRIDGE_TUNNEL_HEALTH_INTERVAL"
+LATENCY_WINDOW = 50
+URL_HISTORY_LIMIT = 10
+
+
+def _env_health_interval(default: float = 20.0) -> float:
+    raw = (os.environ.get(HEALTH_INTERVAL_ENV) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return min(600.0, max(2.0, value))
+
+
 class TunnelManager:
     """Starts, watches, restarts and reports a public tunnel for the local bridge."""
 
@@ -157,11 +184,12 @@ class TunnelManager:
         named_token: str = None,
         name: str = None,
         public_url: str = None,
-        health_interval: float = 20.0,
+        health_interval: float = None,
         health_failures_before_restart: int = 4,
         max_backoff: float = 30.0,
         state_dir=None,
         auto_start: bool = False,
+        probe_on_connect: bool = True,
     ):
         self.port = int(port)
         self.local_url = f"http://127.0.0.1:{self.port}"
@@ -175,11 +203,16 @@ class TunnelManager:
         self.name = name or os.environ.get("BRIDGE_TUNNEL_NAME") or None
         self.named_public_url = normalize_public_hostname(self.name) if self.named_token else None
         self.user_public_url = (public_url or os.environ.get("BRIDGE_PUBLIC_URL") or "").strip().rstrip("/") or None
-        self.health_interval = float(health_interval)
+        self.health_interval = float(health_interval) if health_interval is not None else _env_health_interval()
         self.health_failures_before_restart = int(health_failures_before_restart)
         self.max_backoff = float(max_backoff)
+        self.probe_on_connect = (
+            bool(probe_on_connect)
+            and (os.environ.get(PROBE_ON_CONNECT_ENV, "1").strip().lower() not in ("0", "false", "no"))
+        )
         self.state_path = (Path(state_dir) if state_dir else DEFAULT_STATE_DIR) / "tunnel.json"
-
+        self._latency_samples = deque(maxlen=LATENCY_WINDOW)
+        self.url_history = []
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self._thread = None
@@ -206,6 +239,10 @@ class TunnelManager:
             "failures": 0,
             "consecutiveFailures": 0,
             "bridgeVersion": None,
+            "probes": 0,
+            "lastOkAt": None,
+            "versionMatch": None,
+            "latency": self._latency_stats(),
         }
         self.log_tail = deque(maxlen=80)
         self.last_output_at = None
@@ -227,6 +264,25 @@ class TunnelManager:
             ).strip().rstrip("/")
             if saved:
                 self.last_known_url = saved
+            history = raw.get("urlHistory")
+            if isinstance(history, list):
+                cleaned = []
+                for entry in history:
+                    if not isinstance(entry, dict):
+                        continue
+                    url = str(entry.get("url") or "").strip().rstrip("/")
+                    if not url or not ANY_URL_RE.fullmatch(url):
+                        continue
+                    first_seen = entry.get("firstSeen")
+                    last_seen = entry.get("lastSeen")
+                    try:
+                        first_seen = float(first_seen) if first_seen is not None else None
+                        last_seen = float(last_seen) if last_seen is not None else None
+                        count = max(1, int(entry.get("count") or 1))
+                    except (TypeError, ValueError):
+                        continue
+                    cleaned.append({"url": url, "firstSeen": first_seen, "lastSeen": last_seen, "count": count})
+                self.url_history = cleaned[-URL_HISTORY_LIMIT:]
         except (OSError, ValueError):
             pass
 
@@ -240,6 +296,7 @@ class TunnelManager:
                     "publicUrl": self.public_url,
                     "saved": _now(),
                     "version": TUNNEL_VERSION,
+                    "urlHistory": self.url_history,
                 }),
                 encoding="utf-8",
             )
@@ -412,7 +469,7 @@ class TunnelManager:
                     self.state = "error"
                     self.last_error = f"Failed to launch {self.flavor}: {exc}"
                     self._append_log_unlocked(self.last_error)
-                if self.stop_event.wait(backoff):
+                if self.stop_event.wait(self._jittered_backoff(backoff)):
                     break
                 backoff = min(self.max_backoff, backoff * 2)
                 continue
@@ -453,7 +510,7 @@ class TunnelManager:
                     if self.public_url:
                         self.last_known_url = self.public_url
                     self.public_url = None
-            if self.stop_event.wait(backoff):
+            if self.stop_event.wait(self._jittered_backoff(backoff)):
                 break
             backoff = min(self.max_backoff, backoff * 2)
         with self.lock:
@@ -483,7 +540,10 @@ class TunnelManager:
                     self.edge_connections += 1
                     if self.named_token and self.state in ("starting", "reconnecting"):
                         if self.named_public_url:
-                            self._set_url_unlocked(self.named_public_url)
+                            # Same adoption path as scraped URLs: persists the
+                            # capped urlHistory and kicks the on-connect probe.
+                            # The lock is an RLock, so this is re-entrant.
+                            self._set_url(self.named_public_url)
                         else:
                             self.state = "online"
                             self.online_at = self.online_at or _now()
@@ -501,7 +561,36 @@ class TunnelManager:
             pass
 
     def _append_log_unlocked(self, line: str):
+        tok = self.named_token
+        if tok and tok in line:
+            line = line.replace(tok, "[redacted-token]")
         self.log_tail.append(line[:400])
+
+    def _latency_stats(self):
+        samples = sorted(self._latency_samples)
+        n = len(samples)
+        if not n:
+            return {"samples": 0, "minMs": None, "avgMs": None, "p50Ms": None, "p95Ms": None, "maxMs": None}
+        def pct(frac: float) -> float:
+            # Nearest-rank percentile, rounded to 0.1 ms.
+            idx = min(n - 1, max(0, math.ceil(frac * n) - 1))
+            return round(samples[idx], 1)
+        return {
+            "samples": n,
+            "minMs": round(samples[0], 1),
+            "avgMs": round(sum(samples) / n, 1),
+            "p50Ms": pct(0.50),
+            "p95Ms": pct(0.95),
+            "maxMs": round(samples[-1], 1),
+        }
+
+    def _record_latency_unlocked(self, latency_ms: float):
+        self._latency_samples.append(float(latency_ms))
+        self.health["latency"] = self._latency_stats()
+
+    def _jittered_backoff(self, backoff: float) -> float:
+        # ±25% decorrelation so a fleet of bridges does not reconnect in lockstep.
+        return min(self.max_backoff, backoff * (0.75 + random.random() * 0.5))
 
     def _set_url_unlocked(self, url: str) -> bool:
         url = url.rstrip("/")
@@ -511,21 +600,36 @@ class TunnelManager:
         self.public_url = url
         self.last_known_url = url
         self.url_changed_at = _now()
+        self._record_url_unlocked(url)
         self.state = "online"
         self.online_at = _now()
         self.last_error = None
         self.health["ok"] = None
         self.health["failures"] = 0
         self.health["consecutiveFailures"] = 0
+        self.health["versionMatch"] = None
         if changed:
             self.url_changes += 1
         return True
+
+    def _record_url_unlocked(self, url: str):
+        now = _now()
+        for entry in self.url_history:
+            if entry["url"] == url:
+                entry["lastSeen"] = now
+                entry["count"] = int(entry.get("count") or 1) + 1
+                return
+        self.url_history.append({"url": url, "firstSeen": now, "lastSeen": now, "count": 1})
+        if len(self.url_history) > URL_HISTORY_LIMIT:
+            self.url_history = self.url_history[-URL_HISTORY_LIMIT:]
 
     def _set_url(self, url: str):
         with self.lock:
             updated = self._set_url_unlocked(url)
         if updated:
             self._persist_url()
+            if self.probe_on_connect:
+                threading.Thread(target=self._probe_once, name="tunnel-probe-on-connect", daemon=True).start()
 
     def _maybe_probe(self):
         now = _now()
@@ -564,6 +668,7 @@ class TunnelManager:
         threading.Thread(target=self._probe_once, name="tunnel-health", daemon=True).start()
 
     def _probe_once(self) -> dict:
+        self._last_health = _now()
         target = self.public_url
         if not target:
             return {"ok": None, "detail": "no publicUrl to probe"}
@@ -609,7 +714,11 @@ class TunnelManager:
             self.health["ok"] = ok
             self.health["detail"] = detail
             self.health["bridgeVersion"] = bridge_version
+            self.health["probes"] = int(self.health.get("probes") or 0) + 1
+            self.health["versionMatch"] = (bridge_version == TUNNEL_VERSION) if bridge_version else None
+            self._record_latency_unlocked(latency)
             if ok:
+                self.health["lastOkAt"] = _now()
                 self.health["failures"] = 0
                 self.health["consecutiveFailures"] = 0
                 if self.state == "degraded":
@@ -671,6 +780,7 @@ class TunnelManager:
                 "lanUrls": lan,
                 "publicUrl": active_url,
                 "lastKnownUrl": self.last_known_url,
+                "urlHistory": [dict(entry) for entry in self.url_history],
                 "mcpEndpoint": f"{active_url}/mcp" if active_url else None,
                 "mcpUrl": f"{active_url}/mcp" if active_url else None,
                 "wellKnownMcp": f"{active_url}/.well-known/mcp/server-card.json" if active_url else None,
@@ -711,6 +821,17 @@ class TunnelManager:
         if action == "probe":
             self._probe_once()
             return self.status()
+        if action == "history":
+            with self.lock:
+                return {
+                    "version": TUNNEL_VERSION,
+                    "urlHistory": [dict(entry) for entry in self.url_history],
+                    "lastKnownUrl": self.last_known_url,
+                    "restarts": self.restarts,
+                    "urlChanges": self.url_changes,
+                    "health": dict(self.health),
+                    "serverTime": _now(),
+                }
         if action == "lan":
             return {"lanUrls": [f"http://{ip}:{self.port}" for ip in local_ip_addresses()], "port": self.port}
-        raise ValueError("Unknown tunnel action. Use status, start, stop, restart, probe or lan.")
+        raise ValueError("Unknown tunnel action. Use status, start, stop, restart, probe, history or lan.")

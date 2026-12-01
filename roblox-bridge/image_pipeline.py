@@ -11,7 +11,6 @@ macOS `sips`, or Windows `.NET System.Drawing` when decoding non-PNG/BMP formats
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import math
@@ -22,6 +21,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Dict, List, Optional, Tuple
@@ -35,7 +35,7 @@ HERE = Path(__file__).resolve().parent
 
 def find_kit_root() -> Path:
     """Locate `<repo>/roblox-kit` regardless of whether running from
-    `roblox-bridge/` or `nightloop/bridge/`.
+    `roblox-bridge/`.
     """
     for cand in (HERE.parent / "roblox-kit", HERE.parent.parent / "roblox-kit"):
         if cand.exists():
@@ -991,7 +991,16 @@ def upload_open_cloud_image(
     deadline = time.time() + 60.0
     while not op_data.get("done") and op_path and time.time() < deadline:
         time.sleep(1.5)
-        poll_url = f"https://apis.roblox.com/assets/v1/{op_path.lstrip('/')}"
+        # v6.1.0 (P0-S4): `op_path` is data from the response, and it is spliced
+        # into the next URL. Keep it a plain relative path and run the result
+        # through the same `safe_url` every other outbound fetch uses, so a
+        # hostile or corrupted reply cannot aim the poll (with the operator's
+        # `x-api-key` attached) at another host.
+        from mcp_core import safe_url
+        segments = [seg for seg in str(op_path).replace("\\", "/").split("/") if seg]
+        if not segments or any(seg in ("..", ".") for seg in segments):
+            raise RuntimeError(f"Open Cloud returned an unusable operation path: {op_path!r}")
+        poll_url = safe_url("https://apis.roblox.com/assets/v1/" + "/".join(segments))
         poll_req = urllib.request.Request(poll_url, headers={"x-api-key": key})
         with urllib.request.urlopen(poll_req, timeout=20) as p_resp:
             op_data = json.loads(p_resp.read().decode("utf-8"))
@@ -1014,6 +1023,84 @@ def upload_open_cloud_image(
 # 4. Repo Asset Registry (`asset-lock.json` + Generated `Assets.lua`)
 # ============================================================================
 
+def _text_on_disk(path: Path) -> Optional[str]:
+    """Current text of `path`, or None when it is missing/unreadable."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write `text` to `path` via a sibling temp file plus `os.replace`.
+
+    v6.1.0 (P1-B3): `asset-lock.json` and `Assets.lua` were written in place, so
+    a crash (or the `KeyError` this module used to raise halfway through
+    regenerating them) could leave a truncated manifest that Studio `require`d or
+    the next import parsed as empty. `os.replace` is atomic on the same
+    filesystem, so readers see either the old file or the new one, never a mix.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f"{path.name}.tmp")
+    temp.write_text(text, encoding="utf-8")
+    try:
+        os.replace(temp, path)
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """`_atomic_write_text` for binary payloads (the repo's image/audio assets).
+
+    The manifest indexes whatever is on disk, so a half-written PNG becomes a
+    registered asset with a wrong sha and a Studio that fails to load it.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f"{path.name}.tmp")
+    temp.write_bytes(data)
+    try:
+        os.replace(temp, path)
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _luau_str_literal(value) -> str:
+    """Render `value` as a Luau double-quoted string literal, quotes included.
+
+    v6.1.0 (P0-S4): `Assets.lua` is generated source that Studio `require`s, and
+    the values interpolated into it come from filenames and lock-file rows. A
+    name containing `"` or `\\` used to break out of the literal, which turns a
+    filesystem accident into injected Luau. Escape the four sequences that matter
+    in a Luau string and drop control characters.
+    """
+    text = "" if value is None else str(value)
+    out = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            continue
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 def _slugify_key(name: str) -> str:
     clean = re.sub(r"[^A-Za-z0-9_]", "_", Path(name).stem)
     if not clean or clean[0].isdigit():
@@ -1029,16 +1116,21 @@ def _slugify_rel_key(rel_path: str) -> str:
     return clean
 
 
-def update_repo_asset_manifest(entry: Optional[dict] = None) -> dict:
+def update_repo_asset_manifest(entry: Optional[dict] = None, check: bool = False) -> dict:
     """Record or refresh all repo assets in `roblox-kit/assets/asset-lock.json`
     and regenerate `roblox-kit/modules/Assets.lua` cleanly.
+
+    With `check=True` nothing is written and nothing is created: the result
+    reports `drift` (which of the two files disagree with the tree) so CI can
+    fail on a stale manifest instead of an operator discovering it later.
     """
     kit = find_kit_root()
     assets_dir = kit / "assets"
     images_dir = assets_dir / "images"
     modules_dir = kit / "modules"
-    images_dir.mkdir(parents=True, exist_ok=True)
-    modules_dir.mkdir(parents=True, exist_ok=True)
+    if not check:
+        images_dir.mkdir(parents=True, exist_ok=True)
+        modules_dir.mkdir(parents=True, exist_ok=True)
 
     lock_path = assets_dir / "asset-lock.json"
     lock_data: dict = {"version": 1, "images": {}}
@@ -1123,10 +1215,21 @@ def update_repo_asset_manifest(entry: Optional[dict] = None) -> dict:
                 }
 
     lock_text = json.dumps(lock_data, indent=2, sort_keys=True) + "\n"
-    if not lock_path.is_file() or lock_path.read_text(encoding="utf-8") != lock_text:
-        lock_path.write_text(lock_text, encoding="utf-8")
+    lock_drift = _text_on_disk(lock_path) != lock_text
+    if lock_drift and not check:
+        _atomic_write_text(lock_path, lock_text)
 
     # Emit clean zero-warning Luau `Assets.lua` module
+    #
+    # Keys land in the module as bare table identifiers, and rows preserved from
+    # an older lock file were never re-slugified, so both keys and values are
+    # normalised through the escaper/identifier check before they are written.
+    def _ident(key) -> str:
+        clean = re.sub(r"[^A-Za-z0-9_]", "_", str(key))
+        if not clean or clean[0].isdigit():
+            clean = "img_" + clean
+        return clean
+
     lines = [
         "-- Auto-generated by image_pipeline.py — maps friendly keys to Cloud `rbxassetid://`",
         "-- when published or instant local `rbxasset://arena_assets/...` URIs in Studio.",
@@ -1134,25 +1237,36 @@ def update_repo_asset_manifest(entry: Optional[dict] = None) -> dict:
         "",
         "Assets.Images = {",
     ]
-    for key in sorted(lock_data["images"].keys()):
-        item = lock_data["images"][key]
+    # A row with neither a cloud nor a local URI cannot be loaded by Studio, so
+    # it is left out of the module instead of being emitted as `key = ""`. Such
+    # rows are legacy lock-file entries, or an `entry` recorded before its file
+    # was indexed; the lock file still keeps them.
+    usable_images = {k: v for k, v in lock_data["images"].items()
+                     if isinstance(v, dict) and (v.get("cloudUri") or v.get("localUri"))}
+    usable_audio = {k: v for k, v in lock_data["audio"].items()
+                    if isinstance(v, dict) and (v.get("cloudUri") or v.get("localUri"))}
+    for key in sorted(usable_images):
+        item = usable_images[key]
         preferred = item.get("cloudUri") or item.get("localUri")
-        lines.append(f'\t{key} = "{preferred}",')
+        lines.append(f'\t{_ident(key)} = {_luau_str_literal(preferred)},')
     lines.append("}")
     lines.append("")
     lines.append("Assets.Audio = {")
-    for akey in sorted(lock_data["audio"].keys()):
-        aitem = lock_data["audio"][akey]
+    for akey in sorted(usable_audio):
+        aitem = usable_audio[akey]
         preferred_a = aitem.get("cloudUri") or aitem.get("localUri")
-        lines.append(f'\t{akey} = "{preferred_a}",')
+        lines.append(f'\t{_ident(akey)} = {_luau_str_literal(preferred_a)},')
     lines.append("}")
     lines.append("")
     lines.append("Assets.Meta = {")
-    for key in sorted(lock_data["images"].keys()):
-        item = lock_data["images"][key]
+    for key in sorted(usable_images):
+        item = usable_images[key]
+        # `relPath` is optional: a row carried over from a lock file written
+        # before that field existed has none, and the emitter used to raise
+        # KeyError on it (which aborted the whole import).
         lines.append(
-            f'\t{key} = {{ width = {int(item.get("width") or 0)}, height = {int(item.get("height") or 0)}, '
-            f'relPath = "{item["relPath"]}" }},'
+            f'\t{_ident(key)} = {{ width = {int(item.get("width") or 0)}, height = {int(item.get("height") or 0)}, '
+            f'relPath = {_luau_str_literal(item.get("relPath") or "")} }},'
         )
     lines.append("}")
     lines.append("")
@@ -1165,8 +1279,15 @@ def update_repo_asset_manifest(entry: Optional[dict] = None) -> dict:
 
     assets_lua_path = modules_dir / "Assets.lua"
     module_text = "\n".join(lines)
-    if not assets_lua_path.is_file() or assets_lua_path.read_text(encoding="utf-8") != module_text:
-        assets_lua_path.write_text(module_text, encoding="utf-8")
+    module_drift = _text_on_disk(assets_lua_path) != module_text
+    if module_drift and not check:
+        _atomic_write_text(assets_lua_path, module_text)
+
+    drift = []
+    if lock_drift:
+        drift.append("asset-lock.json")
+    if module_drift:
+        drift.append("Assets.lua")
     return {
         "lockFile": str(lock_path),
         "moduleFile": str(assets_lua_path),
@@ -1174,6 +1295,12 @@ def update_repo_asset_manifest(entry: Optional[dict] = None) -> dict:
         "audioCount": len(lock_data["audio"]),
         "images": lock_data["images"],
         "audio": lock_data["audio"],
+        # `check=True` reports instead of writing, so CI can assert the committed
+        # manifest matches the tree (P1-B3 / P3-T4 / P3-T6).
+        "checked": bool(check),
+        "drift": drift,
+        "ok": not drift,
+        "written": ([] if check else drift),
     }
 
 
@@ -1202,5 +1329,19 @@ def seed_builtin_repo_assets(force: bool = False) -> dict:
 
 
 if __name__ == "__main__":
+    # v6.1.0 (P1-B3): `python image_pipeline.py --check` verifies the committed
+    # manifest against the tree without writing anything, and exits non-zero on
+    # drift — the form CI can run, so a stale asset-lock.json is a build failure
+    # rather than something an operator finds in Studio.
+    if "--check" in sys.argv[1:]:
+        report = update_repo_asset_manifest(check=True)
+        print(json.dumps({
+            "checked": report["checked"],
+            "ok": report["ok"],
+            "drift": report["drift"],
+            "count": report["count"],
+            "audioCount": report["audioCount"],
+        }, indent=2))
+        raise SystemExit(0 if report["ok"] else 1)
     info = seed_builtin_repo_assets(force=True)
     print(json.dumps(info, indent=2))

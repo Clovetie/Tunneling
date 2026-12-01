@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 mcp_core.py — Zero-dependency Model Context Protocol (MCP) engine & Roblox Studio
-tool suite for Arena <-> Roblox Studio (v6.0.0).
+tool suite for Arena <-> Roblox Studio (v6.5.0).
 
 Supports:
   - Dual-era MCP: 2026-07-28 (stateless, server/discover, resultType, MRTR,
@@ -25,11 +25,14 @@ Supports:
 """
 
 import base64
+import hashlib
+import ipaddress
 import json
 import math
 import os
 import random
 import re
+import socket
 import threading
 import uuid
 import subprocess
@@ -37,9 +40,15 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import imagemesh
+import meshgen
+from entry_prompts import ENTRY_PROMPTS, NAMES as ENTRY_PROMPT_NAMES, render as render_entry_prompt
+
+import workflow_core
 from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
     ConfirmGate,
     GateError,
@@ -48,7 +57,7 @@ from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
 )
 
 MCP_SERVER_NAME = "arena-roblox-studio-mcp"
-MCP_SERVER_VERSION = "6.0.0"
+MCP_SERVER_VERSION = "6.5.0"
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2026-07-28",   # stateless era: server/discover, per-request _meta, resultType
     "2025-11-25",   # final legacy era: tasks, elicitation, structured output
@@ -214,7 +223,327 @@ CONFIRM_GATED_TOOLS = (
     "install_kit_module", "spawn_prefab", "drift_and_sync", "manage_snapshots",
     "open_cloud_action", "start_stop_play", "run_studio_tests", "simulate_input",
     "undo_redo",
+    # v6.1.0 (P5-M1): installs a scratch container of specs into the place, so it writes.
+    "run_testez_suite",
+    # v6.1.0: arbitrary-code execution and DataModel probes were missing from the
+    # curated destructive set even though they carry `destructiveHint: true`.
+    "run_luau", "execute_luau", "probe",
+    # v6.1.0 (P5-M2): `require_fresh` is the same class of risk and was still outside the
+    # curated set — it requires a cloned ModuleScript and can run a probe, and its own
+    # description says "module initialization and probe code can have side effects outside
+    # the clone … may need confirmation", with `destructiveHint: true` to match. In `write`
+    # and `all` modes it was already gated (every non-read tool is); `destructive` mode keys
+    # on this list, so that mode let arbitrary probe code through. `mcp://bridge/policy`
+    # computes annotation-versus-gate drift, which is how this was found.
+    "require_fresh",
 )
+
+#: Job kinds enqueued over `POST /api/jobs` mapped onto the MCP tool whose
+#: policy applies to them (v6.1.0, P0-S1).
+#:
+#: Derived by instrumenting `BridgeClient.submit_job` and calling all 100 tools
+#: through `execute_tool`; `test_bridge_mcp.py` re-derives it and fails if a new
+#: job kind shows up unmapped, so this cannot silently rot. Most kinds already
+#: share their tool's name; the interesting ones are the aliases — `run_luau` is
+#: the same arbitrary-code surface as `execute_luau` but has no spec of its own,
+#: which is exactly why the REST path used to skip the gate.
+JOB_KIND_TOOL = {
+    "attributes": "manage_attributes",
+    "batch_write": "batch_write",
+    "build": "build_tree",
+    "camera": "manage_camera",
+    "clone_instance": "clone_instance",
+    "compare_instances": "compare_instances",
+    "console": "get_console_output",
+    "delete": "delete_instance",
+    "device_simulator": "manage_device_simulator",
+    "find_replace_scripts": "find_and_replace_scripts",
+    "get_properties": "get_properties",
+    "history": "undo_redo",
+    "import_image": "import_image",
+    "insert_asset": "insert_asset",
+    "inspect": "inspect_instance",
+    "mass_set_properties": "mass_set_properties",
+    "mesh_capabilities": "mesh_capabilities",
+    "multi_edit": "multi_edit",
+    "open_script": "open_script_in_editor",
+    "ping": "ping_studio",
+    "playtest": "start_stop_play",
+    "playtest_caps": "playtest_capabilities",
+    "plugin_info": "manage_plugin_and_playtest",
+    "read_script": "script_read",
+    "read_scripts": "read_scripts_batch",
+    "reparent_instance": "reparent_or_rename",
+    "require_fresh": "require_fresh",
+    "run_luau": "execute_luau",
+    "scatter_props": "scatter_props",
+    "script_grep": "script_grep",
+    "script_search": "script_search",
+    "search_tree": "search_game_tree",
+    "selection": "manage_selection",
+    "set_properties": "set_properties",
+    "studio_state": "get_studio_state",
+    "studio_tests": "run_studio_tests",
+    "survey": "survey_place",
+    "tags": "manage_tags",
+    "terrain": "edit_terrain",
+    "virtual_input": "simulate_input",
+    "write_script": "write_script",
+}
+
+#: Job kinds the helpers submit that have no tool of their own and are always
+#: reads. `get_tree` backs `export_ui_to_web`/`de_slop_audit`; `hash_scripts`
+#: backs `drift_and_sync`. Anything unmapped and not in `READ_ONLY_JOB_TYPES`
+#: fails closed as a write.
+READ_ONLY_INTERNAL_JOB_KINDS = frozenset({"get_tree", "hash_scripts"})
+
+
+def job_tool_name(kind: str):
+    """The MCP tool whose gate policy applies to a REST job kind, or None.
+
+    `None` means "no tool owns this kind"; the caller then falls back to
+    `READ_ONLY_JOB_TYPES` / `READ_ONLY_INTERNAL_JOB_KINDS` and fails closed.
+    """
+    return JOB_KIND_TOOL.get(kind)
+
+
+def job_kind_is_read_only(kind: str, payload: dict) -> bool:
+    """Single read/write oracle for a queued job, on either transport.
+
+    `is_tool_call_read_only` stays the source of truth: when a kind maps to a
+    tool, the *job payload* is that tool's argument set for the purposes of the
+    question, so `manage_attributes` with `{"action": "get"}` is a read and with
+    `{"action": "set"}` is a write — the same answer the MCP path gives.
+    """
+    tool = JOB_KIND_TOOL.get(kind)
+    if tool:
+        return is_tool_call_read_only(tool, payload if isinstance(payload, dict) else {})
+    if kind in READ_ONLY_JOB_TYPES or kind in READ_ONLY_INTERNAL_JOB_KINDS:
+        return True
+    return False
+
+
+# ----------------------------------------------------------------------------
+# Path & URL safety (v6.1.0, P0-S4)
+# ----------------------------------------------------------------------------
+#
+# Every tool argument that names a file or a remote URL goes through one of the
+# helpers below. They exist because `import_image` accepted
+# `repoAsset: "../registry.json"` (3.7 MB read from outside `assets/images/`),
+# `saveFile: "~/.arena_write_probe.png"` (a write outside the repo), and
+# `imageUrl: "file:///etc/hostname"` (`urlopen` happily serves any scheme).
+# A new tool cannot "forget" the check if it uses these instead of `Path(...)`.
+
+#: URL schemes a tool argument may use. `file:`, `ftp:`, `gopher:` and friends
+#: are refused outright; `data:` is handled by the base64 branch of each caller,
+#: never by `urlopen`.
+ALLOWED_URL_SCHEMES = ("http", "https")
+
+#: Hosts that must not be fetched from an agent-supplied URL: reaching them is
+#: SSRF against the operator's own machine (the bridge itself, cloud metadata).
+BLOCKED_URL_HOSTS = frozenset({
+    "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
+    "metadata.google.internal", "metadata", "instance-data",
+})
+
+
+class UnsafePathError(ValueError):
+    """A tool argument tried to read or write outside its allowed root."""
+
+    def __init__(self, reason: str, value):
+        super().__init__(f"{reason}: {value!r}")
+        self.reason = reason
+
+
+class UnsafeURLError(ValueError):
+    """A tool argument named a URL the bridge refuses to fetch."""
+
+    def __init__(self, reason: str, value):
+        super().__init__(f"{reason}: {value!r}")
+        self.reason = reason
+
+
+def safe_local_path(root, rel, *, must_exist: bool = False, allow_dir: bool = True):
+    """Resolve `rel` inside `root` or raise `UnsafePathError`.
+
+    Refuses absolute paths, drive letters/UNC prefixes, NUL bytes, `~`
+    expansion, and anything whose resolved location escapes `root` (including
+    through a symlink). `must_exist=True` additionally requires a real file —
+    or, with `allow_dir=True`, a directory.
+    """
+    if rel is None:
+        raise UnsafePathError("missing path", rel)
+    text = os.fspath(rel) if not isinstance(rel, str) else rel
+    if "\x00" in text:
+        raise UnsafePathError("path contains a NUL byte", "<redacted>")
+    text = text.strip()
+    if not text:
+        raise UnsafePathError("empty path", text)
+    if text.startswith("~"):
+        raise UnsafePathError("home-relative paths are not allowed", text)
+
+    root_path = Path(root).expanduser().resolve()
+    normalised = text.replace("\\", "/")
+    # Absolute in any dialect: POSIX, Windows drive letter, or UNC. These are
+    # *rejected*, not silently rebased under the root — a caller asking for
+    # `/etc/passwd` is not asking for `<root>/etc/passwd`.
+    if normalised.startswith("/") or normalised.startswith("//"):
+        raise UnsafePathError("absolute paths are not allowed", text)
+    if re.match(r"^[A-Za-z]:[/\\]", normalised):
+        raise UnsafePathError("absolute paths are not allowed", text)
+    if any(seg == ".." for seg in normalised.split("/")):
+        raise UnsafePathError("path traversal ('..') is not allowed", text)
+
+    candidate = root_path / normalised
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise UnsafePathError(f"unresolvable path ({exc})", text) from exc
+    if resolved != root_path and root_path not in resolved.parents:
+        raise UnsafePathError("path escapes its root", text)
+
+    if must_exist:
+        if allow_dir and resolved.is_dir():
+            return resolved
+        if not resolved.is_file():
+            raise UnsafePathError("file not found", text)
+    return resolved
+
+
+def import_roots() -> tuple:
+    """Directories a tool may read an operator-supplied `filePath` from.
+
+    The repo itself and the system temp dir (tools legitimately round-trip an
+    export through a temp file and re-import it) plus anything the operator
+    lists in `BRIDGE_IMPORT_ROOTS` — an `os.pathsep`-separated set of paths,
+    e.g. `~/Downloads`. Everything else is refused, which stops a
+    prompt-injected agent from using `import_image`/`import_rbxmx` to read
+    `/etc/passwd` back out as an "asset".
+    """
+    roots = []
+    try:
+        from image_pipeline import find_kit_root
+        roots.append(Path(find_kit_root()).resolve())
+    except Exception:  # noqa: BLE001 - the kit root is optional in odd layouts
+        roots.append(Path(__file__).resolve().parent)
+    roots.append(Path(__file__).resolve().parent.parent)
+    try:
+        roots.append(Path(tempfile.gettempdir()).resolve())
+    except OSError:
+        pass
+    for chunk in (os.environ.get("BRIDGE_IMPORT_ROOTS") or "").split(os.pathsep):
+        chunk = chunk.strip()
+        if chunk:
+            roots.append(Path(chunk).expanduser().resolve())
+    seen, out = set(), []
+    for root in roots:
+        key = str(root)
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return tuple(out)
+
+
+def safe_import_path(value, *, must_exist: bool = True, suffixes=None):
+    """Resolve an operator-supplied `filePath`/`outputFile`/`saveFile`.
+
+    Unlike `safe_local_path` the root is not fixed by the caller: any configured
+    import root may contain the file. Symlinks are resolved, so a link inside
+    the repo cannot point at `/etc/shadow`.
+    """
+    if value is None:
+        raise UnsafePathError("missing path", value)
+    text = os.fspath(value) if not isinstance(value, str) else value
+    if "\x00" in text:
+        raise UnsafePathError("path contains a NUL byte", "<redacted>")
+    text = text.strip()
+    if not text:
+        raise UnsafePathError("empty path", text)
+    try:
+        resolved = Path(text).expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise UnsafePathError(f"unresolvable path ({exc})", text) from exc
+    roots = import_roots()
+    if not any(resolved == root or root in resolved.parents for root in roots):
+        raise UnsafePathError(
+            "path is outside every allowed import root (set BRIDGE_IMPORT_ROOTS to extend them)",
+            text,
+        )
+    if suffixes:
+        wanted = {s.lower() if s.startswith(".") else f".{s.lower()}" for s in suffixes}
+        if resolved.suffix.lower() not in wanted:
+            raise UnsafePathError(
+                f"expected one of {', '.join(sorted(wanted))} but got '{resolved.suffix or '(none)'}'",
+                text,
+            )
+    if must_exist and not resolved.exists():
+        raise UnsafePathError("file not found", text)
+    return resolved
+
+
+def _host_is_local(host: str) -> bool:
+    """True for loopback, link-local, private, reserved and metadata IP shapes.
+
+    Hostnames are resolved so `localtest.me`-style DNS tricks do not slip
+    through; an unresolvable name is treated as *not* local (the fetch fails on
+    its own) so flaky DNS cannot block a legitimate host.
+    """
+    bare = host.strip("[]")
+    if bare in ("169.254.169.254", "fd00:ec2::254"):
+        return True
+    try:
+        infos = socket.getaddrinfo(bare, None)
+    except (OSError, UnicodeError):
+        return False
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr.split("%", 1)[0])
+        except ValueError:
+            continue
+        if (ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_reserved
+                or ip.is_multicast or ip.is_unspecified):
+            return True
+    return False
+
+
+def safe_url(url, *, allowed_schemes=ALLOWED_URL_SCHEMES, block_private: bool = True):
+    """Validate an agent-supplied URL and return it unchanged, or raise.
+
+    Only `http`/`https` by default; loopback, link-local, private and
+    cloud-metadata hosts are refused so an agent cannot make the bridge read its
+    own `/api/state`, `bridge.token`, or `169.254.169.254`. Pass
+    `block_private=False` for internal callers that legitimately talk to the
+    bridge itself (they build their own URL, never one from tool arguments).
+    """
+    if url is None:
+        raise UnsafeURLError("missing url", url)
+    text = str(url).strip()
+    if not text:
+        raise UnsafeURLError("empty url", text)
+    if "\x00" in text or any(ord(ch) < 0x20 for ch in text):
+        raise UnsafeURLError("url contains a control character", "<redacted>")
+    if text.startswith("\\\\") or re.match(r"^[A-Za-z]:[/\\]", text):
+        raise UnsafeURLError("filesystem paths are not URLs", text)
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError as exc:
+        raise UnsafeURLError(f"unparseable url ({exc})", text) from exc
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in allowed_schemes:
+        raise UnsafeURLError(
+            f"scheme '{scheme or '(none)'}' is not allowed (expected one of: "
+            f"{', '.join(allowed_schemes)})", text,
+        )
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise UnsafeURLError("url has no host", text)
+    if host in BLOCKED_URL_HOSTS or host.endswith(".localhost"):
+        raise UnsafeURLError(f"host '{host}' is not allowed", text)
+    if block_private and _host_is_local(host):
+        raise UnsafeURLError(f"host '{host}' resolves to a local/private address", text)
+    return text
+
 
 #: `manage_device_simulator` actions, in the order the tool schema advertises
 #: them. The schema enum is derived from this tuple so the two cannot drift.
@@ -295,7 +624,7 @@ def _find_tool_binary(name: str):
     here = Path(__file__).resolve().parent
     directories = [
         here / "tools", here.parent / "tools", here.parent / "roblox-bridge" / "tools",
-        here.parent.parent / "roblox-bridge" / "tools", here.parent / "nightloop" / ".tools" / "bin",
+        here.parent.parent / "roblox-bridge" / "tools",
         here.parent / ".tools" / "bin",
     ]
     # Bundled Unix binaries are ELF/Linux; do not mistake them for native
@@ -478,9 +807,11 @@ def run_luau_check(code: str = None, path: str = None) -> dict:
     if not path:
         raise ValueError("Provide either 'code' (inline string) or 'path' (file/directory).")
 
-    target = Path(path).expanduser().resolve()
-    if not target.exists():
-        raise FileNotFoundError(f"Path does not exist: {target}")
+    # v6.1.0 (P0-S4): the `code=` branch only uses `path` as a display label, but
+    # this branch reads real files and echoes diagnostics (line numbers plus the
+    # offending source) back to the caller — so `path` was an arbitrary local
+    # file read. Confine it to the import roots like every other file argument.
+    target = safe_import_path(path, must_exist=True)
 
     files = []
     if target.is_file():
@@ -683,6 +1014,27 @@ class BridgeClient:
             return self.direct_dispatch("bus", payload)
         return self._http_request("POST", "/api/bus", payload, timeout=30.0)
 
+    def workflow_action(self, payload: dict = None) -> dict:
+        """Board reads use GET; push/pull/review/post go through POST /api/workflow."""
+        payload = dict(payload or {})
+        action = str(payload.get("action") or "board").lower()
+        payload["action"] = action
+        if self.direct_dispatch:
+            return self.direct_dispatch("workflow", payload)
+        if action in ("board", "snapshot") and workflow_core.is_read_only(payload):
+            params = []
+            if payload.get("includeDone") is not None:
+                params.append("includeDone=" + ("1" if payload["includeDone"] else "0"))
+            if payload.get("limit") is not None:
+                params.append("limit=" + str(int(payload["limit"])))
+            if payload.get("lane"):
+                params.append("lane=" + urllib.parse.quote(str(payload["lane"])))
+            if payload.get("status"):
+                params.append("status=" + urllib.parse.quote(str(payload["status"])))
+            return self._http_request("GET", "/api/workflow" + (("?" + "&".join(params)) if params else ""),
+                                      timeout=20.0)
+        return self._http_request("POST", "/api/workflow", payload, timeout=30.0)
+
     def fleet_action(self, payload: dict = None) -> dict:
         payload = dict(payload or {})
         if self.direct_dispatch:
@@ -715,6 +1067,7 @@ class BridgeClient:
             mapping = {
                 "status": ("ops", {}),
                 "metrics": ("metrics", {}),
+                "policy": ("policy", {}),
                 "audit": ("audit", {"limit": p.get("limit", 50)}),
                 "audit_verify": ("audit", {"verify": True}),
                 "events": ("events", {"cursor": p.get("cursor", 0), "limit": p.get("limit", 50)}),
@@ -723,6 +1076,7 @@ class BridgeClient:
                 "tunnel_start": ("tunnel", {"action": "start", "protocol": p.get("protocol")}),
                 "tunnel_stop": ("tunnel", {"action": "stop"}),
                 "tunnel_restart": ("tunnel", {"action": "restart", "protocol": p.get("protocol")}),
+                "tunnel_history": ("tunnel", {"action": "history"}),
                 "queue_clear": ("queue_clear", {}),
                 "queue_pause": ("queue_pause", {"reason": p.get("reason")}),
                 "queue_resume": ("queue_resume", {}),
@@ -746,6 +1100,8 @@ class BridgeClient:
 
         if action == "status":
             return self._http_request("GET", "/api/ops", timeout=20.0)
+        if action == "policy":
+            return self._http_request("GET", "/api/policy", timeout=20.0)
         if action == "metrics":
             fmt = p.get("format") or "json"
             if fmt == "prometheus":
@@ -759,13 +1115,14 @@ class BridgeClient:
             return self._http_request(
                 "GET", f"/api/events?once=1&since={int(p.get('cursor') or 0)}&limit={int(p.get('limit') or 50)}", timeout=20.0
             )
-        if action in ("tunnel", "tunnel_probe", "tunnel_start", "tunnel_stop", "tunnel_restart"):
+        if action in ("tunnel", "tunnel_probe", "tunnel_start", "tunnel_stop", "tunnel_restart", "tunnel_history"):
             sub = {
                 "tunnel": "status",
                 "tunnel_probe": "probe",
                 "tunnel_start": "start",
                 "tunnel_stop": "stop",
                 "tunnel_restart": "restart",
+                "tunnel_history": "history",
             }[action]
             if sub == "status":
                 return self._http_request("GET", "/api/tunnel", timeout=15.0)
@@ -895,6 +1252,14 @@ class BridgeClient:
                     "principal": call_ctx["principal"],
                     "protocolVersion": call_ctx.get("requestedVersion"),
                 }
+                # v6.1.0 (P0-S1): the REST gate lives in enqueue_job, which both
+                # transports reach. An MCP call has already been through
+                # `_gate_pre` for *this* tool and *this* principal, so re-gating
+                # the jobs it fans out into would ask the operator twice (and
+                # under mode `all` would deadlock a legacy caller). The marker is
+                # only ever set by the dispatcher, never read from a request body.
+                body["gateCleared"] = bool(call_ctx.get("gateCleared"))
+                body["principal"] = call_ctx["principal"]
         if dm and dm != "auto":
             body["dm"] = dm
         if peer_id:
@@ -1072,11 +1437,11 @@ TOOL_SPECS = [
     },
     {
         "name": "inspect_instance",
-        "description": "Inspect a specific Instance by dot/slash path (e.g. 'Workspace.Door' or 'ServerScriptService.NightLoop'). Returns readable properties (raw + typed), custom Attributes, CollectionService Tags, script hash/line count, child hierarchy up to depth, and optional descendant class breakdown.",
+        "description": "Inspect a specific Instance by dot/slash path (e.g. 'Workspace.Door' or 'ServerScriptService.GameSystems'). Returns readable properties (raw + typed), custom Attributes, CollectionService Tags, script hash/line count, child hierarchy up to depth, and optional descendant class breakdown.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "default": "game", "description": "Instance dot path, e.g. 'Workspace.Model' or 'ServerScriptService.NightLoop'."},
+                "path": {"type": "string", "default": "game", "description": "Instance dot path, e.g. 'Workspace.Model' or 'ServerScriptService.GameSystems'."},
                 "depth": {"type": "integer", "default": 2, "minimum": 0, "maximum": 10},
                 "maxChildren": {"type": "integer", "default": 100, "minimum": 1, "maximum": 500},
                 "descendantSummary": {"type": "boolean", "default": False, "description": "Include total count and class histogram of all descendants."},
@@ -1146,7 +1511,7 @@ TOOL_SPECS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Dot path to script, e.g. 'ServerScriptService.NightLoop.Config'."},
+                "path": {"type": "string", "description": "Dot path to script, e.g. 'ServerScriptService.GameSystems.Config'."},
                 "startLine": {"type": "integer", "minimum": 1, "description": "Optional 1-based start line."},
                 "endLine": {"type": "integer", "minimum": 1, "description": "Optional 1-based inclusive end line."},
                 "withLineNumbers": {"type": "boolean", "default": False},
@@ -1178,7 +1543,7 @@ TOOL_SPECS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "parent": {"type": "string", "description": "Parent dot path, e.g. 'ServerScriptService.NightLoop'."},
+                "parent": {"type": "string", "description": "Parent dot path, e.g. 'ServerScriptService.GameSystems'."},
                 "name": {"type": "string", "description": "Script instance name without extension."},
                 "className": {"type": "string", "enum": ["Script", "LocalScript", "ModuleScript"], "default": "ModuleScript"},
                 "source": {"type": "string", "description": "Complete Luau source code."},
@@ -1198,7 +1563,7 @@ TOOL_SPECS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Dot path to target script, e.g. 'ServerScriptService.NightLoop.Director'."},
+                "path": {"type": "string", "description": "Dot path to target script, e.g. 'ServerScriptService.GameSystems.Director'."},
                 "edits": {
                     "type": "array",
                     "minItems": 1,
@@ -1248,7 +1613,7 @@ TOOL_SPECS = [
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "Text or Lua pattern to search for across script sources."},
-                "root": {"type": "string", "description": "Optional subtree path filter, e.g. 'ServerScriptService.NightLoop'."},
+                "root": {"type": "string", "description": "Optional subtree path filter, e.g. 'ServerScriptService.GameSystems'."},
                 "isPattern": {"type": "boolean", "default": False, "description": "Interpret 'pattern' as a Lua string pattern instead of plain literal text."},
                 "caseSensitive": {"type": "boolean", "default": True},
                 "contextLines": {"type": "integer", "default": 1, "minimum": 0, "maximum": 10},
@@ -1268,7 +1633,7 @@ TOOL_SPECS = [
             "properties": {
                 "find": {"type": "string", "minLength": 1},
                 "replace": {"type": "string"},
-                "root": {"type": "string", "description": "Optional subtree scope, e.g. 'ServerScriptService.NightLoop'."},
+                "root": {"type": "string", "description": "Optional subtree scope, e.g. 'ServerScriptService.GameSystems'."},
                 "dryRun": {"type": "boolean", "default": False, "description": "Preview matches without modifying any scripts."},
                 "replaceInstance": {"type": "boolean", "default": False, "description": "Recreate modified ModuleScripts to bust require() cache."},
                 "dm": DM_PROP,
@@ -1298,7 +1663,7 @@ TOOL_SPECS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Dot path to ModuleScript, e.g. 'ServerScriptService.NightLoop.Config'."},
+                "path": {"type": "string", "description": "Dot path to ModuleScript, e.g. 'ServerScriptService.GameSystems.Config'."},
                 "packageRoot": {"type": "string", "description": "Optional ancestor package root folder to clone together (auto-detected if omitted)."},
                 "code": {"type": "string", "description": "Optional Luau probe body receiving (MODULE, MODULE_INSTANCE, PACKAGE_ROOT), e.g. 'return MODULE.Entities.WindowMonster'."},
                 "dm": DM_PROP,
@@ -1640,6 +2005,69 @@ TOOL_SPECS = [
 
     # --- Group H: Local Luau Toolchain, Drift Audit, Package Sync & Snapshots ---
     {
+        "name": "audit_kit_integrity",
+        "description": (
+            "Cross-check the four descriptions of `roblox-kit/` against each other: `assets/registry.json`, the "
+            "files on disk, `assets/asset-lock.json` and `modules/Assets.lua`. Reports registered assets missing "
+            "from disk, asset files on disk the registry does not list, registry rows that are incomplete or "
+            "listed twice, lock entries whose bytes/sha256/`localUri`/counts disagree with the registry, "
+            "`Assets.lua` URIs that are duplicated, absent from the lock, or resolve to no file, and - for the "
+            "repository's own kit - `image_pipeline --check` manifest drift. `verifyHashes=True` re-hashes a "
+            "deterministic sample (four files per asset type, so a small category cannot be skipped) and "
+            "compares with the registry. Pure filesystem: no Studio peer, no network, nothing written. This is "
+            "the same check `make ci` runs, so an agent and CI cannot disagree about what drift means."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kitRoot": {
+                    "type": "string",
+                    "description": "Optional kit directory relative to the repository root (default `roblox-kit`). Absolute paths, `~` and `..` are refused.",
+                },
+                "verifyHashes": {
+                    "type": "boolean", "default": False,
+                    "description": "Also re-hash a deterministic per-asset-type sample and compare with registry.json.",
+                },
+                "limit": {
+                    "type": "integer", "minimum": 1, "maximum": 100, "default": 25,
+                    "description": "Most entries returned per finding list. Each list also reports its own `*Total`.",
+                },
+            },
+        },
+        "annotations": _ann("Audit Kit Integrity (registry vs disk vs lock vs Assets.lua)",
+                            read_only=True, destructive=False, idempotent=True),
+    },
+    {
+        "name": "audit_asset_references",
+        "description": (
+            "Scan a Studio tree (or a caller-supplied one) for asset references and report the ones the kit "
+            "cannot resolve. Catches the classic `rbxasset://arena_assets/<rel>` left behind after an image was "
+            "deleted from `roblox-kit/`, references the lock lists but no file on disk satisfies, and the same "
+            "asset referenced from several places. Scans instance properties (`Texture`, `SoundId`, `MeshId`, "
+            "skybox faces, attributes, StringValues) and script sources. `rbxassetid://` cloud ids are listed "
+            "but not judged unless the manifest publishes cloud ids — it currently publishes none, and saying "
+            "so beats reporting every Toolbox insert as a defect. Reads nothing back and writes nothing."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "default": "game", "description": "Root to scan when no `tree`/`scripts` are supplied."},
+                "tree": {"type": ["object", "array"], "description": "Optional pre-fetched instance tree (the shape `inspect_instance` returns) to analyse offline."},
+                "scripts": {"type": "array", "items": {"type": "object"}, "description": "Optional array of `{path, source}` script objects to analyse offline."},
+                "includeScripts": {"type": "boolean", "default": True, "description": "Also read script sources under `path` in the live scan."},
+                "maxScripts": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 200, "description": "Cap on script sources read in one live scan."},
+                "depth": {"type": "integer", "minimum": 1, "maximum": 30, "default": 12},
+                "maxChildren": {"type": "integer", "minimum": 1, "maximum": 5000, "default": 1000},
+                "kitRoot": {"type": "string", "description": "Optional kit directory relative to the repository root. Absolute paths, `~` and `..` are refused."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25},
+                "dm": DM_PROP,
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Audit Asset References (place vs kit manifest)",
+                            read_only=True, destructive=False, idempotent=True),
+    },
+    {
         "name": "luau_check",
         "description": "Offline local pre-push verifier using available luau-compile and luau-analyze binaries. Reports missing toolchains; does not submit a Studio job. Analysis coverage depends on installed binaries and does not prove runtime correctness.",
         "inputSchema": {
@@ -1655,13 +2083,13 @@ TOOL_SPECS = [
     },
     {
         "name": "drift_and_sync",
-        "description": "Audit or sync a local Luau package folder (e.g. 'nightloop/src') against a live Studio container (e.g. 'ServerScriptService.NightLoop') using exact 53-bit-safe 32-bit FNV-1a hashes. Modes: 'check' (read-only diff report), 'push' (pre-checks syntax/globals, saves rollback snapshot, and replaces package atomically in one Ctrl+Z step busting ModuleScript caches), or 'pull' (exports Studio scripts to disk).",
+        "description": "Audit or sync a local Luau package folder (e.g. 'roblox-kit/modules') against a live Studio container (e.g. 'ServerScriptService.GameSystems') using exact 53-bit-safe 32-bit FNV-1a hashes. Modes: 'check' (read-only diff report), 'push' (pre-checks syntax/globals, saves rollback snapshot, and replaces package atomically in one Ctrl+Z step busting ModuleScript caches), or 'pull' (exports Studio scripts to disk).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "mode": {"type": "string", "enum": ["check", "push", "pull"], "default": "check"},
-                "localDir": {"type": "string", "description": "Local directory path, e.g. 'nightloop/src'."},
-                "studioRoot": {"type": "string", "description": "Studio container path, e.g. 'ServerScriptService.NightLoop'."},
+                "localDir": {"type": "string", "description": "Local directory path, e.g. 'roblox-kit/modules'."},
+                "studioRoot": {"type": "string", "description": "Studio container path, e.g. 'ServerScriptService.GameSystems'."},
                 "skipCheck": {"type": "boolean", "default": False, "description": "Skip local luau_check gate before mode='push'."},
                 "peerId": PEER_PROP,
             },
@@ -1671,7 +2099,7 @@ TOOL_SPECS = [
     },
     {
         "name": "manage_snapshots",
-        "description": "Create, list, inspect, or atomically restore in-memory multi-script snapshots stored on the bridge server before risky edits or refactors.",
+        "description": "Create, list, inspect, or restore multi-script snapshots stored on the bridge server before risky edits or refactors. Restore writes each script to the parent and name captured at snapshot time and returns a per-script report (`results`, `restoredCount`, `failedCount`, `notAttempted`); `stopOnError` (default true) halts at the first failure and `dryRun` resolves every target without writing.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1680,6 +2108,8 @@ TOOL_SPECS = [
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional exact script paths or subtree roots to include; if set, root is ignored."},
                 "label": {"type": "string", "description": "Human-readable name/label for snapshot."},
                 "snapshotId": {"type": "string", "description": "Snapshot ID for 'get' or 'restore'."},
+                "stopOnError": {"type": "boolean", "default": True, "description": "action='restore': stop at the first script that fails to write (default) instead of continuing through the rest of the snapshot."},
+                "dryRun": {"type": "boolean", "default": False, "description": "action='restore': resolve every target parent/name and report what would be written, without touching Studio."},
                 "peerId": PEER_PROP,
             },
             "required": ["action"],
@@ -2068,6 +2498,122 @@ TOOL_SPECS = [
         "annotations": _ann("Screenshot GUI to PNG", read_only=False, destructive=False, idempotent=True),
     },
     {
+        "name": "generate_mesh",
+        "description": (
+            "Generate a deterministic low-poly 3D prop from a seed - rock, crystal, stalagmite, tree, "
+            "bush, mushroom, crate, barrel, column, arch, fence_post or coin - with no uploads, no "
+            "external assets and no internet. mode='file' writes OBJ + MTL + metadata + a preview PNG "
+            "under bridge_state/meshes/ and needs no peer; mode='studio'/'auto' builds real MeshParts "
+            "in one undo step via AssetService:CreateEditableMesh + CreateMeshPartAsync inside Studio "
+            "and reports 'editable_mesh_unavailable' honestly if that Studio build lacks the API "
+            "(the OBJ is still returned). Same kind/seed/detail/size always produces the same "
+            "geometry, quoted as geometryHash. No UVs or textures: one material and colour per part."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": list(meshgen.KINDS), "description": "Which prop to generate."},
+                "seed": {"type": "integer", "default": 1, "minimum": 0, "maximum": 2147483647,
+                         "description": "Deterministic variation seed; same seed = same mesh."},
+                "size": {"type": "number", "default": 4.0, "minimum": 0.5, "maximum": 64.0,
+                         "description": "Longest dimension in studs."},
+                "detail": {"type": "string", "enum": list(meshgen.DETAILS), "default": "medium",
+                           "description": "low/medium/high tessellation."},
+                "mode": {"type": "string", "enum": list(meshgen.MODES), "default": "auto",
+                         "description": "auto = Studio when a writable peer exists, else file; studio = require a peer; file = never touch Studio."},
+                "parent": {"type": "string", "default": "Workspace.ArenaMeshes",
+                           "description": "Studio parent path; missing folders are created."},
+                "name": {"type": "string", "description": "Model name; defaults to <Kind>_<seed>."},
+                "position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+                             "default": [0, 0, 0], "description": "World position in studs."},
+                "rotationY": {"type": "number", "default": 0, "description": "Yaw in degrees."},
+                "material": {"type": "string", "description": "Override the material (single-group kinds only)."},
+                "color": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3,
+                          "description": "Override the colour as [r, g, b] 0-255 (single-group kinds only)."},
+                "collisionFidelity": {"type": "string", "enum": list(meshgen.COLLISION_FIDELITIES), "default": "Default"},
+                "renderFidelity": {"type": "string", "enum": list(meshgen.RENDER_FIDELITIES), "default": "Automatic"},
+                "anchored": {"type": "boolean", "default": True},
+                "canCollide": {"type": "boolean", "default": True},
+                "castShadow": {"type": "boolean", "default": True},
+                "replaceExisting": {"type": "boolean", "default": True,
+                                    "description": "Delete a previous model of the same name under parent first."},
+                "saveFiles": {"type": "boolean", "default": True,
+                              "description": "Write OBJ/MTL/metadata (and the preview PNG) under bridge_state/meshes/."},
+                "preview": {"type": "boolean", "default": True, "description": "Render an inline preview PNG."},
+                "width": {"type": "integer", "default": 512, "minimum": 160, "maximum": 1280},
+                "height": {"type": "integer", "default": 384, "minimum": 120, "maximum": 960},
+                "peerId": PEER_PROP,
+            },
+            "required": ["kind"],
+        },
+        "annotations": _ann("Generate a Procedural Prop Mesh", read_only=False, destructive=False, idempotent=True),
+    },
+    {
+        "name": "image_to_mesh",
+        "description": (
+            "Rebuild a single image as a solid, rigged Roblox mesh, offline and deterministically. "
+            "The image is masked (alpha, background key or luma), trimmed, symmetrised and reduced to "
+            "an occupancy grid; `shape` then reconstructs it: limbs (medial-axis tubes, the default "
+            "for upright figures), inflate/relief (puffed silhouette), loft/lathe (body of revolution) "
+            "or extrude (flat prism). `rig='auto'` gives an upright silhouette an 18-bone skinned "
+            "humanoid skeleton with at most three inverse-distance influences per vertex; wide "
+            "silhouettes stay static. mode='file' writes OBJ + MTL + the mask PNG + a preview + a "
+            "manifest under bridge_state/meshes/ and needs no peer; mode='studio'/'auto' builds a "
+            "MeshPart, its Bone instances and skin weights in one undoable execute_luau job and "
+            "reports 'editable_mesh_unavailable' honestly when that Studio build lacks the API. "
+            "This is silhouette reconstruction, not a neural image-to-3D model: expect a blocky "
+            "likeness, not a Tripo-quality asset. No UVs or textures in this stage - one material "
+            "and the image's average colour; the manifest records the palette for a later pass."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "filePath": {"type": "string", "description": "Image on this host (png/jpg/bmp/gif/webp/tga)."},
+                "base64Data": {"type": "string", "description": "Base64 (or data: URL) image bytes."},
+                "imageUrl": {"type": "string", "description": "Public http(s) image URL."},
+                "repoAsset": {"type": "string", "description": "Path under assets/images/ in the kit."},
+                "proceduralPreset": {"type": "string", "description": "Generate the source image from a kit preset instead of uploading one."},
+                "shape": {"type": "string", "enum": list(imagemesh.SHAPES), "default": "auto",
+                          "description": "auto picks limbs for upright figures and inflate otherwise."},
+                "rig": {"type": "string", "enum": list(imagemesh.RIGS), "default": "auto",
+                        "description": "auto = humanoid for upright figures, static otherwise."},
+                "mask": {"type": "string", "enum": list(imagemesh.MASKS), "default": "auto",
+                         "description": "auto = alpha when the image has transparency, else background key."},
+                "threshold": {"type": "number", "default": 0.5, "minimum": 0, "maximum": 1},
+                "tolerance": {"type": "number", "default": 0.12, "minimum": 0, "maximum": 1,
+                              "description": "Background-key colour tolerance."},
+                "height": {"type": "number", "default": 6.0, "minimum": 1, "maximum": 64,
+                           "description": "Longest dimension in studs."},
+                "depth": {"type": "number", "default": 0.6, "minimum": 0.05, "maximum": 2.0,
+                          "description": "Depth as a ratio of the silhouette's median width."},
+                "detail": {"type": "string", "enum": list(imagemesh.DETAILS), "default": "medium"},
+                "maxCells": {"type": "integer", "default": 40, "minimum": 8, "maximum": imagemesh.MAX_CELLS,
+                             "description": "Silhouette grid resolution; higher keeps fingers and props sharper."},
+                "smooth": {"type": "integer", "default": 2, "minimum": 0, "maximum": 3},
+                "mode": {"type": "string", "enum": list(meshgen.MODES), "default": "auto",
+                         "description": "auto = Studio when a writable peer exists, else file; studio = require a peer; file = never touch Studio."},
+                "parent": {"type": "string", "default": "Workspace.ArenaMeshes"},
+                "name": {"type": "string", "description": "Model name; defaults to ImageMesh_<image stem>."},
+                "position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+                             "default": [0, 0, 0]},
+                "rotationY": {"type": "number", "default": 0},
+                "collisionFidelity": {"type": "string", "enum": list(meshgen.COLLISION_FIDELITIES), "default": "Default"},
+                "renderFidelity": {"type": "string", "enum": list(meshgen.RENDER_FIDELITIES), "default": "Automatic"},
+                "anchored": {"type": "boolean", "default": True},
+                "canCollide": {"type": "boolean", "default": True},
+                "castShadow": {"type": "boolean", "default": True},
+                "replaceExisting": {"type": "boolean", "default": True},
+                "saveFiles": {"type": "boolean", "default": True},
+                "width": {"type": "integer", "default": 512, "minimum": 64, "maximum": 1280,
+                          "description": "Preview width in pixels."},
+                "heightPixels": {"type": "integer", "default": 512, "minimum": 64, "maximum": 1280,
+                                 "description": "Preview height in pixels."},
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Rebuild an Image as a Rigged Mesh", read_only=False, destructive=False, idempotent=True),
+    },
+    {
         "name": "mesh_capabilities",
         "description": "Probe runtime MeshPart and EditableMesh API availability in the connected Studio peer. Reports Studio version, API presence, an in-memory creation attempt, and the raw result; it never assumes EditableMesh support from a version number alone.",
         "inputSchema": {"type": "object", "properties": {"peerId": PEER_PROP}},
@@ -2245,12 +2791,82 @@ TOOL_SPECS = [
         "annotations": _ann("Multi-Agent Coordination Bus", read_only=False, destructive=False, idempotent=False),
     },
     {
+        "name": "workflow_board",
+        "description": (
+            "The workflow canvas as data, plus the operator controls behind it. `board` returns one snapshot of "
+            "agents, tasks, lanes (queued/active/blocked/review/done), assignment and dependency edges and KPIs; "
+            "`scorecard` adds per-agent throughput and cycle time. Writes are the push/pull loop: `push_task` "
+            "puts work on the board (optionally assigned, optionally with a directive), `push_directive` sends an "
+            "operator instruction to one agent or everyone, `claim` gives an unclaimed task to an agent, `assign` "
+            "moves it, `pull_result` takes a finished task's result and artifacts off the board, and `review` "
+            "approves it or sends it back with changes requested. Read actions: board, scorecard. Everything "
+            "else needs a write-scoped token and is refused under the read-only Inspector."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["board", "scorecard", "push_task", "push_directive", "pull_result",
+                             "claim", "assign", "review"],
+                    "default": "board",
+                },
+                "taskId": {"type": "string", "description": "Target task for claim/assign/pull_result/review."},
+                "agentId": {"type": "string", "description": "Agent id or name for push_task/assign/claim/push_directive."},
+                "title": {"type": "string", "description": "push_task: short task title."},
+                "detail": {"type": "string", "description": "push_task: what done looks like."},
+                "priority": {"type": "string", "enum": ["low", "normal", "high", "critical"], "description": "push_task priority (or directive priority)."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "push_task tags."},
+                "dependsOn": {"type": "array", "items": {"type": "string"}, "description": "push_task: task ids that must finish first."},
+                "estimateMinutes": {"type": "integer", "description": "push_task: rough size."},
+                "directive": {"type": "string", "description": "push_task: optional operator message sent with the task."},
+                "pinDirective": {"type": "boolean", "description": "push_task: pin the directive so agents keep seeing it."},
+                "message": {"type": "string", "description": "push_directive text."},
+                "pin": {"type": "boolean", "description": "push_directive: pin it."},
+                "decision": {"type": "string", "enum": ["approved", "changes_requested"], "description": "review verdict; changes_requested reopens the task as todo."},
+                "note": {"type": "string", "description": "review note recorded with the verdict."},
+                "leaseSeconds": {"type": "integer", "description": "claim: lease length in seconds."},
+                "actor": {"type": "string", "description": "Who is acting; recorded in the task history (default operator)."},
+                "lane": {"type": "string", "enum": ["queued", "active", "blocked", "review", "done"], "description": "board: only this lane."},
+                "status": {"type": "string", "description": "board: filter by raw task status."},
+                "includeDone": {"type": "boolean", "description": "board: include finished tasks (default true)."},
+                "limit": {"type": "integer", "description": "board: max tasks (default 200)."},
+            },
+        },
+        "annotations": _ann("Workflow Canvas: board, push, pull", read_only=False, destructive=False, idempotent=False),
+    },
+    {
+        "name": "workflow_brief",
+        "description": (
+            "Render the workflow board as one document a human can paste into a handoff note: agents, what is in "
+            "flight, what is queued or blocked, what needs review, pulled results and a per-agent scorecard. "
+            "`format` picks markdown (default), plain text or a self-contained HTML page. `write=true` saves it "
+            "under `bridge_state/reports/` (path-confined) and returns the file path. This tool only reads the "
+            "board unless it is asked to write that report file."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "format": {"type": "string", "enum": ["markdown", "text", "html"], "default": "markdown"},
+                "title": {"type": "string", "description": "Heading for the brief."},
+                "includeDone": {"type": "boolean", "description": "Include finished tasks (default true)."},
+                "limit": {"type": "integer", "description": "Max tasks to consider (default 300)."},
+                "write": {"type": "boolean", "description": "Save the brief under bridge_state/reports/."},
+                "path": {"type": "string", "description": "File name for the saved brief (directory is fixed)."},
+            },
+        },
+        "annotations": _ann("Workflow Canvas: standup brief", read_only=False, destructive=False, idempotent=True),
+    },
+    {
         "name": "bridge_ops",
         "description": (
             "Operate and observe the bridge itself: consolidated ops report (peers, queue, tunnel, bus, audit), "
             "Prometheus-style metrics, tamper-evident audit log verification, live event feed, and supervised "
-            "public-tunnel control (start/stop/restart). Read actions: status, metrics, audit, audit_verify, events, "
-            "tunnel, confirmations, subscriptions. Control: tunnel_start, tunnel_stop, tunnel_restart, queue_pause, "
+            "public-tunnel control (start/stop/restart). Read actions: status, metrics, policy (the effective "
+            "security posture: auth mode, gate mode, gated tool set, token roles, bind address, tunnel, body cap, "
+            "CORS allowlist, plus a computed risk list), audit, audit_verify, events, tunnel, confirmations, "
+            "subscriptions, tunnel_history (URL rotation history + latency stats). Control: tunnel_start, tunnel_stop, "
+            "tunnel_restart, queue_pause, "
             "queue_resume, queue_clear, sweep, reap, confirm_approve, confirm_deny. queue_pause stops handing jobs "
             "to Studio without dropping them. `confirmations` lists the pending human-approval requests of *this* "
             "MCP connection (the process answering the call). confirm_approve/confirm_deny answer one — but never "
@@ -2262,8 +2878,8 @@ TOOL_SPECS = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "metrics", "audit", "audit_verify", "events", "tunnel", "tunnel_probe",
-                             "tunnel_start", "tunnel_stop", "tunnel_restart", "queue_pause", "queue_resume",
+                    "enum": ["status", "metrics", "policy", "audit", "audit_verify", "events", "tunnel",
+                             "tunnel_probe", "tunnel_history", "tunnel_start", "tunnel_stop", "tunnel_restart", "queue_pause", "queue_resume",
                              "queue_clear", "sweep", "reap",
                              "confirmations", "confirm_approve", "confirm_deny", "subscriptions"],
                     "default": "status",
@@ -2442,6 +3058,44 @@ TOOL_SPECS = [
             },
         },
         "annotations": _ann("Drive Studio's Device Simulator", read_only=False, destructive=False, idempotent=False),
+    },
+    {
+        "name": "run_testez_suite",
+        "description": (
+            "Run a local `tests/` directory — the `*.spec.lua` layout `roblox-kit/systems/CONVENTIONS.md` "
+            "defines — inside Studio, and get per-spec results back. Installs one ModuleScript per spec plus a "
+            "runner into a scratch container (`ServerStorage.ArenaTestSuites` by default), runs it through "
+            "`run_studio_tests` (StudioTestService, so the session is reported and its runner torn down by that "
+            "machinery), then deletes the container: the place is left as it was found unless `keepContainer`. "
+            "The runner uses the place's own TestEZ when it can find one (`testezPath`, else a `TestEZ` "
+            "ModuleScript under ReplicatedStorage/ServerStorage) and otherwise a bundled shim covering the "
+            "subset the kit's specs use; the report's `runner` field always says which one ran, because a green "
+            "run under the shim is not a green run under TestEZ. This is the tool that finally executes the "
+            "specs the kit ships — it writes into the place, so it is confirmation-gated."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["testsDir"],
+            "properties": {
+                "testsDir": {
+                    "type": "string",
+                    "description": "Directory of `*.spec.lua` relative to the repository root, e.g. `roblox-kit/systems/liveops/leaderboard/tests`. Absolute paths, `~` and `..` are refused.",
+                },
+                "container": {
+                    "type": "string",
+                    "description": "Dot-separated path of the scratch Folder to install into (default `ServerStorage.ArenaTestSuites`). Deleted again afterwards.",
+                },
+                "testezPath": {"type": "string", "description": "Optional path to a TestEZ ModuleScript in the place."},
+                "maxSpecs": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "mode": {"type": "string", "enum": ["run", "play", "multiplayer"], "default": "run"},
+                "timeoutSec": {"type": "number", "minimum": 5, "maximum": 900, "default": 120},
+                "keepContainer": {"type": "boolean", "default": False, "description": "Leave the installed specs in the place for follow-up `execute_luau`."},
+                "collectClientLogs": {"type": "boolean", "default": False},
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Run TestEZ Suite (installs a scratch container)",
+                            read_only=False, destructive=False, idempotent=True),
     },
     {
         "name": "run_studio_tests",
@@ -2632,9 +3286,9 @@ TOOL_SPECS = [
     {
         "name": "manage_plugin_and_playtest",
         "description": (
-            "Inspect Studio plugin version compatibility (`v6.0.0` vs older `v4.0.0`/`v4.1.0` peers), query live "
+            "Inspect Studio plugin version compatibility (`v6.5.0` vs older `v6.1.0`/`v6.0.0`/`v4.1.0` peers), query live "
             "in-Studio `ArenaBridge` plugin telemetry (`plugin_info`: jobs processed, DockWidget dashboard status, "
-            "capabilities), install/update `ArenaBridge.lua` v6.0.0 into local Studio Plugins, or run "
+            "capabilities), install/update `ArenaBridge.lua` v6.5.0 into local Studio Plugins, or run "
             "`force_stop_playtest` / `evict_stale_peers` to cleanly close stuck playtests and purge ghost runtime peers."
         ),
         "inputSchema": {
@@ -3029,6 +3683,88 @@ TOOL_SPECS = [
         },
         "annotations": _ann("Export Roblox ScreenGui Hierarchy to Web HTML/Tailwind", read_only=True, destructive=False, idempotent=True),
     },
+    # --- Group W: Web access (executed on the bridge host, never in Studio) ---
+    {
+        "name": "web_fetch",
+        "description": (
+            "Fetch a public http(s) URL from the *bridge host* and return readable text, Markdown, raw HTML "
+            "or parsed JSON — for docs, API references, catalog pages and changelogs an agent needs but "
+            "cannot reach from its own sandbox. Refuses loopback, private, link-local and cloud-metadata "
+            "hosts, re-validates every redirect hop, caps body size and time, and needs no Studio peer. "
+            "GET/HEAD are enabled by default; POST/PUT/PATCH/DELETE require the operator to set "
+            "BRIDGE_WEB=write (or run server.py --web write)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Absolute http(s) URL to fetch."},
+                "format": {
+                    "type": "string",
+                    "enum": ["text", "markdown", "html", "json"],
+                    "default": "text",
+                    "description": "text/markdown extract readable content, html returns the raw markup, json parses the body.",
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+                    "default": "GET",
+                    "description": "HTTP method. Anything beyond GET/HEAD is refused unless the bridge runs with BRIDGE_WEB=write.",
+                },
+                "body": {"type": "string", "description": "Request body for POST/PUT/PATCH/DELETE (write mode only)."},
+                "headers": {
+                    "type": "object",
+                    "description": "Extra request headers. Only Accept, Accept-Language, Cache-Control, Content-Type, If-None-Match, If-Modified-Since, Range and User-Agent are allowed.",
+                },
+                "maxBytes": {"type": "integer", "description": "Body cap for this call, clamped to the bridge's configured maximum."},
+                "timeoutSeconds": {"type": "number", "description": "Timeout for this call, clamped to the bridge's configured maximum."},
+            },
+            "required": ["url"],
+        },
+        "annotations": _ann("Fetch a Public URL (text/Markdown/HTML/JSON)", read_only=False, destructive=False, idempotent=True),
+    },
+    {
+        "name": "web_search",
+        "description": (
+            "Search the web from the bridge host and return titles, URLs and snippets. Uses a keyed provider "
+            "when one is configured (BRAVE_SEARCH_API_KEY, TAVILY_API_KEY or SERPAPI_API_KEY) and otherwise "
+            "DuckDuckGo's HTML endpoint, which is best-effort and may rate-limit. Read-only and peer-free."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search terms."},
+                "limit": {"type": "integer", "default": 5, "minimum": 1, "maximum": 20},
+                "provider": {
+                    "type": "string",
+                    "enum": ["auto", "brave", "tavily", "serpapi", "duckduckgo"],
+                    "default": "auto",
+                    "description": "auto prefers a configured key and falls back to DuckDuckGo.",
+                },
+            },
+            "required": ["query"],
+        },
+        "annotations": _ann("Search the Web", read_only=True, destructive=False, idempotent=True),
+    },
+    {
+        "name": "web_download",
+        "description": (
+            "Download a public URL to the bridge's state directory (bridge_state/web_downloads/) and return "
+            "the saved path, byte count and SHA-256, ready for import_image / import_audio / import_rbxmx. "
+            "Requires BRIDGE_WEB=write, applies the same SSRF and redirect rules as web_fetch, and caps the "
+            "file at 16 MiB."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Absolute http(s) URL to download."},
+                "filename": {"type": "string", "description": "Optional file name (sanitised; an extension is inferred from the content type)."},
+                "maxBytes": {"type": "integer", "description": "Per-call cap, up to 16 MiB."},
+                "overwrite": {"type": "boolean", "default": False, "description": "Overwrite an existing file instead of saving with a numeric suffix."},
+            },
+            "required": ["url"],
+        },
+        "annotations": _ann("Download a Public File into bridge_state/", read_only=False, destructive=False, idempotent=False),
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOL_SPECS}
@@ -3039,10 +3775,25 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     "open_script_in_editor", "audit_ui_layout", "capture_viewport", "render_offline", "screenshot_gui",
     "self_test", "agent_bus", "manage_device_simulator", "audit_3d_scene", "bridge_ops",
     "find_and_replace_scripts", "open_cloud_action",
+    # The workflow board is a reader for board/scorecard/brief and a writer for
+    # push/pull/claim/assign/review; classification is per action (workflow_core).
+    "workflow_board", "workflow_brief",
     "generate_dungeon_layout", "build_gameplay_mechanic", "configure_atmosphere_fx", "synthesize_sound_effect",
     "manage_plugin_and_playtest", "build_cutscene_sequence", "generate_ui_theme_pack",
     "import_ui_from_web", "build_vfx_emitter", "de_slop_audit", "spawn_kit_mesh", "operator_chat",
+    # A web fetch is a reader with GET/HEAD and a writer with everything else, so a
+    # read-only Inspector token may use the default method only.
+    "web_fetch",
     "kitbash_mesh_prop", "build_combat_hitbox", "configure_camera_rig", "generate_sfx_soundbank",
+    # `generate_mesh`/`image_to_mesh` write a MeshPart in studio mode and only files in file mode.
+    "generate_mesh", "image_to_mesh",
+    # v6.1.0 (P5-M1) deliberately adds none of the three new tools. This set exists for
+    # tools that are annotated as writers but have genuinely read-only *modes*, which a
+    # read-only Inspector token may therefore use. `audit_kit_integrity` and
+    # `audit_asset_references` are annotated `readOnlyHint: true` and so are already visible
+    # without being listed here; `run_testez_suite` has no read-only mode at all - every
+    # invocation installs a container of ModuleScripts into the place - so listing it would
+    # hand a read-only token a write.
 ))
 
 
@@ -3072,6 +3823,10 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "agent_bus":
         return is_bus_action_read_only(args)
+    if name == "workflow_board":
+        return workflow_core.is_read_only(args)
+    if name == "workflow_brief":
+        return workflow_core.is_read_only(dict(args or {}, action="brief"))
     if name == "self_test":
         return args.get("includeStudioSmoke", True) is False
     if name == "open_script_in_editor":
@@ -3100,6 +3855,11 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "manage_snapshots" and args.get("action", "list") in ("list", "get", "diff"):
         return True
+    # v6.1.0 (P1-B2): a dry-run restore resolves every target and reports what it
+    # *would* write, so it reads Studio and changes nothing — same rule as
+    # `find_and_replace_scripts(dryRun=True)` above.
+    if name == "manage_snapshots" and args.get("action") == "restore" and args.get("dryRun") is True:
+        return True
     if name == "audit_3d_scene" and not args.get("autoFixUnanchored") and not args.get("snapFloating"):
         return True
     if name == "open_cloud_action" and args.get("action") in ("datastore_list", "datastore_get"):
@@ -3107,8 +3867,8 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
     if name == "manage_device_simulator" and args.get("action", "status") in ("status", "list"):
         return True
     if name == "bridge_ops" and args.get("action", "status") in (
-        "status", "metrics", "audit", "audit_verify", "events", "tunnel", "tunnel_probe",
-        "subscriptions", "confirmations",
+        "status", "metrics", "audit", "audit_verify", "events", "tunnel", "tunnel_probe", "tunnel_history",
+        "subscriptions", "confirmations", "policy",
     ):
         return True
     if name == "generate_dungeon_layout" and not args.get("buildInStudio"):
@@ -3127,9 +3887,13 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "import_ui_from_web" and not args.get("installInStudio"):
         return True
+    if name == "web_fetch":
+        return (args.get("method") or "GET").upper() in ("GET", "HEAD")
     if name == "build_vfx_emitter" and not args.get("buildInStudio"):
         return True
     if name == "de_slop_audit" and not args.get("autoFix"):
+        return True
+    if name in ("generate_mesh", "image_to_mesh") and str(args.get("mode") or "auto").strip().lower() == "file":
         return True
     if name == "spawn_kit_mesh" and not args.get("spawnInStudio"):
         return True
@@ -3412,6 +4176,24 @@ def diagnose_connection_helper(client):
     return report
 
 
+def _snapshot_target(entry: dict) -> tuple:
+    """`(parent_path, instance_name, used_legacy_split)` for one snapshot entry.
+
+    v6.1.0 (P1-B2): snapshots taken by a 6.1.0 peer carry `parent` and `name`
+    exactly as the peer reported them, which is the only unambiguous source —
+    `path` is a dot-joined full name, so splitting it puts any script whose *own*
+    name contains a dot ("A.B", "Part 1.5", "UI.Shell") under an invented parent
+    and writes it under a truncated name. Snapshots from before 6.1.0 (and peers
+    older than 6.1.0) only have `path`, so the split survives as a fallback and is
+    flagged to the caller as `legacySplit`.
+    """
+    path = str(entry.get("path") or "")
+    parts = path.split(".")
+    name = entry.get("name") or (parts[-1] if parts else "")
+    parent = entry.get("parent") or (".".join(parts[:-1]) or "ServerScriptService")
+    return parent, name, not (entry.get("name") and entry.get("parent"))
+
+
 def create_snapshot_helper(client: BridgeClient, root: str = "game", label: str = None, peer_id: str = None, paths_filter: list = None) -> dict:
     hashes_job = _unwrap_job(client.submit_job("hash_scripts", {"root": root}, wait=45.0, peer_id=peer_id))
     selected_roots = [str(p).strip(".") for p in (paths_filter or []) if str(p).strip(".")]
@@ -3428,13 +4210,24 @@ def create_snapshot_helper(client: BridgeClient, root: str = "game", label: str 
         )
         for item in res.get("scripts", []):
             if "error" not in item:
-                scripts_data.append({
+                entry = {
                     "path": item["path"],
                     "className": item.get("className", "ModuleScript"),
                     "hash": item.get("hash") or fnv1a_hex(item.get("source", "")),
                     "bytes": item.get("bytes", len(item.get("source", ""))),
                     "source": item.get("source", ""),
-                })
+                }
+                # v6.1.0 (P1-B2): record the instance's own name and its parent
+                # path *as the peer reported them*. `path` is a dot-joined full
+                # name, so splitting it on restore invents a parent for any
+                # script whose name contains a dot ("A.B", "Part 1.5", "UI.Shell")
+                # and silently writes the source somewhere else. Peers older than
+                # 6.1.0 do not send these, and restore falls back to the split.
+                if item.get("name"):
+                    entry["name"] = item["name"]
+                if item.get("parent"):
+                    entry["parent"] = item["parent"]
+                scripts_data.append(entry)
     return client.snapshots_action("save", {
         "root": root,
         "label": label or f"snapshot:{root}",
@@ -3461,6 +4254,17 @@ def wait_for_helper(client: BridgeClient, args: dict, peer_id: str = None) -> di
             return {"ok": True, "condition": condition, "peer": found, "elapsedSec": round(float(args.get("timeout", 60)) - max(0, deadline - time.monotonic()), 2), "warnings": []}
         time.sleep(0.2)
     return {"ok": False, "reason": "timeout", "condition": condition, "peer": dm, "warnings": []}
+
+
+#: Tools whose end-to-end evidence lives in a sibling suite rather than the Studio
+#: mock: the web trio needs a network stub, and the two mesh pipelines run entirely
+#: offline. A tool listed here is only credited when the named suite exists, names the
+#: tool, and passes on its own — never by declaration alone.
+SELF_TEST_DELEGATE_SUITES = {
+    "test_webtools.py": ("web_fetch", "web_search", "web_download"),
+    "test_meshgen.py": ("generate_mesh",),
+    "test_imagemesh.py": ("image_to_mesh",),
+}
 
 
 def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 180) -> dict:
@@ -3517,7 +4321,38 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
         status = "pass" if suite_ok and covered and metric.get("status") == "pass" else "fail"
         tool_matrix.append({"tool": tool_name, "status": status, "calls": metric.get("calls", 0), "durationSec": metric.get("durationSec", 0.0), "testedBy": "isolated_mock_regression_suite" if covered else "missing_or_unmeasured_end_to_end_fixture"})
     missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
-    tests = [suite, {"name": "studio_scratch_write_read_delete", **smoke}]
+
+    delegate_runs = {}
+    for suite_name, tools in SELF_TEST_DELEGATE_SUITES.items():
+        pending = [tool for tool in tools if tool in missing]
+        if not pending:
+            continue
+        suite_path = test_file.parent / suite_name
+        if not suite_path.is_file():
+            continue
+        suite_text = suite_path.read_text(encoding="utf-8")
+        if any(tool not in suite_text for tool in pending):
+            continue
+        if suite_name not in delegate_runs:
+            try:
+                delegate = subprocess.run(
+                    [sys.executable, "-B", "-m", "unittest", suite_path.stem],
+                    cwd=str(suite_path.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=max(30, min(int(timeout), 600)))
+                delegate_runs[suite_name] = delegate.returncode == 0
+            except Exception:  # noqa: BLE001 - a broken delegate is a failed check, not a crash
+                delegate_runs[suite_name] = False
+        if not delegate_runs[suite_name]:
+            continue
+        for row in tool_matrix:
+            if row["tool"] in pending:
+                row["status"] = "pass"
+                row["testedBy"] = suite_name
+                # One exercised pass, evidenced by that suite: the matrix's
+                # `calls > 0` contract stays meaningful without pretending this
+                # process made the call.
+                row["calls"] = 1
+    missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
     passed = suite_ok and not missing and smoke["status"] != "fail"
     table = ["CHECK | STATUS | DETAIL", f"mock regression suite | {suite['status']} | {suite.get('summary', suite.get('error',''))}", f"Studio scratch cycle | {smoke['status']} | {smoke.get('reason', smoke.get('path', smoke.get('error','')))}", f"registered MCP tools | {'pass' if not missing else 'fail'} | {len(TOOL_SPECS)} tested; missing: {', '.join(missing) or 'none'}"]
     return {"ok": passed, "warnings": [] if smoke["status"] == "pass" else [f"Studio smoke {smoke['status']}: {smoke.get('reason', '')}"], "durationSec": round(time.monotonic() - started, 2), "suite": suite, "studioSmoke": smoke, "toolMatrix": tool_matrix, "humanTable": chr(10).join(table)}
@@ -3530,6 +4365,12 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     # Bridge-level tools never depend on a Studio peer.
     if name == "agent_bus":
         return client.bus_action(args)
+    if name == "workflow_board":
+        return client.workflow_action(args)
+    if name == "workflow_brief":
+        payload = dict(args or {})
+        payload["action"] = "brief"
+        return client.workflow_action(payload)
     if name == "bridge_ops":
         return client.ops_action(args)
 
@@ -3540,6 +4381,13 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         # This tool is advertised as offline/read-only. Never submit a
         # run_luau job as a fallback, even if a Studio peer is available.
         return run_luau_check(code=args.get("code"), path=args.get("path"))
+
+    if name in ("web_fetch", "web_search", "web_download"):
+        # Executed here, on the bridge host: the agent's own egress is irrelevant,
+        # and webtools owns every SSRF, size, redirect and method decision.
+        import webtools  # noqa: PLC0415 - keeps the import off the Studio hot path
+
+        return webtools.handle(name, args)
 
     if name == "diagnose_connection":
         return diagnose_connection_helper(client)
@@ -4155,7 +5003,10 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         return drift_and_sync_tree(
             client=client,
             mode=args["mode"],
-            local_dir=Path(args["localDir"]).expanduser(),
+            # v6.1.0 (P0-S4): `pull` mode *writes* every Studio script into this
+            # directory, so an unvalidated `localDir` was an arbitrary file-write
+            # primitive (`localDir:"~/.ssh"`). Import roots only.
+            local_dir=safe_import_path(args["localDir"], must_exist=True),
             studio_root=args["studioRoot"].replace("/", "."),
             skip_check=args.get("skipCheck", False),
             peer_id=peer_id,
@@ -4193,20 +5044,87 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
                 raise ValueError("snapshotId is required when action='restore'")
             snap = client.snapshots_action("get", {"id": args["snapshotId"]})
             scripts = snap.get("scripts", [])
+            # v6.1.0 (P1-B2): one job per script, but each outcome is collected
+            # instead of assumed. `stopOnError` defaults to true so a dead peer or
+            # a missing parent stops the run after the first failure rather than
+            # grinding through 200 x 30 s timeouts and leaving the place
+            # half-restored with no record of which half. (`batch_write` is not
+            # used here on purpose: it is all-or-nothing in the mock peer and
+            # aborts mid-chunk in the plugin, so it cannot produce a per-script
+            # report.) `dryRun` resolves every target and reports what *would* be
+            # written without touching Studio.
+            stop_on_error = bool(args.get("stopOnError", True))
+            dry_run = bool(args.get("dryRun", False))
+            results = []
             restored = []
+            failed = []
+            legacy_splits = []
+            attempted = 0
             for entry in scripts:
-                parts = entry["path"].split(".")
-                sname = parts[-1]
-                parent_path = ".".join(parts[:-1]) or "ServerScriptService"
-                _unwrap_job(client.submit_job("write_script", {
-                    "parent": parent_path,
-                    "name": sname,
-                    "className": entry.get("className", "ModuleScript"),
-                    "source": entry["source"],
-                    "replaceInstance": True,
-                }, wait=30.0, dm="edit", peer_id=peer_id))
-                restored.append(entry["path"])
-            return {"restoredSnapshot": args["snapshotId"], "restoredCount": len(restored), "paths": restored}
+                parent_path, sname, legacy = _snapshot_target(entry)
+                path = entry.get("path") or f"{parent_path}.{sname}"
+                if legacy:
+                    legacy_splits.append(path)
+                attempted += 1
+                row = {"path": path, "parent": parent_path, "name": sname,
+                       "legacySplit": legacy}
+                if dry_run:
+                    row.update({"ok": True, "dryRun": True,
+                                "bytes": len((entry.get("source") or "").encode("utf-8")),
+                                "className": entry.get("className", "ModuleScript")})
+                    results.append(row)
+                    restored.append(path)
+                    continue
+                try:
+                    _unwrap_job(client.submit_job("write_script", {
+                        "parent": parent_path,
+                        "name": sname,
+                        "className": entry.get("className", "ModuleScript"),
+                        "source": entry.get("source", ""),
+                        "replaceInstance": True,
+                    }, wait=30.0, dm="edit", peer_id=peer_id))
+                except Exception as exc:  # noqa: BLE001 - one bad script must not lose the report
+                    row.update({"ok": False, "error": str(exc) or type(exc).__name__})
+                    results.append(row)
+                    failed.append(path)
+                    if stop_on_error:
+                        break
+                else:
+                    row["ok"] = True
+                    results.append(row)
+                    restored.append(path)
+            not_attempted = [
+                (e.get("path") or "") for e in scripts[attempted:]
+            ] if attempted < len(scripts) else []
+            warnings = []
+            if legacy_splits:
+                warnings.append(
+                    f"{len(legacy_splits)} snapshot entr{'y' if len(legacy_splits) == 1 else 'ies'} "
+                    "predate 6.1.0 and carry no parent/name, so the dotted path was "
+                    "split to locate them; a script whose name contains a dot may "
+                    "land in the wrong parent. Re-snapshot with a 6.1.0 peer to fix."
+                )
+            if not_attempted:
+                warnings.append(
+                    f"stopped after the first failure (stopOnError=true): "
+                    f"{len(not_attempted)} script(s) were not attempted"
+                )
+            if dry_run:
+                warnings.append("dryRun=true: nothing was written to Studio")
+            return {
+                "ok": not failed,
+                "restoredSnapshot": args["snapshotId"],
+                "restoredCount": len(restored),
+                "failedCount": len(failed),
+                "notAttemptedCount": len(not_attempted),
+                "dryRun": dry_run,
+                "stopOnError": stop_on_error,
+                "paths": restored,
+                "failed": failed,
+                "notAttempted": not_attempted,
+                "results": results,
+                "warnings": warnings,
+            }
 
     if name == "search_tools":
         return search_tools_helper(args.get("query", ""), args.get("readOnlyOnly", False),
@@ -4255,6 +5173,15 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
             limit=int(args.get("limit", 40)),
         )
 
+    if name == "audit_kit_integrity":
+        return audit_kit_integrity_helper(args)
+
+    if name == "audit_asset_references":
+        return audit_asset_references_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "run_testez_suite":
+        return run_testez_suite_helper(client=client, args=args, peer_id=peer_id)
+
     if name == "install_template":
         return install_template_helper(
             client=client,
@@ -4292,6 +5219,11 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     if name == "perf_audit":
         return perf_audit_helper(client=client, args=args, peer_id=peer_id)
 
+    if name == "generate_mesh":
+        return generate_mesh_helper(client=client, args=args, peer_id=peer_id)
+    if name == "image_to_mesh":
+        from image_to_mesh_tool import image_to_mesh_helper
+        return image_to_mesh_helper(client=client, args=args, peer_id=peer_id)
     if name == "mesh_capabilities":
         return _unwrap_job(client.submit_job("mesh_capabilities", {}, wait=25.0, dm="edit", peer_id=peer_id))
 
@@ -4619,6 +5551,31 @@ RESOURCES = [
         "mimeType": "text/markdown",
     },
     {
+        "uri": "mcp://kit/integrity",
+        "name": "Kit Integrity Report",
+        "title": "Kit Integrity Report",
+        "description": (
+            "The repository kit cross-checked against itself: assets/registry.json, the files on disk, "
+            "assets/asset-lock.json and modules/Assets.lua, plus the generated manifest. Same report the "
+            "`audit_kit_integrity` tool returns and CI asserts against, cached ~30 s (the payload reports "
+            "cacheAgeSeconds, so a cached answer never pretends to be fresh). Read-only, needs no Studio peer."
+        ),
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "mcp://bridge/policy",
+        "name": "Effective Bridge Security Posture",
+        "title": "Effective Bridge Security Posture",
+        "description": (
+            "What is actually in force on this bridge, not what was requested: auth mode, confirmation-gate "
+            "mode and the tool set it covers, token population by role (never token values), bound address, "
+            "tunnel state, request body cap and CORS allowlist — plus a computed `risks` list and one "
+            "`exposed` boolean. Read this before publishing a bridge. Emitted by the same function the "
+            "dashboard's policy panel and GET /api/policy use, so the three cannot disagree."
+        ),
+        "mimeType": "application/json",
+    },
+    {
         "uri": "mcp://server-card.json",
         "name": "MCP Server Card",
         "title": "MCP Server Card (SEP-1649)",
@@ -4652,6 +5609,9 @@ RESOURCE_TEMPLATES = [
 ]
 
 PROMPTS = [
+    # Entry briefs first: a client that renders `prompts/list` in order puts the
+    # session starter in front of an agent before the task-specific workflows.
+    *ENTRY_PROMPTS,
     {
         "name": "survey_and_architecture",
         "title": "Survey & Map Place Architecture",
@@ -4680,8 +5640,8 @@ PROMPTS = [
         "title": "Audit & Sync Local Luau Package",
         "description": "Audit repo <-> Studio drift with exact 32-bit FNV-1a hashes, pre-check all files for undefined globals, and push atomically.",
         "arguments": [
-            {"name": "localDir", "description": "Local source folder (e.g. nightloop/src)", "required": True},
-            {"name": "studioRoot", "description": "Studio container path (e.g. ServerScriptService.NightLoop)", "required": True},
+            {"name": "localDir", "description": "Local source folder (e.g. roblox-kit/modules)", "required": True},
+            {"name": "studioRoot", "description": "Studio container path (e.g. ServerScriptService.GameSystems)", "required": True},
         ],
     },
     {
@@ -4699,6 +5659,45 @@ PROMPTS = [
         "description": "Render a five-line standup from the live Agent Bus: what changed, who owns what, what is blocked.",
         "arguments": [
             {"name": "since", "description": "Bus cursor to report from (defaults to the current cursor)", "required": False},
+        ],
+    },
+    {
+        "name": "security_review",
+        "title": "Security Review of the Running Bridge",
+        "description": (
+            "Walk the P0-S1..S6 checklist against the *running* bridge (mcp://bridge/policy, "
+            "/api/audit, /api/tokens) and produce a report where every claim cites the call that "
+            "produced it. Anything you could not check is reported as unverified with the exact "
+            "command an operator should run - this prompt proves nothing by itself."
+        ),
+        "arguments": [
+            {"name": "focus", "description": "Optional area to go deep on (auth, gate, cors, tokens, exposure)", "required": False},
+        ],
+    },
+    {
+        "name": "kit_integrity_triage",
+        "title": "Kit Integrity Triage & Repair (safest first)",
+        "description": (
+            "Read the live audit_kit_integrity report and repair drift in the order that cannot "
+            "make things worse: classify the finding first, restore from git before regenerating "
+            "anything, and never hand-edit a generated file. Offline - needs no Studio peer."
+        ),
+        "arguments": [
+            {"name": "kitRoot", "description": "Optional kit directory (defaults to the repository's own roblox-kit)", "required": False},
+        ],
+    },
+    {
+        "name": "testez_first_workflow",
+        "title": "Spec-First Kit System Workflow",
+        "description": (
+            "Write the *.spec.lua first, then the feature, then run both through the static "
+            "toolchain and - if a Studio peer is attached - through run_testez_suite. States "
+            "plainly what CI can prove (parse, types, globals, arithmetic) and what only an "
+            "operator running Studio can."
+        ),
+        "arguments": [
+            {"name": "system", "description": "System directory under roblox-kit/systems (e.g. liveops/leaderboard)", "required": False},
+            {"name": "behaviour", "description": "The behaviour the spec must pin down", "required": False},
         ],
     },
     {
@@ -4908,11 +5907,11 @@ def complete_mcp_argument(client: BridgeClient, params: dict) -> dict:
                 ], arg_val)
         elif pname == "sync_repo_package":
             if arg_name == "localDir":
-                return _rank_completion_candidates(["./src", "nightloop/src", "roblox-kit/modules"], arg_val)
+                return _rank_completion_candidates(["./src", "roblox-kit/modules", "roblox-kit/systems"], arg_val)
             if arg_name == "studioRoot":
                 return _rank_completion_candidates([
                     "ServerScriptService.App",
-                    "ServerScriptService.NightLoop",
+                    "ServerScriptService.GameSystems",
                     "ReplicatedStorage.Shared",
                 ], arg_val)
         elif pname == "multi_agent_handoff":
@@ -4944,6 +5943,8 @@ def complete_mcp_argument(client: BridgeClient, params: dict) -> dict:
                 except Exception:  # noqa: BLE001
                     pass
             return _rank_completion_candidates(cursors, arg_val)
+        elif pname in ENTRY_PROMPT_NAMES and arg_name == "effort":
+            return _rank_completion_candidates(["quick", "standard", "deep"], arg_val)
         elif pname == "automated_playtest_debug" and arg_name == "scenario":
             return _rank_completion_candidates([
                 "verify player spawn, HUD initialization, and zero server/client errors",
@@ -4953,6 +5954,35 @@ def complete_mcp_argument(client: BridgeClient, params: dict) -> dict:
         return _rank_completion_candidates([], arg_val)
 
     raise ValueError(f"Unsupported completion ref type: {ref_type!r}")
+
+
+#: `mcp://kit/integrity` re-reads 4,320 registry rows, 3,800 lock entries and the whole of
+#: modules/Assets.lua, which is ~0.7 s on this tree. Resources get polled, so the report is
+#: cached for 30 s — and the payload carries `cacheAgeSeconds`, because a cached answer that
+#: does not admit it is a stale report wearing a fresh timestamp.
+KIT_INTEGRITY_CACHE_SECONDS = 30.0
+_KIT_INTEGRITY_CACHE = {"at": 0.0, "report": None}
+_KIT_INTEGRITY_CACHE_LOCK = threading.Lock()
+
+
+def kit_integrity_cached_report(max_age: float = KIT_INTEGRITY_CACHE_SECONDS) -> dict:
+    """The kit integrity report, recomputed only when the cache is older than `max_age`.
+
+    The expensive work happens *outside* the lock: holding it for 0.7 s would serialise every
+    concurrent reader behind one filesystem walk, and the worst case of two overlapping
+    misses is one duplicate computation, not a wrong answer.
+    """
+    now = time.monotonic()
+    with _KIT_INTEGRITY_CACHE_LOCK:
+        report = _KIT_INTEGRITY_CACHE["report"]
+        age = now - _KIT_INTEGRITY_CACHE["at"]
+    if report is not None and age <= max_age:
+        return {"report": report, "ageSeconds": round(age, 2), "cached": True}
+    report = audit_kit_integrity_report()
+    with _KIT_INTEGRITY_CACHE_LOCK:
+        _KIT_INTEGRITY_CACHE["report"] = report
+        _KIT_INTEGRITY_CACHE["at"] = time.monotonic()
+    return {"report": report, "ageSeconds": 0.0, "cached": False}
 
 
 def read_mcp_resource(client: BridgeClient, uri: str) -> dict:
@@ -5018,6 +6048,24 @@ def read_mcp_resource(client: BridgeClient, uri: str) -> dict:
     if uri == "studio://handoff":
         brief = client.bus_action({"action": "export", "summaryOnly": False})
         return {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": brief.get("markdown", "")}]}
+    if uri == "mcp://kit/integrity":
+        got = kit_integrity_cached_report()
+        payload = {
+            **got["report"],
+            "cacheAgeSeconds": got["ageSeconds"],
+            "cacheSeconds": KIT_INTEGRITY_CACHE_SECONDS,
+            "cached": got["cached"],
+        }
+        return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}]}
+    if uri == "mcp://bridge/policy":
+        # `BridgeState.policy_report()` is the single source: the dashboard panel and
+        # `GET /api/policy` read the same function, so no surface can disagree with this one.
+        if client is None:
+            payload = {"available": False,
+                       "reason": "no bridge connection: the policy report describes a running bridge"}
+        else:
+            payload = client.ops_action({"action": "policy"})
+        return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, indent=2)}]}
     if uri == "studio://audit":
         data = client.ops_action({"action": "audit", "limit": 25})
         verify = client.ops_action({"action": "audit_verify"})
@@ -5561,7 +6609,7 @@ def search_cloud_icons_helper(
                 continue
             groups.setdefault((ic["pack"], fam), []).append(ic)
         results = []
-        for (pack_used, fam), variants in groups.items():
+        for (_pack_used, fam), variants in groups.items():
             variants.sort(key=lambda ic: (0 if ic["name"].lower() == fam.replace(" ", "-") else 1, ic["name"].lower()))
             selected = None
             if variant_filter != "any":
@@ -5917,6 +6965,408 @@ def browse_kit_helper(category: str = "all", item: str = None, output_format: st
     return out
 
 
+# ---------------------------------------------------------------------------
+# Kit integrity: four descriptions of one kit, checked against each other
+# ---------------------------------------------------------------------------
+
+# `registry.json`, the files on disk, `assets/asset-lock.json` and `modules/Assets.lua` all
+# describe the same kit. One implementation, two callers - the `audit_kit_integrity` tool and
+# the CI test - so an agent and `make ci` cannot disagree about what drift means.
+KIT_INTEGRITY_ROOTS = ("assets/images", "assets/audio", "models")
+KIT_INTEGRITY_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".wav", ".glb", ".rbxmx"})
+KIT_INTEGRITY_ROW_FIELDS = ("path", "name", "assetType", "sha256", "bytes", "license",
+                            "provenance", "category", "thumbnail")
+# Two files under the registry's roots are legitimately not assets: the skies' own catalogue
+# and the starter place. Named here so a *new* stray PNG fails instead of being invisible.
+KIT_INTEGRITY_ALLOWED_UNREGISTERED = frozenset({
+    "roblox-kit/assets/images/arena_skies/catalog.json",
+    "roblox-kit/models/StarterPlace.rbxlx",
+})
+# The two lock buckets prefix differently, and Assets.lua follows the same asymmetry: an
+# image URI is arena_assets/<relPath> (images/ implied) while audio keeps its directory.
+KIT_LOCK_IMAGE_PREFIX = "roblox-kit/assets/images/"
+KIT_LOCK_AUDIO_PREFIX = "roblox-kit/assets/audio/"
+KIT_LOCK_URI_PREFIX = {
+    "images": "rbxasset://arena_assets/",
+    "audio": "rbxasset://arena_assets/audio/",
+}
+KIT_LOCK_REGISTRY_PREFIX = {"images": KIT_LOCK_IMAGE_PREFIX, "audio": KIT_LOCK_AUDIO_PREFIX}
+
+
+def _clip(items: list, limit) -> tuple:
+    total = len(items)
+    if limit is None:
+        return list(items), total
+    try:
+        cap = int(limit)
+    except Exception:  # noqa: BLE001 - a nonsense limit means "the default cap"
+        cap = 25
+    if cap <= 0:
+        return [], total
+    return list(items[:cap]), total
+
+
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def audit_kit_integrity_report(kit_root=None, limit: int = 25, verify_hashes: bool = False) -> dict:
+    """Cross-check the kit's four self-descriptions. Read-only, offline, no Studio peer.
+
+    `kit_root` defaults to the repository's own `roblox-kit/`. The manifest leg
+    (`image_pipeline.update_repo_asset_manifest(check=True)`) always inspects the real
+    repository, so it is skipped - and reported as skipped - when a different root is
+    passed, rather than quietly answering a question about another directory.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    kit = Path(kit_root).resolve() if kit_root else repo_root / "roblox-kit"
+    report = {
+        "ok": False,
+        "kitRoot": kit.as_posix(),
+        "errors": [],
+        "checked": {},
+        "counts": {},
+        "missingFromDisk": [], "missingFromDiskTotal": 0,
+        "unregisteredOnDisk": [], "unregisteredOnDiskTotal": 0,
+        "rowProblems": [], "rowProblemsTotal": 0,
+        "lockDrift": [], "lockDriftTotal": 0,
+        "assetsLuaDrift": [], "assetsLuaDriftTotal": 0,
+        "manifestDrift": [], "manifestDriftTotal": 0,
+        "manifestChecked": False,
+        "hashMismatches": [], "hashMismatchesTotal": 0,
+        "hashesChecked": 0,
+    }
+    if not kit.is_dir():
+        report["errors"].append(f"kit root is not a directory: {kit.as_posix()}")
+        return report
+    registry_owner = kit.parent
+
+    registry_path = kit / "assets" / "registry.json"
+    lock_path = kit / "assets" / "asset-lock.json"
+    assets_lua_path = kit / "modules" / "Assets.lua"
+
+    rows = []
+    registry = {}
+    if not registry_path.is_file():
+        report["errors"].append("assets/registry.json is missing")
+    else:
+        try:
+            registry = json.loads(registry_path.read_text(encoding="utf-8"))
+            rows = registry.get("assets") or []
+            if not isinstance(rows, list):
+                rows = []
+                report["errors"].append("assets/registry.json has no `assets` list")
+            if registry.get("schemaVersion") != 1:
+                report["errors"].append(
+                    f"assets/registry.json schemaVersion is {registry.get('schemaVersion')!r}, expected 1")
+        except Exception as exc:  # noqa: BLE001 - a corrupt registry is a finding, not a crash
+            report["errors"].append(f"assets/registry.json could not be read: {exc}")
+
+    by_path = {}
+    row_problems = []
+    missing = []
+    counts = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            row_problems.append({"problem": "row is not an object"})
+            continue
+        rel = row.get("path")
+        if not isinstance(rel, str) or not rel:
+            row_problems.append({"problem": "row has no path", "name": row.get("name")})
+            continue
+        if rel in by_path:
+            row_problems.append({"path": rel, "problem": "listed twice in registry.json"})
+        by_path[rel] = row
+        kind = row.get("assetType")
+        counts[kind] = counts.get(kind, 0) + 1
+        absent = [f for f in KIT_INTEGRITY_ROW_FIELDS if f not in row]
+        if absent:
+            row_problems.append({"path": rel, "problem": f"missing fields: {', '.join(sorted(absent))}"})
+        sha = row.get("sha256")
+        if not (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha)):
+            row_problems.append({"path": rel, "problem": "sha256 is not 64 lowercase hex chars"})
+        if not (registry_owner / rel).is_file():
+            missing.append(rel)
+
+    unregistered = []
+    files_on_disk = 0
+    for base in KIT_INTEGRITY_ROOTS:
+        root = kit / base
+        if not root.is_dir():
+            report["errors"].append(f"{base}/ is missing from the kit")
+            continue
+        for path in root.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in KIT_INTEGRITY_SUFFIXES:
+                continue
+            files_on_disk += 1
+            rel = path.relative_to(registry_owner).as_posix()
+            if rel not in by_path and rel not in KIT_INTEGRITY_ALLOWED_UNREGISTERED:
+                unregistered.append(rel)
+
+    lock = {}
+    if not lock_path.is_file():
+        report["errors"].append("assets/asset-lock.json is missing")
+    else:
+        try:
+            lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            report["errors"].append(f"assets/asset-lock.json could not be read: {exc}")
+            lock = {}
+
+    lock_drift = []
+    lock_entries = 0
+    seen_rel = {}
+    for bucket in ("images", "audio"):
+        entries = lock.get(bucket)
+        if not isinstance(entries, dict):
+            if lock:
+                lock_drift.append({"bucket": bucket, "problem": "bucket is missing or not an object"})
+            continue
+        reg_prefix = KIT_LOCK_REGISTRY_PREFIX[bucket]
+        uri_prefix = KIT_LOCK_URI_PREFIX[bucket]
+        expected_type = ("image", "sky") if bucket == "images" else ("audio",)
+        typed = [r for r in rows if isinstance(r, dict) and r.get("assetType") in expected_type]
+        if len(entries) != len(typed):
+            lock_drift.append({
+                "bucket": bucket, "problem": "count disagrees with registry.json",
+                "lock": len(entries), "registry": len(typed),
+            })
+        for key, entry in entries.items():
+            lock_entries += 1
+            if not isinstance(entry, dict):
+                lock_drift.append({"bucket": bucket, "key": key, "problem": "entry is not an object"})
+                continue
+            rel = entry.get("relPath")
+            if not isinstance(rel, str) or not rel:
+                lock_drift.append({"bucket": bucket, "key": key, "problem": "entry has no relPath"})
+                continue
+            if rel in seen_rel:
+                lock_drift.append({
+                    "bucket": bucket, "key": key, "problem": f"relPath also keyed {seen_rel[rel]!r}",
+                    "relPath": rel})
+            seen_rel[rel] = key
+            if entry.get("key") not in (None, key):
+                lock_drift.append({
+                    "bucket": bucket, "key": key, "problem": "entry.key disagrees with its bucket key",
+                    "entryKey": entry.get("key")})
+            row = by_path.get(reg_prefix + rel)
+            if row is None:
+                lock_drift.append({
+                    "bucket": bucket, "key": key, "relPath": rel,
+                    "problem": f"{reg_prefix + rel} is not in registry.json"})
+                continue
+            if row.get("bytes") != entry.get("bytes"):
+                lock_drift.append({
+                    "bucket": bucket, "key": key, "relPath": rel, "problem": "bytes disagree",
+                    "lock": entry.get("bytes"), "registry": row.get("bytes")})
+            lock_sha = entry.get("sha256")
+            reg_sha = row.get("sha256")
+            if not (isinstance(lock_sha, str) and isinstance(reg_sha, str)
+                    and reg_sha.startswith(lock_sha) and lock_sha):
+                lock_drift.append({
+                    "bucket": bucket, "key": key, "relPath": rel,
+                    "problem": "the lock's short sha256 is not a prefix of the registry's"})
+            if entry.get("localUri") != uri_prefix + rel:
+                lock_drift.append({
+                    "bucket": bucket, "key": key, "relPath": rel,
+                    "problem": f"localUri does not follow the {bucket} convention",
+                    "localUri": entry.get("localUri"), "expected": uri_prefix + rel})
+
+    assets_lua = ""
+    if not assets_lua_path.is_file():
+        report["errors"].append("modules/Assets.lua is missing")
+    else:
+        try:
+            assets_lua = assets_lua_path.read_text(encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            report["errors"].append(f"modules/Assets.lua could not be read: {exc}")
+
+    lua_drift = []
+    uris = re.findall(r'"rbxasset://arena_assets/([^"]+)"', assets_lua) if assets_lua else []
+    lock_uris = set()
+    for bucket in ("images", "audio"):
+        entries = lock.get(bucket)
+        if isinstance(entries, dict):
+            for entry in entries.values():
+                if isinstance(entry, dict) and isinstance(entry.get("localUri"), str):
+                    lock_uris.add(entry["localUri"].split("arena_assets/", 1)[-1])
+    if assets_lua:
+        if len(set(uris)) != len(uris):
+            repeated = sorted({u for u in uris if uris.count(u) > 1})
+            lua_drift.append({"problem": "Assets.lua repeats a URI", "uris": repeated[:10]})
+        for rel in sorted(set(uris) - lock_uris):
+            lua_drift.append({"uri": rel, "problem": "in Assets.lua but not in asset-lock.json"})
+        for rel in sorted(lock_uris - set(uris)):
+            lua_drift.append({"uri": rel, "problem": "in asset-lock.json but not in Assets.lua"})
+        for rel in sorted(set(uris)):
+            if not any((kit / prefix / rel).is_file() for prefix in ("assets/images", "assets")):
+                lua_drift.append({"uri": rel, "problem": "rbxasset://arena_assets/ resolves to no file"})
+        for section in ("Images", "Audio", "Meta"):
+            if f"Assets.{section} = {{" not in assets_lua:
+                lua_drift.append({"problem": f"Assets.lua lost its {section} table"})
+
+    manifest_note = None
+    if kit != (repo_root / "roblox-kit"):
+        manifest_note = ("skipped: the manifest check always reads the repository's own kit, "
+                         "and a different kitRoot was given")
+    else:
+        try:
+            from image_pipeline import update_repo_asset_manifest
+            manifest = update_repo_asset_manifest(check=True)
+            report["manifestChecked"] = bool(manifest.get("checked"))
+            report["manifestDrift"], report["manifestDriftTotal"] = _clip(
+                manifest.get("drift") or [], limit)
+            report["checked"]["manifestCount"] = manifest.get("count")
+            report["checked"]["manifestAudioCount"] = manifest.get("audioCount")
+        except Exception as exc:  # noqa: BLE001 - report the failure, do not raise through the tool
+            report["errors"].append(f"the manifest check could not run: {exc}")
+
+    hashes_checked = 0
+    mismatches = []
+    if verify_hashes:
+        # Sampled per assetType rather than by a fixed stride over the whole registry: a
+        # stride can skip a small category entirely and report a clean kit.
+        for kind in sorted(counts):
+            kind_rows = sorted((r for r in rows if isinstance(r, dict) and r.get("assetType") == kind),
+                               key=lambda r: str(r.get("path")))
+            if not kind_rows:
+                continue
+            picks = {0, len(kind_rows) - 1, len(kind_rows) // 3, (2 * len(kind_rows)) // 3}
+            for index in sorted(picks):
+                row = kind_rows[index]
+                rel = row.get("path")
+                target = registry_owner / rel if isinstance(rel, str) else None
+                if not target or not target.is_file():
+                    continue
+                hashes_checked += 1
+                try:
+                    actual = _sha256_of(target)
+                except Exception as exc:  # noqa: BLE001
+                    mismatches.append({"path": rel, "problem": f"could not be hashed: {exc}"})
+                    continue
+                if actual != row.get("sha256"):
+                    mismatches.append({
+                        "path": rel, "problem": "sha256 does not match registry.json",
+                        "expected": row.get("sha256"), "actual": actual})
+
+    report["counts"] = dict(sorted(counts.items(), key=lambda kv: str(kv[0])))
+    report["counts"]["glb"] = sum(1 for r in rows if isinstance(r, dict)
+                                  and str(r.get("path", "")).endswith(".glb"))
+    report["counts"]["rbxmx"] = sum(1 for r in rows if isinstance(r, dict)
+                                    and str(r.get("path", "")).endswith(".rbxmx"))
+    report["checked"] = {
+        **report["checked"],
+        "registryRows": len(rows),
+        "assetFilesOnDisk": files_on_disk,
+        "lockEntries": lock_entries,
+        "assetsLuaUris": len(uris),
+        "registrySchemaVersion": registry.get("schemaVersion"),
+        "hashesChecked": hashes_checked,
+    }
+    if manifest_note:
+        report["checked"]["manifest"] = manifest_note
+    report["missingFromDisk"], report["missingFromDiskTotal"] = _clip(sorted(missing), limit)
+    report["unregisteredOnDisk"], report["unregisteredOnDiskTotal"] = _clip(sorted(unregistered), limit)
+    report["rowProblems"], report["rowProblemsTotal"] = _clip(row_problems, limit)
+    report["lockDrift"], report["lockDriftTotal"] = _clip(lock_drift, limit)
+    report["assetsLuaDrift"], report["assetsLuaDriftTotal"] = _clip(lua_drift, limit)
+    report["hashMismatches"], report["hashMismatchesTotal"] = _clip(mismatches, limit)
+    report["ok"] = not (
+        report["errors"] or report["missingFromDiskTotal"] or report["unregisteredOnDiskTotal"]
+        or report["rowProblemsTotal"] or report["lockDriftTotal"] or report["assetsLuaDriftTotal"]
+        or report["manifestDriftTotal"] or report["hashMismatchesTotal"]
+        or (report["manifestChecked"] is False and not manifest_note)
+    )
+    return report
+
+
+def audit_kit_integrity_helper(args: dict = None) -> dict:
+    """`audit_kit_integrity` — the CI kit cross-check behind an agent-facing tool.
+
+    `kitRoot` goes through `safe_local_path` for the same reason every other file-shaped
+    argument does: an audit that could be pointed at `/etc` would read outside the repo and
+    quote it back. `limit` is clamped so one call cannot ask for the whole registry.
+    """
+    args = args if isinstance(args, dict) else {}
+    repo_root = Path(__file__).resolve().parent.parent
+    kit_root = args.get("kitRoot")
+    if kit_root:
+        kit_root = safe_local_path(repo_root, kit_root, must_exist=True, allow_dir=True)
+    try:
+        limit = int(args.get("limit", 25))
+    except Exception:  # noqa: BLE001 - a nonsense limit means the default
+        limit = 25
+    return audit_kit_integrity_report(
+        kit_root=kit_root, limit=max(1, min(limit, 100)),
+        verify_hashes=bool(args.get("verifyHashes", False)))
+
+
+def audit_asset_references_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """`audit_asset_references` — a place's asset references versus what the kit ships.
+
+    Works three ways, and the report says which one ran: a caller-supplied `tree` and/or
+    `scripts` (offline, replayable in a test), or a live scan that inspects a root for
+    property references and then reads the scripts under it. Reading sources is bounded by
+    `maxScripts` because a whole game's scripts is not a bounded payload.
+    """
+    from asset_reference_audit import audit_asset_reference_report
+
+    args = args if isinstance(args, dict) else {}
+    repo_root = Path(__file__).resolve().parent.parent
+    kit_root = args.get("kitRoot")
+    if kit_root:
+        kit_root = safe_local_path(repo_root, kit_root, must_exist=True, allow_dir=True)
+    try:
+        limit = max(1, min(int(args.get("limit", 25)), 100))
+    except Exception:  # noqa: BLE001
+        limit = 25
+
+    tree = args.get("tree")
+    scripts = args.get("scripts")
+    provenance = {"liveTree": False, "liveScripts": False, "root": None}
+    if not isinstance(tree, (dict, list)) and not isinstance(scripts, list):
+        root = str(args.get("path") or "game")
+        dm = args.get("dm") or "edit"
+        tree = _unwrap_job(client.submit_job("inspect", {
+            "path": root,
+            "depth": max(1, min(int(args.get("depth", 12)), 30)),
+            "maxChildren": max(1, min(int(args.get("maxChildren", 1000)), 5000)),
+            "includeProperties": True,
+            "includeStructured": True,
+        }, wait=60.0, dm=dm, peer_id=peer_id))
+        provenance["liveTree"] = True
+        provenance["root"] = root
+        if args.get("includeScripts", True):
+            hashes = _unwrap_job(client.submit_job(
+                "hash_scripts", {"root": root}, wait=45.0, dm=dm, peer_id=peer_id))
+            entries = hashes.get("scripts") if isinstance(hashes, dict) else None
+            paths = [e["path"] for e in (entries or []) if isinstance(e, dict) and e.get("path")]
+            cap = max(1, min(int(args.get("maxScripts", 200)), 1000))
+            wanted = paths[:cap]
+            scripts = []
+            # The cap slices the list before batching: bounding only the loop end still let
+            # the first batch of 25 read every script, so maxScripts=1 read them all.
+            for start in range(0, len(wanted), 25):
+                got = _unwrap_job(client.submit_job("read_scripts", {
+                    "paths": wanted[start:start + 25], "maxBytes": 2_000_000,
+                }, wait=60.0, dm=dm, peer_id=peer_id))
+                if isinstance(got, dict):
+                    scripts.extend(got.get("scripts") or [])
+            provenance["liveScripts"] = True
+            provenance["scriptsSeen"] = len(paths)
+            provenance["scriptsRead"] = len(scripts)
+            if len(paths) > cap:
+                provenance["scriptsSkipped"] = len(paths) - cap
+
+    report = audit_asset_reference_report(tree=tree, scripts=scripts, kit_root=kit_root, limit=limit)
+    report["scanned"].update(provenance)
+    return report
+
+
 def search_assets_helper(query: str = "", asset_type: str = "any", category: str = None,
                          source_id: str = None, license_id: str = None,
                          provenance: str = "any", cursor: int = 0, limit: int = 25) -> dict:
@@ -6096,28 +7546,31 @@ def install_dropin_system_helper(client: BridgeClient, system_arg: str, peer_id:
 
 def import_audio_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
     import base64 as _b64
-    from image_pipeline import find_kit_root, install_into_studio_content, update_repo_asset_manifest
+    from image_pipeline import (
+        _atomic_write_bytes,
+        find_kit_root,
+        install_into_studio_content,
+        update_repo_asset_manifest,
+    )
 
     kit = find_kit_root()
     audio_dir = kit / "assets" / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
 
     if args.get("repoAudio"):
-        cand = audio_dir / Path(args["repoAudio"]).name
-        if not cand.is_file():
-            raise FileNotFoundError(f"Repo audio not found: {cand}")
+        cand = safe_local_path(audio_dir, Path(args["repoAudio"]).name, must_exist=True, allow_dir=False)
         raw = cand.read_bytes()
         fname = cand.name
         stem = cand.stem
     elif args.get("filePath"):
-        p = Path(args["filePath"]).expanduser()
+        p = safe_import_path(args["filePath"], suffixes=(".wav", ".ogg", ".mp3", ".flac"))
         if not p.is_file():
             raise FileNotFoundError(f"Audio file not found: {p}")
         raw = p.read_bytes()
         ext = p.suffix.lower() or ".wav"
         stem = re.sub(r"[^A-Za-z0-9_\-]", "_", args.get("name") or p.stem) or "sfx"
         fname = f"{stem}{ext}"
-        (audio_dir / fname).write_bytes(raw)
+        _atomic_write_bytes(audio_dir / fname, raw)
     elif args.get("base64Data"):
         b64 = args["base64Data"].strip()
         if b64.startswith("data:"):
@@ -6125,7 +7578,7 @@ def import_audio_helper(client: BridgeClient, args: dict, peer_id: str = None) -
         raw = _b64.b64decode(b64)
         stem = re.sub(r"[^A-Za-z0-9_\-]", "_", args.get("name") or "imported_sfx") or "imported_sfx"
         fname = f"{stem}.wav"
-        (audio_dir / fname).write_bytes(raw)
+        _atomic_write_bytes(audio_dir / fname, raw)
     else:
         raise ValueError("Provide 'repoAudio', 'filePath', or 'base64Data'.")
 
@@ -6181,7 +7634,7 @@ def import_rbxmx_helper(client: BridgeClient, args: dict, peer_id: str = None) -
             raise FileNotFoundError(f"Repo .rbxmx model not found: {mp}")
         xml_str = mp.read_text(encoding="utf-8")
     elif args.get("filePath"):
-        fp = Path(args["filePath"]).expanduser()
+        fp = safe_import_path(args["filePath"], suffixes=(".rbxmx", ".xml"))
         if not fp.is_file():
             raise FileNotFoundError(f"File not found: {fp}")
         xml_str = fp.read_text(encoding="utf-8")
@@ -6256,7 +7709,11 @@ def export_rbxmx_helper(client: BridgeClient, args: dict, peer_id: str = None) -
         raise ValueError("Provide either live Studio 'path' or repo 'prefab'.")
 
     xml_str = serialize_tree_to_rbxmx(nodes)
-    out_file = Path(args["outputFile"]).expanduser() if args.get("outputFile") else (kit / "models" / f"{default_name}.rbxmx")
+    # v6.1.0 (P0-S4): confined to an allowed import root.
+    out_file = (
+        safe_import_path(args["outputFile"], must_exist=False, suffixes=(".rbxmx",))
+        if args.get("outputFile") else (kit / "models" / f"{default_name}.rbxmx")
+    )
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(xml_str, encoding="utf-8")
     return {
@@ -6448,7 +7905,11 @@ def build_offline_3d_showcase_scene(
         clock = 21.5 if "horror" in theme else 13.5
         return ws, [], {"ClockTime": clock}, f"3D Dungeon ({theme}, seed {seed})"
 
-    if src == "showcase:horror_nightloop":
+    # v6.1.0 (P2): the NightLoop tree is gone, but this showcase was always built
+    # from hardcoded geometry plus the kit's horror prefabs, so it stays. The
+    # canonical key is now `showcase:horror_cabin`; the old key is kept as a
+    # deprecated alias so an agent's saved command still renders.
+    if src in ("showcase:horror_cabin", "showcase:horror_nightloop"):
         children = [
             {
                 "name": "ForestGround",
@@ -6461,7 +7922,7 @@ def build_offline_3d_showcase_scene(
                 "properties": {"Size": [6, 1, 6], "Position": [0, 0.5, 28], "Color": [0.32, 0.54, 0.36], "Anchored": True},
             },
             {
-                "name": "NightLoopCabin",
+                "name": "HorrorCabin",
                 "className": "Model",
                 "children": [
                     {"name": "CabinFloor", "className": "Part", "properties": {"Size": [30, 1.2, 24], "Position": [0, 0.6, 0], "Color": [0.34, 0.24, 0.17], "Anchored": True}},
@@ -6493,7 +7954,7 @@ def build_offline_3d_showcase_scene(
             {"name": "Workspace", "className": "Workspace", "children": children},
             gui,
             {"ClockTime": 22.0},
-            "NightLoop Horror Cabin, FuseBox, SafeRoom & Generator",
+            "Horror Cabin, FuseBox, SafeRoom & Generator",
         )
 
     # Default showcase: Croftie Starter Village, Watchtower, Shrine, Farm Plots & Obby
@@ -6648,7 +8109,8 @@ def capture_viewport_helper(client: BridgeClient, args: dict, peer_id: str = Non
         zoom=zoom,
     )
     if args.get("saveFile"):
-        sp = Path(args["saveFile"]).expanduser()
+        sp = safe_import_path(args["saveFile"], must_exist=False,
+                              suffixes=(".png", ".jpg", ".jpeg", ".bmp"))
         sp.parent.mkdir(parents=True, exist_ok=True)
         sp.write_bytes(png_bytes)
         meta["savedFile"] = str(sp)
@@ -6680,16 +8142,22 @@ def export_geometry_helper(client: BridgeClient, args: dict, peer_id: str = None
             for parsed in collect_parts_from_tree(node):
                 pos, axes = parsed["pos"], parsed["axes"]
                 record = {"n": parsed["name"], "path": parsed["path"]}
-                if "size" in requested: record["s"] = list(parsed["size"])
+                if "size" in requested:
+                    record["s"] = list(parsed["size"])
                 if "cframe" in requested:
                     ax, ay, az = axes
                     record["z"] = list(pos)
                     record["r"] = [ax[0], ay[0], az[0], ax[1], ay[1], az[1], ax[2], ay[2], az[2]]
-                if "color" in requested: record["c"] = [round(v / 255.0, 6) for v in parsed["color"]]
-                if "transparency" in requested: record["t"] = parsed["transparency"]
-                if "material" in requested: record["m"] = str(props.get("Material", "SmoothPlastic"))
-                if "shape" in requested: record["sh"] = str(props.get("Shape", "Block"))
-                if "tags" in requested: record["tags"] = list(node.get("tags") or [])
+                if "color" in requested:
+                    record["c"] = [round(v / 255.0, 6) for v in parsed["color"]]
+                if "transparency" in requested:
+                    record["t"] = parsed["transparency"]
+                if "material" in requested:
+                    record["m"] = str(props.get("Material", "SmoothPlastic"))
+                if "shape" in requested:
+                    record["sh"] = str(props.get("Shape", "Block"))
+                if "tags" in requested:
+                    record["tags"] = list(node.get("tags") or [])
                 parts.append(record)
         stack.extend(reversed(node.get("children") or []))
     return {"ok": True, "path": args.get("path", "Workspace"), "count": len(parts), "parts": parts, "warnings": []}
@@ -6763,7 +8231,8 @@ def render_offline_helper(client: BridgeClient, args: dict, peer_id: str = None,
         if source == "exported_tree" and meta["measuredFrom"] == "derived":
             meta.setdefault("warnings", []).append("No client absolute UI measurements were present in the exported tree; layout was derived from UDim2.")
     if args.get("saveFile"):
-        out = Path(args["saveFile"]).expanduser()
+        out = safe_import_path(args["saveFile"], must_exist=False,
+                               suffixes=(".png", ".jpg", ".jpeg", ".bmp"))
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(png)
         meta["savedFile"] = str(out)
@@ -6771,6 +8240,260 @@ def render_offline_helper(client: BridgeClient, args: dict, peer_id: str = None,
     meta.setdefault("warnings", [])
     meta["_mcp_image_png_b64"] = _b64.b64encode(png).decode("ascii")
     return meta
+
+
+def generate_mesh_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """Generate deterministic prop geometry, then optionally build it in Studio.
+
+    The file sink always runs (unless saveFiles=false) so a session with no peer
+    still gets an OBJ, an MTL, metadata and a preview PNG. The Studio sink is one
+    `execute_luau` call whose source is syntax-checked locally before it leaves
+    the host; its result is the only evidence that a MeshPart exists.
+    """
+    import base64 as _b64
+
+    kind = str(args.get("kind") or "").strip().lower()
+    detail = str(args.get("detail") or "medium").strip().lower()
+    requested_mode = str(args.get("mode") or "auto").strip().lower()
+    if requested_mode not in meshgen.MODES:
+        raise ValueError(f"mode must be one of {meshgen.MODES}")
+    if kind not in meshgen.KINDS:
+        raise ValueError(f"kind must be one of {meshgen.KINDS}")
+    if detail not in meshgen.DETAILS:
+        raise ValueError(f"detail must be one of {meshgen.DETAILS}")
+    try:
+        seed = int(args.get("seed", 1))
+        size = float(args.get("size", 4.0))
+        rotation = float(args.get("rotationY", 0.0))
+        width = int(args.get("width", 512))
+        height = int(args.get("height", 384))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"seed/size/rotationY/width/height must be numbers: {exc}") from exc
+    if seed < 0:
+        raise ValueError("seed must be >= 0")
+    if not (-3600.0 <= rotation <= 3600.0):
+        raise ValueError("rotationY must be within -3600..3600 degrees")
+    position = args.get("position") or [0.0, 0.0, 0.0]
+    if not isinstance(position, (list, tuple)) or len(position) != 3:
+        raise ValueError("position must be [x, y, z]")
+    try:
+        position = [float(v) for v in position]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("position values must be numbers") from exc
+    color = args.get("color")
+    if color is not None:
+        if not isinstance(color, (list, tuple)) or len(color) != 3:
+            raise ValueError("color must be [r, g, b]")
+        color = [max(0, min(255, int(c))) for c in color]
+    collision_fidelity = str(args.get("collisionFidelity") or "Default")
+    render_fidelity = str(args.get("renderFidelity") or "Automatic")
+    if collision_fidelity not in meshgen.COLLISION_FIDELITIES:
+        raise ValueError(f"collisionFidelity must be one of {meshgen.COLLISION_FIDELITIES}")
+    if render_fidelity not in meshgen.RENDER_FIDELITIES:
+        raise ValueError(f"renderFidelity must be one of {meshgen.RENDER_FIDELITIES}")
+
+    groups = meshgen.build(kind, seed=seed, size=size, detail=detail,
+                           material=args.get("material"), color=color)
+    stats = meshgen.group_stats(groups)
+    digest = meshgen.geometry_hash(groups)
+
+    default_name = f"{''.join(part.capitalize() for part in kind.split('_'))}_{seed}"
+    model_name = re.sub(r"[^A-Za-z0-9_ -]+", "_", str(args.get("name") or default_name)).strip() or default_name
+    model_name = model_name[:100]
+    parent = str(args.get("parent") or "Workspace.ArenaMeshes").strip() or "Workspace.ArenaMeshes"
+    if not re.fullmatch(r"[A-Za-z0-9_%. -]+", parent):
+        raise ValueError("parent must be a dot-separated instance path")
+
+    warnings = []
+    files = {}
+    want_files = bool(args.get("saveFiles", True))
+    stem = f"{kind}-s{seed}-{detail}-{stats['vertices']}v-{digest[:8]}"
+    state_root = Path(os.environ.get("BRIDGE_STATE_DIR") or (Path(__file__).resolve().parent / "bridge_state"))
+    out_dir = state_root / "meshes"
+    if want_files:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            obj_text = meshgen.obj_text(groups, name=stem)
+            obj_path = out_dir / f"{stem}.obj"
+            mtl_path = out_dir / f"{stem}.mtl"
+            json_path = out_dir / f"{stem}.json"
+            obj_path.write_text(obj_text, encoding="utf-8")
+            mtl_path.write_text(meshgen.mtl_text(groups), encoding="utf-8")
+            files.update({
+                "obj": str(obj_path),
+                "mtl": str(mtl_path),
+                "objSha256": hashlib.sha256(obj_text.encode("utf-8")).hexdigest(),
+            })
+            meta = {
+                "schema": meshgen.SCHEMA,
+                "kind": kind, "seed": seed, "detail": detail, "size": size,
+                "units": meshgen.UNIT,
+                "model": model_name, "parent": parent,
+                "geometryHash": digest,
+                "stats": stats,
+                "groups": [
+                    {"name": g["name"], "material": g["material"], "color": g["color"],
+                     "vertices": len(g["points"]), "triangles": len(g["faces"])}
+                    for g in groups
+                ],
+                "generatedBy": "roblox-bridge/meshgen.py",
+            }
+            json_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            files["metadata"] = str(json_path)
+        except OSError as exc:
+            warnings.append(f"Could not write mesh files under {out_dir}: {exc}")
+
+    png = None
+    if bool(args.get("preview", True)):
+        png = meshgen.render_preview_png(groups, width=width, height=height)
+        if want_files and files.get("metadata"):
+            try:
+                preview_path = out_dir / f"{stem}.png"
+                preview_path.write_bytes(png)
+                files["preview"] = str(preview_path)
+            except OSError as exc:
+                warnings.append(f"Could not write the preview PNG: {exc}")
+
+    effective_mode = requested_mode
+    if requested_mode == "studio" and client is None:
+        raise ValueError("mode='studio' needs a Studio peer; use mode='auto' or 'file'")
+    if client is not None and getattr(client, "read_only", False):
+        effective_mode = "file"
+        warnings.append("This client is a read-only Inspector; the mesh was written to files and not built in Studio.")
+    elif requested_mode == "auto" and client is None:
+        effective_mode = "file"
+        warnings.append("No Studio peer was given; only files and the preview were produced.")
+
+    studio = {"attempted": False, "status": "skipped", "reason": None}
+    luau_report = None
+    if effective_mode != "file" and client is not None:
+        code = meshgen.build_luau(
+            groups, parent=parent, model_name=model_name, position=position,
+            rotation_y=rotation, anchored=bool(args.get("anchored", True)),
+            can_collide=bool(args.get("canCollide", True)),
+            cast_shadow=bool(args.get("castShadow", True)),
+            collision_fidelity=collision_fidelity, render_fidelity=render_fidelity,
+            replace_existing=bool(args.get("replaceExisting", True)),
+        )
+        check = check_luau_source(code, "generate_mesh.lua")
+        luau_report = {
+            "syntaxOk": check.get("syntaxOk"),
+            "undefinedGlobals": [g.get("symbol") for g in check.get("undefinedGlobals", [])],
+            "toolchainAvailable": check.get("toolchainAvailable"),
+            "bytes": check.get("bytes"),
+            "target": "execute_luau", "dm": "edit",
+        }
+        if check.get("syntaxOk") is False:
+            raise ValueError("generated Luau failed its own syntax check: "
+                             + "; ".join(check.get("compileErrors", [])[:3]))
+        if not check.get("toolchainAvailable"):
+            warnings.append("No local Luau toolchain: the generated builder source was not statically checked.")
+        studio["attempted"] = True
+        try:
+            result = execute_tool(client, "execute_luau", {
+                "code": code, "dm": "edit", "validateSyntax": True,
+                "timeout": 120, "peerId": peer_id,
+            })
+            value = result.get("value") if isinstance(result, dict) else None
+            if value is None and isinstance(result, dict):
+                returned = result.get("returned")
+                if isinstance(returned, str) and returned.strip().startswith("{"):
+                    try:
+                        value = json.loads(returned)
+                    except ValueError:
+                        value = None
+            if isinstance(value, dict):
+                studio = dict(value)
+                studio["attempted"] = True
+                studio.setdefault("status", "unverified_response")
+                if studio["status"] == "unverified_response":
+                    warnings.append("The Studio call returned no mesh status; treat the MeshPart as unverified.")
+            else:
+                studio = {
+                    "attempted": True,
+                    "status": "unverified_response",
+                    "detail": "execute_luau returned no structured status; the mesh is not proven in Studio.",
+                    "returned": (result or {}).get("returned") if isinstance(result, dict) else None,
+                }
+                warnings.append("The Studio call returned no structured status; treat the MeshPart as unverified.")
+        except GateError as exc:
+            # The nested execute_luau job is write-classified, so a bridge running
+            # with --require-confirm=write/all asks a human first. That is the gate
+            # working; report it as its own status instead of a generic failure.
+            studio = {"attempted": True, "status": "confirmation_required",
+                      "reason": getattr(exc, "reason", "confirm_required"),
+                      "detail": getattr(exc, "message", str(exc))}
+            warnings.append("The confirmation gate needs an operator decision before the mesh job runs; "
+                            "files and the preview were still produced.")
+        except NoPeerError as exc:
+            if requested_mode == "studio":
+                raise ValueError("Studio build failed: no Studio peer is connected") from exc
+            studio = {"attempted": True, "status": "no_peer_or_error",
+                      "detail": "no_peer: the bridge is up but no Studio peer is connected"}
+            warnings.append("No Studio peer is connected; files and the preview were still produced.")
+        except (BridgeTransportError, TimeoutError, ValueError) as exc:
+            if requested_mode == "studio":
+                raise ValueError(f"Studio build failed: {exc}") from exc
+            studio = {"attempted": True, "status": "no_peer_or_error", "detail": str(exc)}
+            warnings.append(f"Studio build was not possible ({exc}); files and preview were still produced.")
+    elif effective_mode == "file" and requested_mode != "file":
+        studio["reason"] = "forced_file_mode"
+    if studio.get("status") == "no_peer_or_error" and requested_mode != "studio":
+        effective_mode = "file"
+
+    next_steps = []
+    status = studio.get("status")
+    if status == "created":
+        next_steps.append(
+            f"Verify in Studio: select {parent}.{model_name}, or re-run `export_geometry` on it; "
+            "the whole prop is one Ctrl+Z because it ran as a single execute_luau job.")
+    elif status == "editable_mesh_unavailable":
+        next_steps.append(
+            "This Studio build lacks EditableMesh/CreateMeshPartAsync. Import the returned OBJ with "
+            "Studio's 3D Importer (File > 3D Importer) and re-parent the MeshPart under "
+            f"{parent}, or run this tool on a peer whose `mesh_capabilities` reports creation_verified.")
+    elif status == "confirmation_required":
+        next_steps.append(
+            "Approve the pending execute_luau confirmation in the dashboard (or rerun the bridge "
+            "without --require-confirm for this session), then call generate_mesh again with "
+            "mode='studio'; the OBJ is already written.")
+    elif status == "unverified_response":
+        next_steps.append(
+            "The peer answered without a mesh status, so nothing is proven in Studio. Run "
+            "`mesh_capabilities` on it; if creation is verified, retry mode='studio', otherwise "
+            "import the OBJ with the 3D Importer.")
+    elif status in ("no_peer_or_error", "failed", "partial"):
+        next_steps.append(
+            "Nothing is proven in Studio. Check `mesh_capabilities` on the target peer, then retry "
+            "mode='studio'; the OBJ is a working fallback.")
+    if files.get("obj"):
+        next_steps.append(f"OBJ: {files['obj']} (Y up, studs) — import or inspect it offline.")
+    if not next_steps:
+        next_steps.append("Files only: OBJ/MTL and the preview PNG were written; no Studio peer was touched.")
+
+    payload = {
+        "ok": True,
+        "schema": meshgen.SCHEMA,
+        "kind": kind, "seed": seed, "detail": detail, "size": size,
+        "units": meshgen.UNIT,
+        "mode": {"requested": requested_mode, "effective": effective_mode,
+                 "studioAttempted": bool(studio.get("attempted"))},
+        "model": {
+            "name": model_name, "parent": parent,
+            "position": position, "rotationY": rotation,
+            "groups": [{"name": g["name"], "material": g["material"], "color": g["color"]} for g in groups],
+        },
+        "stats": stats,
+        "geometryHash": digest,
+        "files": files,
+        "studio": studio,
+        "luau": luau_report,
+        "warnings": warnings,
+        "nextSteps": next_steps,
+    }
+    if png is not None:
+        payload["_mcp_image_png_b64"] = _b64.b64encode(png).decode("ascii")
+    return payload
 
 
 def perf_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
@@ -6786,14 +8509,20 @@ def perf_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) -> 
     counts, meshes, models, unanchored, bad_queries, total = {}, 0, 0, 0, 0, 0
     stack = [root]
     while stack:
-        node = stack.pop(); total += 1
-        cls = node.get("className", "Instance"); counts[cls] = counts.get(cls, 0) + 1
+        node = stack.pop()
+        total += 1
+        cls = node.get("className", "Instance")
+        counts[cls] = counts.get(cls, 0) + 1
         props = {**(node.get("properties") or {}), **(node.get("structuredProperties") or {})}
-        if cls == "MeshPart": meshes += 1
-        if cls == "Model": models += 1
+        if cls == "MeshPart":
+            meshes += 1
+        if cls == "Model":
+            models += 1
         if cls in ("Part", "MeshPart", "WedgePart", "CornerWedgePart", "UnionOperation", "TrussPart", "SpawnLocation", "Seat", "VehicleSeat"):
-            if props.get("Anchored") is False or str(props.get("Anchored")).lower() == "false": unanchored += 1
-            if (props.get("CanQuery") is False or str(props.get("CanQuery")).lower() == "false") and (props.get("CanCollide") is True or str(props.get("CanCollide")).lower() == "true"): bad_queries += 1
+            if props.get("Anchored") is False or str(props.get("Anchored")).lower() == "false":
+                unanchored += 1
+            if (props.get("CanQuery") is False or str(props.get("CanQuery")).lower() == "false") and (props.get("CanCollide") is True or str(props.get("CanCollide")).lower() == "true"):
+                bad_queries += 1
         stack.extend(node.get("children") or [])
     part_count = sum(counts.get(c, 0) for c in ("Part", "MeshPart", "WedgePart", "CornerWedgePart", "UnionOperation", "TrussPart", "SpawnLocation", "Seat", "VehicleSeat"))
     risk = "high" if part_count >= 8000 else "elevated" if part_count >= 3000 or meshes >= 1500 else "moderate" if part_count >= 1000 else "low"
@@ -6855,7 +8584,10 @@ def export_place_rbxlx_helper(client: BridgeClient, args: dict, peer_id: str = N
     from rbxmx_pipeline import serialize_place_to_rbxlx
 
     kit = find_kit_root()
-    out_file = Path(args.get("outputFile") or (kit / "models" / "StarterPlace.rbxlx")).expanduser()
+    out_file = (
+        safe_import_path(args["outputFile"], must_exist=False, suffixes=(".rbxlx",))
+        if args.get("outputFile") else (kit / "models" / "StarterPlace.rbxlx")
+    )
     services_map = {}
 
     if args.get("offlineStarterPlace") or not client.health().get("studio_connected"):
@@ -6918,7 +8650,7 @@ def export_place_rbxlx_helper(client: BridgeClient, args: dict, peer_id: str = N
 def import_place_rbxlx_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
     from rbxmx_pipeline import parse_rbxlx_place
 
-    fp = Path(args["filePath"]).expanduser()
+    fp = safe_import_path(args["filePath"], suffixes=(".rbxlx",))
     if not fp.is_file():
         raise FileNotFoundError(f".rbxlx file not found: {fp}")
     services, stats = parse_rbxlx_place(fp.read_text(encoding="utf-8"), strip_scripts=bool(args.get("stripScripts", False)))
@@ -6959,7 +8691,11 @@ def open_cloud_action_helper(args: dict) -> dict:
 
     if action == "publish_place":
         pid = int(args["placeId"])
-        pfile = Path(args["placeFile"]).expanduser()
+        # v6.1.0 (P0-S4): this read any local file the bridge user could open and
+        # uploaded it to Roblox's API — an exfiltration primitive dressed as a
+        # publish step (`placeFile:"~/.ssh/id_rsa"`). Import roots only, and the
+        # extension is now checked instead of merely sniffed.
+        pfile = safe_import_path(args["placeFile"], suffixes=(".rbxlx", ".rbxl"))
         if not pfile.is_file():
             raise FileNotFoundError(f"Place file not found: {pfile}")
         raw = pfile.read_bytes()
@@ -7032,16 +8768,16 @@ def import_image_helper(client: BridgeClient, args: dict, peer_id: str = None) -
         raw_bytes = encode_png_rgba(w, h, rgba)
         default_stem = preset
     elif args.get("repoAsset"):
-        rel_clean = args["repoAsset"].replace("\\", "/").lstrip("/")
-        cand = images_dir / rel_clean
-        if not cand.is_file():
-            raise FileNotFoundError(f"Repo asset not found: {cand}")
+        # v6.1.0 (P0-S4): confined to assets/images/. `"../registry.json"` used
+        # to read 3.7 MB from outside the kit and echo it back as an asset uri.
+        cand = safe_local_path(images_dir, args["repoAsset"], must_exist=True, allow_dir=False)
+        rel_clean = cand.relative_to(images_dir.resolve()).as_posix()
         raw_bytes = cand.read_bytes()
         ext = cand.suffix.lower() or ".png"
         default_stem = cand.stem
         rel_override = rel_clean
     elif args.get("filePath"):
-        src_p = Path(args["filePath"]).expanduser()
+        src_p = safe_import_path(args["filePath"], suffixes=(".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".tga"))
         if not src_p.is_file():
             raise FileNotFoundError(f"Image file not found: {src_p}")
         raw_bytes = src_p.read_bytes()
@@ -7057,10 +8793,13 @@ def import_image_helper(client: BridgeClient, args: dict, peer_id: str = None) -
                 ext = ".bmp"
         raw_bytes = _b64.b64decode(b64_in)
     elif args.get("imageUrl"):
-        req = urllib.request.Request(args["imageUrl"], headers={"User-Agent": f"ArenaRobloxMCP/{MCP_SERVER_VERSION}"})
+        # v6.1.0 (P0-S4): http(s) only, and never at the operator's own machine
+        # or a cloud metadata endpoint.
+        fetch_url = safe_url(args["imageUrl"])
+        req = urllib.request.Request(fetch_url, headers={"User-Agent": f"ArenaRobloxMCP/{MCP_SERVER_VERSION}"})
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw_bytes = resp.read()
-        url_path = args["imageUrl"].split("?", 1)[0]
+        url_path = fetch_url.split("?", 1)[0]
         if Path(url_path).suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp"):
             ext = Path(url_path).suffix.lower()
         default_stem = Path(url_path).stem or "remote_image"
@@ -7073,12 +8812,19 @@ def import_image_helper(client: BridgeClient, args: dict, peer_id: str = None) -
     safe_stem = _re.sub(r"[^A-Za-z0-9_\-]", "_", Path(raw_name).stem) or "image"
     subdir = _re.sub(r"[^A-Za-z0-9_/\-]", "", args.get("saveSubdir") or "imported").strip("/") or "imported"
     rel_path = rel_override or f"{subdir}/{safe_stem}{ext}"
+    # v6.1.0 (P0-S4): the character filter above stops most escapes but not a
+    # bare ".." segment; resolve inside assets/images/ before any write.
+    out_path = safe_local_path(images_dir, rel_path)
+    rel_path = out_path.relative_to(images_dir.resolve()).as_posix()
 
     repo_saved_path = None
     if args.get("saveToRepo", True):
-        out_path = images_dir / rel_path
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(raw_bytes)
+        # v6.1.0 (P1-B3): written atomically, and the manifest is updated only
+        # afterwards — so a crash between the two cannot leave a half-written PNG
+        # for the manifest to index (the manifest files are replaced atomically
+        # too, inside update_repo_asset_manifest).
+        from image_pipeline import _atomic_write_bytes
+        _atomic_write_bytes(out_path, raw_bytes)
         repo_saved_path = str(out_path)
 
     # 1. Install into local Roblox Studio `content/arena_assets/...` when Studio exists locally
@@ -7165,7 +8911,12 @@ def import_image_helper(client: BridgeClient, args: dict, peer_id: str = None) -
 
 
 def import_images_batch_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
-    from image_pipeline import find_kit_root, install_into_studio_content, update_repo_asset_manifest
+    from image_pipeline import (
+        _atomic_write_bytes,
+        find_kit_root,
+        install_into_studio_content,
+        update_repo_asset_manifest,
+    )
 
     kit = find_kit_root()
     images_dir = kit / "assets" / "images"
@@ -7174,9 +8925,14 @@ def import_images_batch_helper(client: BridgeClient, args: dict, peer_id: str = 
 
     items = []
     if explicit_files:
-        file_list = [Path(p).expanduser() for p in explicit_files]
+        # v6.1.0 (P0-S4): both the explicit list and the scan directory were
+        # `Path(...).expanduser()`, so a prompt-injected agent could read any
+        # image on the host and have it installed into Studio / the kit.
+        file_list = [safe_import_path(p, suffixes=(".png", ".jpg", ".jpeg", ".bmp"))
+                     for p in explicit_files]
     else:
-        scan_dir = Path(args["directory"]).expanduser() if args.get("directory") else images_dir
+        scan_dir = (safe_import_path(args["directory"], must_exist=True)
+                    if args.get("directory") else images_dir)
         file_list = [
             f for f in sorted(scan_dir.rglob("*"))
             if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp")
@@ -7189,8 +8945,7 @@ def import_images_batch_helper(client: BridgeClient, args: dict, peer_id: str = 
         except ValueError:
             rel = f"{subdir}/{f.name}"
             dest = images_dir / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(raw)
+            _atomic_write_bytes(dest, raw)
         inst = install_into_studio_content(raw, rel)
         items.append({"file": str(f), "relPath": rel, "uri": inst["uri"], "localInstalled": inst["installed"]})
 
@@ -7348,6 +9103,24 @@ def spawn_prefab_helper(client: BridgeClient, args: dict, peer_id: str = None) -
 BUS_FALLBACK = (
     "Live bus state is unavailable (bridge offline, read-only client, or the bus is empty). "
     "Work from the handoff brief you were given and state any assumption you had to make."
+)
+
+#: v6.1.0 (P5-M3). Same contract as `BUS_FALLBACK`: a prompt that cannot read live state
+#: says so in the text it hands the agent, rather than rendering an empty section that reads
+#: like "nothing wrong here". An absent measurement must never look like a clean one.
+POLICY_FALLBACK = (
+    "Live bridge posture is UNAVAILABLE (no bridge connection, or `mcp://bridge/policy` "
+    "refused). Nothing below is a measurement: read the resource yourself before concluding "
+    "anything, and mark every posture claim in your report `unverified` until you have."
+)
+KIT_INTEGRITY_FALLBACK = (
+    "The kit integrity check could not run (see the error above). Do not assume the kit is "
+    "clean: run `audit_kit_integrity` yourself and work from its counters."
+)
+PEER_FALLBACK = (
+    "No Studio peer state is available (no bridge connection, or no Studio is attached). "
+    "Specs can still be written and statically checked; they CANNOT be executed from here, "
+    "so any claim that a spec passes is a claim you must hand to an operator."
 )
 
 
@@ -7605,7 +9378,7 @@ def device_simulator_helper(client: BridgeClient, args: dict, peer_id: str = Non
         try:
             dpi = float(args["density"])
         except (TypeError, ValueError):
-            raise ValueError("`density` must be a number of DPI")
+            raise ValueError("`density` must be a number of DPI") from None
         if not 72 <= dpi <= 10000:
             raise ValueError("`density` must be between 72 and 10000 DPI")
     if args.get("profile") is not None:
@@ -7661,6 +9434,114 @@ def device_simulator_helper(client: BridgeClient, args: dict, peer_id: str = Non
     result["warnings"] = warnings
     result["baseline"] = PLAYTEST_API_BASELINE["StudioDeviceSimulatorService"]
     return result
+
+
+def run_testez_suite_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """`run_testez_suite` — install a local `tests/` dir into Studio and run it.
+
+    Composes primitives that already exist rather than adding a Studio capability: build a
+    scratch container (one ModuleScript per `*.spec.lua` plus a runner), hand the runner to
+    `run_studio_tests` — which is the StudioTestService path, so the session is reported and
+    its injected runner torn down by that machinery — then delete the container. The place is
+    left exactly as it was found unless `keepContainer` is set, and the report says which
+    runner Studio actually used, because a green run under the bundled shim is not a green
+    run under TestEZ.
+    """
+    from testez_runner import DEFAULT_CONTAINER, RUNNER_NAME, RUNNER_SOURCE, scan_spec_dsl
+
+    args = args if isinstance(args, dict) else {}
+    repo_root = Path(__file__).resolve().parent.parent
+    tests_arg = str(args.get("testsDir") or "").strip()
+    if not tests_arg:
+        raise ValueError("testsDir is required: a directory of *.spec.lua relative to the repository root")
+    tests_dir = safe_local_path(repo_root, tests_arg, must_exist=True, allow_dir=True)
+    specs = sorted(path for path in tests_dir.glob("*.spec.lua") if path.is_file())
+    if not specs:
+        raise ValueError(f"no *.spec.lua under {tests_arg}")
+    try:
+        asked = int(args.get("maxSpecs", 50))
+    except Exception:  # noqa: BLE001
+        asked = 50
+    # Clamp toward the *stricter* bound: a nonsense maxSpecs must never install more specs
+    # than asked for, so 0 means 1 rather than falling back to the 50-spec default.
+    cap = max(1, min(asked, 200))
+    if len(specs) > cap:
+        raise ValueError(f"{len(specs)} specs under {tests_arg}, over maxSpecs={cap}")
+
+    container = str(args.get("container") or DEFAULT_CONTAINER).strip()
+    if not re.fullmatch(r"(game\.)?[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,12}", container):
+        raise ValueError("container must be a dot-separated instance path such as ServerStorage.ArenaTestSuites")
+    parent_path, _, leaf = container.rpartition(".")
+    if not parent_path:
+        raise ValueError("container must live inside a service, e.g. ServerStorage.ArenaTestSuites")
+
+    children = []
+    shim_gaps = []
+    for spec in specs:
+        base = spec.name[: -len(".spec.lua")]
+        source = spec.read_text(encoding="utf-8")
+        scan = scan_spec_dsl(source)
+        gaps = sorted(set(scan["unsupportedDsl"]) | set(scan["unsupportedMatchers"]))
+        if gaps:
+            shim_gaps.append({"spec": f"{base}.spec", "unsupported": gaps})
+        children.append({
+            "name": f"{base}.spec",
+            "className": "ModuleScript",
+            "source": source,
+        })
+    children.append({"name": RUNNER_NAME, "className": "ModuleScript", "source": RUNNER_SOURCE})
+
+    # `build_tree` is a *tool*; the Studio job kind it submits is `build`. Same for `delete`.
+    _unwrap_job(client.submit_job("build", {
+        "parent": parent_path,
+        "tree": [{"name": leaf, "className": "Folder", "replaceExisting": True, "children": children}],
+        "select": False,
+    }, note="testez_suite_install", wait=90.0, dm="edit", peer_id=peer_id))
+
+    run_args = {
+        "mode": str(args.get("mode") or "run"),
+        "module": f"{container}.{RUNNER_NAME}",
+        "timeoutSec": args.get("timeoutSec"),
+        "collectClientLogs": bool(args.get("collectClientLogs", False)),
+    }
+    if args.get("testezPath"):
+        run_args["args"] = {"testezPath": str(args.get("testezPath"))}
+    try:
+        session = run_studio_tests_helper(client, run_args, peer_id=peer_id)
+    finally:
+        # The container goes whether the suite passed, failed or threw: a scratch install
+        # that survives a failed run is the next agent's mystery Folder.
+        if args.get("keepContainer"):
+            removed = "kept (keepContainer)"
+        else:
+            try:
+                _unwrap_job(client.submit_job("delete", {"paths": [container]},
+                                              note="testez_suite_cleanup", wait=20.0, dm="edit",
+                                              peer_id=peer_id))
+                removed = True
+            except Exception as exc:  # noqa: BLE001 - report the residue, do not mask the result
+                removed = f"NOT removed, delete {container} yourself: {exc}"
+
+    return {
+        "testsDir": tests_arg,
+        "container": container,
+        "installed": len(specs),
+        "specs": [spec.name[: -len(".spec.lua")] for spec in specs],
+        "maxSpecs": cap,
+        "runnerModule": RUNNER_NAME,
+        "shimGaps": shim_gaps[:25],
+        "shimGapsTotal": len(shim_gaps),
+        "containerRemoved": removed,
+        "session": session,
+        "ok": bool(isinstance(session, dict) and session.get("ok")),
+        "note": ("Per-spec results come from Studio. The `runner` field in the suite report "
+                 "names what actually ran the specs: a TestEZ the place provides, or the "
+                 "bundled shim. CI cannot execute Luau, so this tool is operator-verify."
+                 + ("" if not shim_gaps else
+                    " shimGaps lists specs using TestEZ features the bundled shim does not "
+                    "implement; under real TestEZ they are fine, under the shim those "
+                    "assertions would never run, so a green report would mean nothing.")),
+    }
 
 
 def run_studio_tests_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
@@ -8281,14 +10162,34 @@ def synthesize_sound_effect_helper(client: BridgeClient, args: dict, peer_id: st
 
 
 # ---------------------------------------------------------------------------
-# Group J Helpers (v6.0.0): Plugin & Playtest Controller, Network Security
+# Group J Helpers (v6.1.0): Plugin & Playtest Controller, Network Security
 #                           Auditor, Cutscene Sequencer, UI Theme Pack
 # ---------------------------------------------------------------------------
 
 PLUGIN_VERSION_MATRIX = [
     {
-        "version": "6.0.0",
+        "version": "6.5.0",
         "status": "current",
+        "highlights": [
+            "Workflow canvas: one board of agents, tasks and the work between them, with operator push (assign, directive, new task) and pull (result, review) controls",
+            "`GET`/`POST /api/workflow` and the `workflow_board` MCP tool read and drive the same board; `workflow_brief` renders it as a markdown/text/HTML standup",
+            "Task results can be pulled off the board and reviewed (`approved` / `changes_requested`, which reopens the task for its assignee)",
+            "Dashboard tab 9 draws the canvas with drag-to-place cards, lane filters and a live 2.5 s refresh that stops when the tab is hidden",
+        ],
+    },
+    {
+        "version": "6.1.0",
+        "status": "legacy_supported",
+        "highlights": [
+            "Security release: the plugin's baked credential is a dedicated, revocable write token minted by `setup.py` — never the owner `bridge.token`",
+            "`?token=` is accepted only on `/api/poll` and `/api/result` (the routes `HttpService:RequestAsync` cannot send headers on); everything else is header-only",
+            "The demo placeholder `arena-demo-7f3a` is refused by `TokenStore.authenticate`, so an unconfigured plugin can never authenticate",
+            "Confirmation-gate parity: `--require-confirm` now also covers jobs enqueued over `POST /api/jobs`",
+        ],
+    },
+    {
+        "version": "6.0.0",
+        "status": "legacy_supported",
         "highlights": [
             "Built-in Roblox Studio DockWidgetPluginGui Dashboard (`ArenaBridgeDashboardV6`) + `Arena v6 UI` toolbar button",
             "Bulletproof Playtest Stop: `EndTest` + `LeaveTest` fallback, idempotent already-stopped handling, automatic `__ArenaTestRunner_*` purge, and `/api/poll?goodbye=1` unload beacon",
@@ -8324,7 +10225,7 @@ def _parse_ver_tuple(ver_str: str) -> tuple:
 def manage_plugin_and_playtest_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
     action = str(args.get("action") or "status").strip().lower()
     plugin_file = Path(__file__).resolve().parent / "ArenaBridge.lua"
-    bundled_ver = "6.0.0"
+    bundled_ver = "6.5.0"
     if plugin_file.is_file():
         m = re.search(r'local PLUGIN_VERSION = "([0-9.]+)"', plugin_file.read_text(encoding="utf-8"))
         if m:
@@ -8349,7 +10250,7 @@ def manage_plugin_and_playtest_helper(client: BridgeClient, args: dict, peer_id:
             "action": "install_local",
             "installedToOsPlugins": bool(installed_ok),
             "bundledPluginVersion": bundled_ver,
-            "note": "Restart Roblox Studio once (or reload plugins) for the updated ArenaBridge.lua v6.0.0 to take effect.",
+            "note": "Restart Roblox Studio once (or reload plugins) for the updated ArenaBridge.lua v6.1.0 to take effect.",
         }
 
     if action == "evict_stale_peers":
@@ -8456,7 +10357,11 @@ def audit_network_security_helper(client: BridgeClient, args: dict, peer_id: str
                 })
 
     if args.get("localDir"):
-        ldir = Path(args["localDir"]).expanduser()
+        # v6.1.0 (P0-S4): an offline "network audit" that reads `.lua`/`.luau`
+        # from any directory the bridge user can open, and quotes the offending
+        # lines back. Import roots only; a path outside them now fails loudly
+        # instead of being silently skipped.
+        ldir = safe_import_path(args["localDir"], must_exist=True)
         if ldir.is_dir():
             for lf in sorted(ldir.rglob("*")):
                 if lf.is_file() and lf.suffix.lower() in (".lua", ".luau"):
@@ -8657,7 +10562,7 @@ def build_cutscene_sequence_helper(client: BridgeClient, args: dict, peer_id: st
 
     module_source = (
         "--!strict\n"
-        f"-- CutsceneSequence_{seq_name}.lua — Generated by Arena MCP v6.0.0\n\n"
+        f"-- CutsceneSequence_{seq_name}.lua — Generated by Arena MCP v6.1.0\n\n"
         "return {\n"
         f"\tid = {json.dumps(seq_name)},\n"
         f"\ttitle = {json.dumps(spec['title'])},\n"
@@ -8768,7 +10673,7 @@ def generate_ui_theme_pack_helper(client: BridgeClient, args: dict, peer_id: str
 
     module_source = (
         "--!strict\n"
-        f"-- UIThemeTokens_{theme_name}.lua — Generated by Arena MCP v6.0.0\n\n"
+        f"-- UIThemeTokens_{theme_name}.lua — Generated by Arena MCP v6.1.0\n\n"
         "return {\n"
         f"\ttheme = {json.dumps(theme_name)},\n"
         f"\tbackground = Color3.new({bg[0]}, {bg[1]}, {bg[2]}),\n"
@@ -8977,8 +10882,12 @@ def import_ui_from_web_helper(client: BridgeClient, args: dict, peer_id: str = N
     corner_px = 16 if "rounded-2xl" in lower_html else (12 if "rounded-xl" in lower_html else 10)
 
     # Parse interactive buttons and labels from HTML tags
+    # `\b` after the tag alternation: without it `<pre>` matched as a `<p>` and
+    # swallowed every sibling up to the next real `</p>`, so a page with a
+    # `<pre>` block converted almost nothing (found when the workflow canvas put
+    # a `</p>` after one).
     tag_matches = re.findall(
-        r"<(h1|h2|h3|button|span|p|label)[^>]*>(.*?)</\1>",
+        r"<(h1|h2|h3|button|span|p|label)\b[^>]*>(.*?)</\1>",
         raw_html,
         flags=re.IGNORECASE | re.DOTALL,
     )
@@ -10124,9 +12033,130 @@ def _bus_lines(client, include_tasks: bool = True, tasks_include_done: bool = Fa
     return "\n".join(lines)
 
 
+def _policy_lines(client) -> str:
+    """Compact live posture for prompt rendering; never raises."""
+    if client is None:
+        return POLICY_FALLBACK
+    try:
+        policy = client.ops_action({"action": "policy"})
+    except Exception:  # noqa: BLE001 - a dead bridge degrades the prompt, it does not break it
+        return POLICY_FALLBACK
+    if not isinstance(policy, dict) or "riskLevel" not in policy:
+        return POLICY_FALLBACK
+    auth = policy.get("auth") or {}
+    gate = policy.get("confirmGate") or {}
+    net = policy.get("network") or {}
+    bind = net.get("bind") or {}
+    cors = net.get("cors") or {}
+    tunnel = policy.get("tunnel") or {}
+    tokens = auth.get("tokens") or {}
+    by_role = tokens.get("byRole") or {}
+    lines = [
+        "Bridge posture (read live when this prompt was rendered, so re-read before concluding):",
+        f"  riskLevel: {policy.get('riskLevel')} | exposed: {policy.get('exposed')} | "
+        f"actionable risks: {policy.get('actionableRisks')}",
+        f"  auth: {auth.get('mode')} | read-only: {auth.get('readOnly')} | tokens: "
+        f"{tokens.get('count')} ({tokens.get('active')} active, {tokens.get('revoked')} revoked, "
+        f"{tokens.get('expired')} expired) by role {by_role}",
+        f"  confirm gate: {gate.get('mode')} covering {gate.get('gatedToolCount')} tools"
+        + (f" + job kinds {gate.get('gatedJobKinds')}" if gate.get("gatedJobKinds") else "")
+        + f" | destructiveHint tools not gated: {gate.get('destructiveNotGated') or 'none'}",
+        f"  bind: {bind.get('host')}:{bind.get('port')} "
+        f"({'PUBLIC' if bind.get('public') else 'loopback'}) | tunnel: {tunnel.get('state')}"
+        + (f" at {tunnel.get('publicUrl')}" if tunnel.get("publicUrl") else ""),
+        f"  body cap: {net.get('maxBodyBytes')} bytes | CORS allowlist: "
+        f"{cors.get('allowlist') or '[]'} ({cors.get('policy')})",
+    ]
+    risks = policy.get("risks") or []
+    if risks:
+        lines.append("  risks, worst first:")
+        for risk in risks[:10]:
+            lines.append(f"    - [{risk.get('severity')}] {risk.get('id')}: {risk.get('message')}")
+            lines.append(f"      fix: {risk.get('fix')}")
+    else:
+        lines.append("  risks: none reported by policy_report().")
+    return "\n".join(lines)
+
+
+def _kit_integrity_lines() -> str:
+    """Compact live kit cross-check for prompt rendering; never raises. Offline: no peer."""
+    try:
+        got = kit_integrity_cached_report()
+    except Exception as exc:  # noqa: BLE001
+        return f"{KIT_INTEGRITY_FALLBACK}\n(error: {exc})"
+    report = got.get("report") or {}
+    checked = report.get("checked") or {}
+    counts = report.get("counts") or {}
+    findings = ", ".join(
+        f"{label} {report.get(key, 0)}" for label, key in (
+            ("missingFromDisk", "missingFromDiskTotal"),
+            ("unregisteredOnDisk", "unregisteredOnDiskTotal"),
+            ("rowProblems", "rowProblemsTotal"),
+            ("lockDrift", "lockDriftTotal"),
+            ("assetsLuaDrift", "assetsLuaDriftTotal"),
+            ("manifestDrift", "manifestDriftTotal"),
+            ("hashMismatches", "hashMismatchesTotal"),
+        )
+    )
+    manifest = ("checked" if report.get("manifestChecked")
+                else f"SKIPPED ({checked.get('manifest', 'reason not given')})")
+    lines = [
+        f"Kit integrity (checked live, offline - no Studio peer needed; "
+        f"cache age {got.get('ageSeconds')}s):",
+        f"  ok: {report.get('ok')} | registry rows {checked.get('registryRows')} | "
+        f"asset files on disk {checked.get('assetFilesOnDisk')} | lock entries "
+        f"{checked.get('lockEntries')} | Assets.lua URIs {checked.get('assetsLuaUris')}",
+        f"  asset types: {counts}",
+        f"  manifest leg: {manifest}"
+        + (f" (count {checked.get('manifestCount')}, audio {checked.get('manifestAudioCount')})"
+           if report.get("manifestChecked") else ""),
+        f"  hashes sampled: {checked.get('hashesChecked')} (verifyHashes is off by default, so "
+        f"hashMismatches below is 0 because nothing was hashed, not because nothing is wrong)",
+        f"  findings: {findings}",
+    ]
+    errors = report.get("errors") or []
+    if errors:
+        lines.append("  errors:")
+        lines.extend(f"    - {e}" for e in errors[:10])
+    return "\n".join(lines)
+
+
+def _peer_lines(client) -> str:
+    """Compact Studio peer state for prompt rendering; never raises."""
+    if client is None:
+        return PEER_FALLBACK
+    try:
+        health = client.health() or {}
+    except Exception:  # noqa: BLE001
+        return PEER_FALLBACK
+    peers = health.get("peers") or []
+    if not health.get("studio_connected"):
+        return (f"{PEER_FALLBACK}\n(bridge answers, but studio_connected is false and "
+                f"{len(peers)} peers are registered)")
+    lines = [f"Studio peers: {len(peers)} registered, studio_connected true."]
+    for peer in peers[:6]:
+        # The peer dict calls it `place`, not `placeName`; a None interpolated into a prompt
+        # reads like a measurement of nothing.
+        lines.append(
+            f"  - {peer.get('peerId')} [{peer.get('dm')}] {peer.get('place') or '<unnamed place>'} "
+            f"(placeId {peer.get('placeId')}, plugin {peer.get('pluginVersion')}, "
+            f"{'online' if peer.get('online') else 'offline'}, "
+            f"last poll {round(peer.get('ageSeconds') or 0, 1)}s ago)")
+    lines.append("Specs CAN be executed against this peer with `run_testez_suite`.")
+    return "\n".join(lines)
+
+
 def get_mcp_prompt(name: str, arguments: dict = None, client=None) -> dict:
     arguments = arguments or {}
-    if name == "survey_and_architecture":
+    if name in ENTRY_PROMPT_NAMES:
+        # Live posture and bus lines are injected here, at render time, so a brief
+        # can never quote a state it did not read.
+        text = render_entry_prompt(
+            name, arguments,
+            policy_lines=_policy_lines(client) if client is not None else POLICY_FALLBACK,
+            bus_lines=_bus_lines(client) if client is not None else BUS_FALLBACK,
+        )
+    elif name == "survey_and_architecture":
         text = (
             "1. Call `get_studio_state` and `survey_place` to inspect the place structure, scripts, remotes, and tags.\n"
             "2. Map ServerScriptService entry scripts, ReplicatedStorage shared modules/remotes, and StarterPlayerScripts client controllers.\n"
@@ -10191,6 +12221,160 @@ def get_mcp_prompt(name: str, arguments: dict = None, client=None) -> dict:
             "2. Summarise as exactly five lines: done / in progress / blocked / who is idle / next claim.\n"
             "3. Name task ids, not vibes. If nothing changed, say so in one line instead of padding.\n"
             "4. Post the standup with `agent_bus {action:'post', kind:'status', subject:'standup'}`."
+        )
+    elif name == "security_review":
+        focus = arguments.get("focus") or "everything the posture report flags"
+        posture = _policy_lines(client)
+        text = (
+            "Review the security posture of THIS bridge and produce a report with evidence.\n"
+            f"Focus: {focus}\n\n"
+            f"{posture}\n\n"
+            "Ground rules, which matter more than the checklist:\n"
+            "- Every claim cites the call that produced it. A line you cannot evidence is a line "
+            "you mark `unverified` and attach the exact command that would verify it.\n"
+            "- This prompt proved nothing when it rendered: it copied what the bridge reported at "
+            "that moment. Posture can change a second later, so re-read before you conclude.\n"
+            "- Never paste a token value, hash or prefix into the report. `/api/policy` "
+            "deliberately carries no per-token rows; do not go and fetch them to decorate it.\n\n"
+            "Do this in order:\n"
+            "1. `resources/read mcp://bridge/policy`. Record `riskLevel`, `exposed`, and every "
+            "`risks[].id`. If `risks` is empty, say so and move on - do not invent findings.\n"
+            "2. For each risk, run the check that would confirm or refute it:\n"
+            "   - `auth_open` / `gate_mode_unrecognised` -> `GET /api/health` (public) for "
+            "`authMode` and `confirmGate.mode`; compare with what the operator actually passed to "
+            "`--require-confirm`. The valid modes are off | destructive | write | all, and "
+            "anything else silently means off.\n"
+            "   - `public_bind` -> `GET /api/policy` `network.bind`, then confirm from the host "
+            "(`ss -ltnp` / `netstat -an`) that the port really is on that interface.\n"
+            "   - `tunnel_open` -> `GET /api/tunnel` for the live state and public URL.\n"
+            "   - `cors_wildcard` -> `GET /api/policy` `network.cors`, then send a request with a "
+            "hostile `Origin:` header and read back `Access-Control-Allow-Origin`.\n"
+            "   - `destructive_not_gated` -> diff `destructiveHint` annotations against "
+            "`confirmGate.gatedTools`; name each tool and what it can do.\n"
+            "3. `GET /api/audit?verify=1` (admin): the hash chain must verify. Report the verified "
+            "height and any break - a broken chain means the log itself is evidence you cannot use.\n"
+            "4. `GET /api/tokens` (admin): roles in circulation, revoked and expired counts, "
+            "rate limits. Flag any admin-scoped token nobody recognises. Quote ids and labels, "
+            "never prefixes.\n"
+            "5. Now the P0 checklist, one line each, pass / fail / unverified plus the evidence:\n"
+            "   - S1 gate parity: a write-scoped token cannot enqueue a gated job over "
+            "`POST /api/jobs` while the gate is on (expect 403 with a pending requestId).\n"
+            "   - S2 owner-token disclosure: no route hands the owner credential to a limited "
+            "caller; `?token=` works only on `/api/poll` and `/api/result`.\n"
+            "   - S3 dashboard XSS: no inline handler or inline script is served, and the CSP has "
+            "no `'unsafe-inline'` for script.\n"
+            "   - S4 path confinement: every file-shaped tool argument refuses absolute paths, "
+            "`~` and `..` (try one; a refusal is the pass condition).\n"
+            "   - S5 safe defaults: loopback bind, a generated `bridge.token` at mode 0600, and "
+            "no shipped placeholder token anywhere.\n"
+            "   - S6 kit source: `/api/kit/catalog` will not serve module or asset *source* to an "
+            "unauthenticated or read-only caller.\n"
+            "6. Output: one verdict line, then a table of item | status | evidence | fix, then a "
+            "section listing every unverified item with the exact command an operator must run and "
+            "what a pass looks like. If you changed nothing, say so - this prompt is read-only by "
+            "intent and must not become a remediation run."
+        )
+    elif name == "kit_integrity_triage":
+        kit_root = arguments.get("kitRoot") or "the repository's own roblox-kit"
+        integrity = _kit_integrity_lines()
+        text = (
+            f"Triage and repair kit integrity drift in {kit_root}, safest step first.\n\n"
+            f"{integrity}\n\n"
+            "Read this before touching anything:\n"
+            "- The kit describes itself four times: `assets/registry.json`, the files on disk, "
+            "`assets/asset-lock.json`, and `modules/Assets.lua`. A finding tells you which two "
+            "disagree - fix the disagreement, never the symptom.\n"
+            "- `modules/Assets.lua` is GENERATED by `image_pipeline.py`. Never hand-edit it; "
+            "regenerate it. A hand-edit survives until the next regeneration and then vanishes.\n"
+            "- Never re-serialise a kit JSON file with `json.dumps`: the committed files keep "
+            "short arrays inline, and a default dump explodes them across thousands of lines. "
+            "Edit surgically or restore from git.\n"
+            "- `roblox-kit/assets/**` is 4,677 files under a hashed licence registry. If "
+            "`tools/verify_licences.py` fails, a file MOVED - you did not need to touch the "
+            "fetcher, and re-fetching is not the repair.\n\n"
+            "Repair order, and stop as soon as the report is clean:\n"
+            "1. Re-run read-only with hashes on: `audit_kit_integrity {verifyHashes: true}`. "
+            "Without it, `hashMismatches` is 0 because nothing was hashed.\n"
+            "2. `git status --porcelain roblox-kit/` and `git log --oneline -5 -- roblox-kit/`. "
+            "If the drift is uncommitted churn, `git checkout -- <path>` is the whole repair and "
+            "nothing else should run.\n"
+            "3. Classify each finding before fixing any of them:\n"
+            "   - `missingFromDisk` -> a registered file is gone. Restore it from git or from the "
+            "upstream source named in its registry row (`sourceUrl`, `provenance`). Do NOT delete "
+            "the registry row to make the error go away: that is how an asset silently leaves the "
+            "licence registry.\n"
+            "   - `unregisteredOnDisk` -> a stray file. Either register it properly (path, name, "
+            "assetType, sha256, bytes, license, provenance, category, thumbnail) or remove it. "
+            "Decide which by asking where it came from; a generated file belongs in neither.\n"
+            "   - `rowProblems` -> a malformed registry row (missing field, short sha256, a path "
+            "listed twice). Fix the row; the sha256 must be 64 lowercase hex chars of the file "
+            "that is actually there.\n"
+            "   - `lockDrift` -> `asset-lock.json` disagrees with the registry: bytes, the 16-hex "
+            "short sha (which must be a prefix of the registry's), `localUri` convention, an "
+            "orphaned `relPath`, a bucket count that no longer matches its asset types, or one "
+            "`relPath` under two keys. The registry is the source of truth; regenerate the lock "
+            "rather than editing entries by hand.\n"
+            "   - `assetsLuaDrift` -> regenerate with `python3 roblox-bridge/image_pipeline.py` "
+            "and re-check. Note the two asymmetric URI prefixes: images are "
+            "`rbxasset://arena_assets/<relPath>` while audio keeps its directory "
+            "(`rbxasset://arena_assets/audio/<relPath>`).\n"
+            "   - `manifestDrift` -> `python3 roblox-bridge/image_pipeline.py --check` shows it; "
+            "regenerating the manifest is the repair.\n"
+            "   - `hashMismatches` -> the file on disk is not the file that was registered. Treat "
+            "it as a corrupted or substituted asset: restore from git, and if git agrees with the "
+            "wrong bytes, the registry row is what needs correcting - say which, and why.\n"
+            "4. After any change: `audit_kit_integrity {verifyHashes: true}` again, then "
+            "`python3 tools/verify_licences.py`, then `python3 roblox-bridge/image_pipeline.py "
+            "--check`, then `git status --porcelain roblox-kit/` to prove you changed only what "
+            "you meant to.\n"
+            "5. Report: the finding, its classification, the repair, and the four commands above "
+            "with their output. If you decided NOT to repair something, say what it was and what "
+            "an operator has to decide."
+        )
+    elif name == "testez_first_workflow":
+        system = arguments.get("system") or "<category>/<system>"
+        behaviour = arguments.get("behaviour") or "<the behaviour you are about to write>"
+        peers = _peer_lines(client)
+        text = (
+            f"Build `{system}` spec-first: the test exists and fails for the right reason before "
+            f"the feature does.\nBehaviour to pin down: {behaviour}\n\n"
+            f"{peers}\n\n"
+            "The layout `roblox-kit/systems/CONVENTIONS.md` defines, per system:\n"
+            "`README.md`, `shared/XxxConfig.lua`, `shared/XxxMath.lua`, "
+            "`server/XxxService.server.lua`, `client/XxxUI.client.lua`, `tests/Xxx.spec.lua`.\n\n"
+            "Do this in order:\n"
+            "1. Write `tests/Xxx.spec.lua` FIRST. `--!nonstrict`, tabs, `describe` blocks per "
+            "concern, `it` blocks that name a behaviour and not a function. Put the pure logic in "
+            "`shared/XxxMath.lua` so the spec can require it without a DataModel - a spec that "
+            "needs `game` to run cannot run in CI at all.\n"
+            "2. Assert values, not shapes. `expect(f(x)).to.equal({literal})` compares table "
+            "*references* in TestEZ and so asserts nothing: compare element by element, or use "
+            "`to.be.near(expected, tolerance)` for floats.\n"
+            "3. Static-check before you run anything: `luau_check {path: "
+            "'roblox-kit/systems/<system>'}` (syntax, undefined globals, unused locals), then "
+            "`bash roblox-bridge/tools/check_globals.sh roblox-kit`. `luau-analyze` on kit Lua "
+            "reports `Unknown global 'game'/'Instance'/'warn'/'task'` as baseline noise - "
+            "`check_globals.sh` is the gate that knows about them.\n"
+            "4. Only now write the feature, until the spec's expectations are the ones you want.\n"
+            "5. Execute it: `run_testez_suite {testsDir: "
+            "'roblox-kit/systems/<system>/tests'}`. Read `runner` in the report before believing "
+            "the result - `bundled-shim` means your place has no TestEZ and the run used the "
+            "subset shim, which is NOT the same verdict. Read `shimGaps` too: a spec using a "
+            "construct the shim lacks would report green with its assertions never having run. "
+            "The tool installs a scratch container and deletes it again; if `containerRemoved` is "
+            "not true, delete `ServerStorage.ArenaTestSuites` yourself.\n"
+            "6. Be honest about the limits, in this order of strength:\n"
+            "   - proved here: it parses, its types check, no undefined globals, and pure "
+            "arithmetic can be transliterated and replayed outside Studio;\n"
+            "   - NOT proved here: that any spec passes under TestEZ in Studio, anything needing "
+            "a DataModel, replication, `task.wait`, players, or DataStore. Those are "
+            "operator-verify - hand over the exact `run_testez_suite` call and say what a pass "
+            "looks like.\n"
+            "7. Finish with the system's `README.md`: what it does, what it depends on, how to "
+            "install, which remotes it creates, numbered Studio verification steps using real "
+            "tool calls (`start_stop_play`, `get_console_output`, `execute_luau`), and its "
+            "origin. Verify the README's steps against the code you wrote - a README that "
+            "describes an API you did not ship is worse than no README."
         )
     elif name == "task_triage":
         snapshot = _bus_lines(client)
@@ -10774,14 +12958,21 @@ class MCPDispatcher:
         if responses is None:
             return self._err(msg_id, -32602, "tasks/update needs `inputResponses` for a task in input_required",
                              {"taskId": task_id, "requestId": request_id})
-        if not ctx.get("elicitation_capable"):
+        if not ctx.get("elicitation_capable") or not self.gate.trust_client_answers:
             # Answering here is claiming to carry a human's decision. A client
-            # that has not declared `elicitation` cannot make that claim; the
-            # operator answers out-of-band instead (POST /api/confirmations).
-            return self._err(msg_id, -32021,
-                             "This client has not declared the elicitation capability, so it may not answer "
-                             "a confirmation on a human's behalf",
+            # that has not declared `elicitation` cannot make that claim — and
+            # since v6.1.0 (P0-S1) a client that *has* declared it does not get
+            # the benefit of the doubt either, because the declaration arrives in
+            # per-request `_meta` that the caller writes. The operator answers
+            # out-of-band instead (POST /api/confirmations).
+            refused = ("This bridge does not accept a client's own answer to a confirmation "
+                       "(BRIDGE_TRUST_CLIENT_ELICITATION is not set)"
+                       if ctx.get("elicitation_capable") else
+                       "This client has not declared the elicitation capability, so it may not answer "
+                       "a confirmation on a human's behalf")
+            return self._err(msg_id, -32021, refused,
                              {"requiredCapability": "elicitation", "requestId": request_id,
+                              "trustClientElicitation": bool(self.gate.trust_client_answers),
                               "operatorAction": f"POST /api/confirmations {{\"action\":\"approve\",\"requestId\":\"{request_id}\"}}"})
         try:
             decision = self.gate.resolve(
@@ -11044,18 +13235,33 @@ class MCPDispatcher:
                 self._publish("mcp.confirm.applied", {"requestId": request_id, "tool": name,
                                                        "source": decided.get("source")})
                 return None
-            if not ctx.get("elicitation_capable"):
+            if not ctx.get("elicitation_capable") or not gate.trust_client_answers:
                 rec = gate.pending(request_id)
                 if rec is None:
                     return self._reprompt_or_error(
                         name, args,
                         GateError("unknown_request", "That confirmation is no longer pending; "
                                                       "re-issue the call."), ctx)
-                return self._input_required(name, args, rec, ctx, note=(
+                # v6.1.0 (P0-S1): `elicitation_capable` is read from per-request
+                # `_meta`, which the caller writes, so a declared capability is
+                # not evidence that a human was asked. Unless the operator opted
+                # in with BRIDGE_TRUST_CLIENT_ELICITATION, the answer has to come
+                # from the operator's own channel — the request stays pending and
+                # the caller is told exactly how to get it approved.
+                note = (
+                    "This bridge does not accept a client's own answer to a confirmation "
+                    "(BRIDGE_TRUST_CLIENT_ELICITATION is not set), because the elicitation "
+                    "capability is declared per request by the caller. The bridge operator must "
+                    "approve it (`arena_studio.py approve <requestId>`, POST /api/confirmations, "
+                    "or the Ops console), then retry this call."
+                    if ctx.get("elicitation_capable") else
                     "This client has not declared the `elicitation` capability, so it cannot answer on a "
                     "human's behalf. The bridge operator must approve it "
                     "(`arena_studio.py approve <requestId>` or the Ops console), then retry this call."
-                ))
+                )
+                return self._input_required(name, args, rec, ctx, note=note,
+                                            reason="client_answers_disabled"
+                                            if ctx.get("elicitation_capable") else None)
             try:
                 decision = gate.resolve(request_id, params.get("inputResponses"), principal,
                                         source="client", expected_digest=digest)
@@ -11528,7 +13734,17 @@ class MCPDispatcher:
         }
 
     def _invoke_tool(self, tname: str, targs: dict) -> dict:
-        """Run one tool call and return the MCP CallToolResult payload."""
+        """Run one tool call and return the MCP CallToolResult payload.
+
+        Reached only after `MCPDispatcher._gate_pre` (or `_gate_for_task`) has
+        rendered a verdict for this exact tool + principal, so it marks the
+        thread-local call context `gateCleared`. `BridgeClient.submit_job`
+        forwards that to `enqueue_job`, which is where the REST gate lives; this
+        is what keeps one MCP call from being confirmed twice.
+        """
+        ctx = current_call_context()
+        if isinstance(ctx, dict):
+            ctx["gateCleared"] = True
         if self.client.read_only and not is_tool_call_read_only(tname, targs):
             return {
                 "isError": True,

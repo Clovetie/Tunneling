@@ -26,7 +26,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 
-BUS_VERSION = "6.0.0"
+BUS_VERSION = "6.5.0"
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "bridge_state"
 
 AGENT_STATUSES = ("online", "busy", "idle", "offline")
@@ -567,6 +567,9 @@ class AgentBus:
                 "lease": None,
                 "result": None,
                 "artifacts": [],
+                "review": None,
+                "pulledAt": None,
+                "pulledBy": None,
                 "history": [{"ts": now, "actor": created_by or "unknown", "action": "created"}],
             }
             self.tasks[task["id"]] = task
@@ -714,6 +717,78 @@ class AgentBus:
             })
             task.setdefault("history", []).append({"ts": now, "actor": agent_id, "action": status})
             self._emit_unlocked(f"task.{status}", {"taskId": task_id, "agentId": agent_id, "title": task["title"]})
+            self._save()
+            return dict(task)
+
+    def pull_task(self, task_id: str, actor: str = "operator") -> dict:
+        """Hand a finished task's result and artifacts to the caller.
+
+        Pulling is a *read* of the work product plus a marker that someone took it
+        off the board. It never changes the task's status, so a pull cannot silently
+        complete, reopen or delete work — only `task_review` can do that. The marker
+        is what the canvas shows as "pulled" and what the review queue stops nagging
+        about.
+        """
+        with self.lock:
+            task = self.tasks.get(task_id)
+            if not task:
+                raise KeyError(f"Unknown task id: {task_id!r}")
+            if task.get("status") not in ("done", "cancelled"):
+                raise ValueError(
+                    f"Task {task_id} is {task.get('status')}, not finished; only done/cancelled "
+                    "tasks have a result to pull")
+            now = _now()
+            task["pulledAt"] = now
+            task["pulledBy"] = actor or "operator"
+            task["updated"] = now
+            task.setdefault("history", []).append({"ts": now, "actor": task["pulledBy"], "action": "pulled"})
+            self._emit_unlocked("task.pulled", {"taskId": task_id, "actor": task["pulledBy"],
+                                                "title": task.get("title")})
+            self._save()
+            return {
+                "task": dict(task),
+                "result": task.get("result") or "",
+                "artifacts": list(task.get("artifacts") or []),
+                "pulledAt": now,
+                "pulledBy": task["pulledBy"],
+                "review": task.get("review"),
+            }
+
+    def review_task(self, task_id: str, actor: str = "operator", decision: str = "approved",
+                    note: str = "") -> dict:
+        """Accept a finished task, or send it back with `changes_requested`.
+
+        `approved` records the verdict and leaves the task done; `changes_requested`
+        reopens it as `todo` so the assignee's next claim sees it again. The review
+        object is separate from the task's status so an approval never has to be
+        guessed from `status == "done"`.
+        """
+        decision = str(decision or "approved").strip().lower()
+        if decision not in ("approved", "changes_requested"):
+            raise ValueError("decision must be 'approved' or 'changes_requested'")
+        with self.lock:
+            task = self.tasks.get(task_id)
+            if not task:
+                raise KeyError(f"Unknown task id: {task_id!r}")
+            if task.get("status") not in ("done", "cancelled"):
+                raise ValueError(f"Task {task_id} is {task.get('status')}; review only finished work")
+            now = _now()
+            review = {"state": decision, "by": actor or "operator", "at": now,
+                      "note": _clean(note, 2000)}
+            task["review"] = review
+            task["updated"] = now
+            if decision == "changes_requested":
+                task["status"] = "todo"
+                task["lease"] = None
+                task.setdefault("history", []).append(
+                    {"ts": now, "actor": review["by"], "action": "changes_requested", "note": review["note"]})
+                self._emit_unlocked("task.reopened", {"taskId": task_id, "actor": review["by"],
+                                                      "title": task.get("title")})
+            else:
+                task.setdefault("history", []).append(
+                    {"ts": now, "actor": review["by"], "action": "approved", "note": review["note"]})
+                self._emit_unlocked("task.approved", {"taskId": task_id, "actor": review["by"],
+                                                      "title": task.get("title")})
             self._save()
             return dict(task)
 
@@ -885,7 +960,16 @@ class AgentBus:
         text = "\n".join(lines)
         target = None
         if path:
-            target = Path(path)
+            # v6.1.0 (P0-S4): this used to be `Path(path).write_text(...)`, which
+            # made `agent_bus {action:"export", path:"~/.bashrc"}` an arbitrary
+            # file-write primitive reachable from any MCP client — and the write
+            # lands *before* the caller ever sees the markdown. Confine it to an
+            # import root (the repo, the temp dir, or whatever the operator lists
+            # in BRIDGE_IMPORT_ROOTS) exactly like `import_image`'s `saveFile`.
+            from mcp_core import safe_import_path
+            target = safe_import_path(path, must_exist=False)
+            if target.is_dir():
+                raise ValueError(f"export path is a directory: {target}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(text, encoding="utf-8")
         return {"markdown": text, "path": str(target) if target else None, "bytes": len(text.encode("utf-8"))}
@@ -988,6 +1072,14 @@ class AgentBus:
             return self.renew_task(p.get("taskId") or p.get("id"), p.get("agentId") or p.get("agent"), p.get("leaseSeconds"))
         if action == "task_release":
             return self.release_task(p.get("taskId") or p.get("id"), p.get("agentId") or p.get("agent"), p.get("note") or "")
+        if action == "task_pull":
+            return self.pull_task(p.get("taskId") or p.get("id"),
+                                  p.get("actor") or p.get("agentId") or "operator")
+        if action == "task_review":
+            return self.review_task(p.get("taskId") or p.get("id"),
+                                    p.get("actor") or p.get("agentId") or "operator",
+                                    p.get("decision") or "approved",
+                                    p.get("note") or "")
         if action == "task_update":
             return self.update_task(
                 p.get("taskId") or p.get("id"),
