@@ -397,14 +397,14 @@ Behaviour notes:
 5. Every push follows the AGENTS.md workflow: write → `tools/luau-compile
    --binary` → `tools/check_globals.sh` → push → verify with `run_luau`
    returning JSON. Run `bash tools/fix-perms.sh` before the toolchain
-   (workspace snapshots drop the exec bits). **Toolchain gotcha (verified
-   2026-10-07):** the checked-in `luau-compile`/`luau-analyze` binaries
-   predate Luau's bitwise operators — `~`, `|`, `&` fail local compilation
-   (they work fine in Studio). Avoid bitwise ops in jobs (table-based XOR
-   pattern: `jobs/drift_audit.lua`) or refresh the binaries from a machine
-   with internet (GitHub release assets redirect to
-   `objects.githubusercontent.com`, which is not on the sandbox egress
-   allowlist).
+   (workspace snapshots drop the exec bits). **Toolchain gotcha (updated
+   2026-12-01):** the bundled `luau-compile`/`luau-analyze` are official
+   Luau 0.744, rebuilt from the tagged source that day (the prebuilt
+   `luau-ubuntu.zip` release asset redirects off the sandbox egress
+   allowlist). Open-source Luau — through at least 0.748 — still has no
+   bitwise operator tokens in its lexer, so `~`, `|`, `&` fail local
+   compilation (they work fine in Studio). Keep avoiding bitwise ops in
+   jobs (table-based XOR pattern: `jobs/drift_audit.lua`).
 6. **Studio's Luau rounds large multiplies through double — decompose 32-bit
    hashes in jobs.** `(h * 16777619) % 2^32` with `h < 2^32` gives products
    ~3.6e16..7.2e16 (> 2^53): Studio rounds them to the nearest double before

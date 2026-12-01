@@ -13,7 +13,7 @@ This repository bundles curated public-domain (CC0 1.0), MIT, ISC, and Apache-2.
 ## Luau compiler & analyzer (`roblox-bridge/tools/`)
 
 - **Repository**: <https://github.com/luau-lang/luau>
-- **License**: MIT. Windows x64 release installer pins official release `0.744` and verifies SHA-256 `fde3e22c557aac6afe20a34e8050b7d8c290fa42638c04274a307ed5d0ef0db8` before installing. See `roblox-bridge/tools/install_luau_windows.ps1`.
+- **License**: MIT. Windows x64 release installer pins official release `0.744` and verifies SHA-256 `fde3e22c557aac6afe20a34e8050b7d8c290fa42638c04274a307ed5d0ef0db8` before installing. See `roblox-bridge/tools/install_luau_windows.ps1`. The bundled Linux x86-64 `luau-compile`/`luau-analyze` were rebuilt on 2026-12-01 from the official `0.744` tag source (<https://github.com/luau-lang/luau/tree/0.744>, commit `32c28089305f488f901aaf1dbf3fd1cb65fa3d11`) with GCC 12.2 (`-DCMAKE_BUILD_TYPE=Release`, tests off), because the prebuilt `luau-ubuntu.zip` release asset redirects to a host outside the sandbox egress allowlist; building the tagged source yields the same compiler/analyzer.
 
 ## 1. Kenney Game UI, Icons, Input Prompts, Particles & Audio (`roblox-kit/assets/`)
 
