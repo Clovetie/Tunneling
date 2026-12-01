@@ -4636,6 +4636,147 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertTrue(good_probe["ok"])
         self.assertEqual(good_probe["bridgeVersion"], "6.5.0")
 
+    def test_tunnel_latency_window_url_history_and_jitter(self):
+        from tunnel_manager import TunnelManager, URL_HISTORY_LIMIT, LATENCY_WINDOW
+
+        # Nearest-rank p50/p95 over a rolling window, plus min/avg/max.
+        mgr = TunnelManager(port=self.port, state_dir=self.tmp, probe_on_connect=False)
+        for ms in (30.0, 10.0, 40.0, 20.0, 100.0):
+            mgr._record_latency_unlocked(ms)
+        stats = mgr.status()["health"]["latency"]
+        self.assertEqual(stats["samples"], 5)
+        self.assertEqual(stats["minMs"], 10.0)
+        self.assertEqual(stats["avgMs"], 40.0)
+        self.assertEqual(stats["p50Ms"], 30.0)
+        self.assertEqual(stats["p95Ms"], 100.0)
+        self.assertEqual(stats["maxMs"], 100.0)
+
+        # The window is bounded.
+        for _ in range(LATENCY_WINDOW + 5):
+            mgr._record_latency_unlocked(1.0)
+        self.assertEqual(mgr.status()["health"]["latency"]["samples"], LATENCY_WINDOW)
+
+        # Adopting a new public URL feeds the persisted, capped history.
+        for i in range(URL_HISTORY_LIMIT + 3):
+            mgr._set_url(f"https://quick-{i}.trycloudflare.com")
+        hist = mgr.status()["urlHistory"]
+        self.assertEqual(len(hist), URL_HISTORY_LIMIT)
+        self.assertEqual(hist[-1]["url"], f"https://quick-{URL_HISTORY_LIMIT + 2}.trycloudflare.com")
+        for entry in hist:
+            self.assertEqual(entry["count"], 1)
+            self.assertIn("firstSeen", entry)
+            self.assertIn("lastSeen", entry)
+        mgr.stop()
+
+        # A fresh supervisor recovers the history from tunnel.json.
+        reloaded = TunnelManager(port=self.port, state_dir=self.tmp, probe_on_connect=False)
+        recovered = reloaded.status()["urlHistory"]
+        self.assertEqual(len(recovered), URL_HISTORY_LIMIT)
+        self.assertEqual(recovered[-1]["url"], f"https://quick-{URL_HISTORY_LIMIT + 2}.trycloudflare.com")
+        reloaded.stop()
+
+        # The history action reports the same view plus the health snapshot.
+        view = mgr.handle({"action": "history"})
+        self.assertEqual(view["urlHistory"], mgr.status()["urlHistory"])
+        self.assertIn("health", view)
+        self.assertIn("lastKnownUrl", view)
+        self.assertIn("urlChanges", view)
+
+        # Restart backoff is decorrelated by +/-25% (never exceeding the cap).
+        jittered = TunnelManager(port=self.port, state_dir=self.tmp, max_backoff=30.0,
+                                 probe_on_connect=False)
+        for _ in range(300):
+            value = jittered._jittered_backoff(8.0)
+            self.assertGreaterEqual(value, 6.0)
+            self.assertLessEqual(value, 10.0)
+        self.assertLessEqual(jittered._jittered_backoff(1000.0), 30.0)
+
+    def test_tunnel_named_edge_registration_records_history(self):
+        from tunnel_manager import TunnelManager
+
+        fake = os.path.join(self.tmp, "fake-named-cf")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/usr/bin/env python3\n"
+                "import time\n"
+                "print('INF Registered tunnel connection connIndex=0 location=fra protocol=http2', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+        os.chmod(fake, 0o755)
+        token = "eyJhIjoiY2Y4ZjQxY2EiLCJ0IjoiYWJjZGVmIn0="
+        mgr = TunnelManager(port=self.port, binary=fake, flavor="cloudflared",
+                            named_token=token, name="mcp.example.com",
+                            state_dir=self.tmp, probe_on_connect=False)
+        try:
+            mgr.start()
+            deadline = time.time() + 8.0
+            while time.time() < deadline and mgr.status()["state"] != "online":
+                time.sleep(0.1)
+            status = mgr.status()
+            self.assertEqual(status["state"], "online")
+            self.assertEqual(status["publicUrl"], "https://mcp.example.com")
+            hist = status["urlHistory"]
+            self.assertEqual([e["url"] for e in hist], ["https://mcp.example.com"])
+            # Named-tunnel adoption goes through the same persist path as
+            # scraped URLs, so tunnel.json carries the history too.
+            saved = json.loads((Path(self.tmp) / "tunnel.json").read_text(encoding="utf-8"))
+            self.assertEqual([e["url"] for e in saved.get("urlHistory", [])],
+                             ["https://mcp.example.com"])
+        finally:
+            mgr.stop()
+
+    def test_tunnel_named_token_is_redacted_from_logs(self):
+        from tunnel_manager import TunnelManager
+        token = "eyJhIjoiY2Y4ZjQxY2EiLCJ0IjoiYWJjZGVmIn0="
+        mgr = TunnelManager(port=self.port, flavor="cloudflared", named_token=token,
+                            state_dir=self.tmp, probe_on_connect=False)
+        mgr._append_log_unlocked(f"INF registered tunnel connector with token {token}")
+        mgr._append_log_unlocked(f"INF received request to start tunnel {token}")
+        mgr._append_log_unlocked("INF unrelated line, no credentials here")
+        joined = "\n".join(mgr.status()["logTail"])
+        self.assertNotIn(token, joined)
+        self.assertEqual(joined.count("[redacted-token]"), 2)
+        self.assertIn("unrelated line", joined)
+
+    def test_tunnel_probe_version_match_history_over_http_and_readonly_mcp(self):
+        import mcp_core
+        from tunnel_manager import TunnelManager
+
+        mgr = TunnelManager(port=self.port, public_url=self.base_url, state_dir=self.tmp,
+                            probe_on_connect=False)
+        snapshot = mgr.probe()
+        self.assertTrue(snapshot["ok"])
+        self.assertEqual(snapshot["probes"], 1)
+        self.assertTrue(snapshot["versionMatch"])
+        self.assertIsNotNone(snapshot["lastOkAt"])
+        self.assertEqual(snapshot["latency"]["samples"], 1)
+
+        # GET /api/tunnel flows the new fields to dashboards.
+        st, raw, _ = self._raw_http("/api/tunnel",
+                                    headers={"Authorization": f"Bearer {self.read_token}"})
+        self.assertEqual(st, 200)
+        payload = json.loads(raw)
+        self.assertIn("urlHistory", payload)
+        self.assertIn("latency", payload["health"])
+
+        # POST {"action": "history"} needs only the read scope.
+        st_h, raw_h, _ = self._raw_http(
+            "/api/tunnel",
+            method="POST",
+            body=json.dumps({"action": "history"}),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {self.read_token}"},
+        )
+        self.assertEqual(st_h, 200)
+        hist_payload = json.loads(raw_h)
+        self.assertIn("urlHistory", hist_payload)
+        self.assertIn("health", hist_payload)
+
+        # tunnel_history is advertised on bridge_ops and treated as read-only.
+        spec = next(s for s in mcp_core.TOOL_SPECS if s["name"] == "bridge_ops")
+        self.assertIn("tunnel_history", spec["inputSchema"]["properties"]["action"]["enum"])
+        self.assertTrue(mcp_core.is_tool_call_read_only("bridge_ops", {"action": "tunnel_history"}))
+
     def test_setup_token_chmod_http_mcp_config_and_operator_scripts(self):
         import setup as bridge_setup
         import importlib.util

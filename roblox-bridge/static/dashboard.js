@@ -2235,10 +2235,21 @@ async function refreshOps(){
     if(ops.fleet) renderFleet(ops.fleet);
     document.getElementById('ops-audit-count').textContent = (ops.audit || []).length;
     const health = t.health || {};
+    const lat = health.latency || {};
     document.getElementById('ops-tunnel-meta').textContent =
       `flavor=${t.flavor || '—'} · restarts=${t.restarts || 0} · health=${health.ok === null || health.ok === undefined ? 'n/a' : (health.ok ? 'ok' : 'failing')}` +
-      (health.latencyMs != null ? ` · ${health.latencyMs}ms` : '') + (t.lastError ? ' · ' + t.lastError : '');
+      (health.latencyMs != null ? ` · ${health.latencyMs}ms` : '') +
+      (lat.p50Ms != null ? ` · p50 ${lat.p50Ms}ms / p95 ${lat.p95Ms}ms (n=${lat.samples})` : '') +
+      (health.versionMatch === false ? ' · bridge version mismatch behind tunnel' : '') +
+      (t.lastError ? ' · ' + t.lastError : '');
     document.getElementById('ops-tunnel-lan').textContent = (t.lanUrls || []).length ? 'LAN: ' + t.lanUrls.join('  ·  ') : '';
+    const histEl = document.getElementById('ops-tunnel-history');
+    if(histEl){
+      const hist = (t.urlHistory || []).slice(-3).reverse();
+      histEl.textContent = hist.length > 1
+        ? 'Recent URLs: ' + hist.map(h => String(h.url || '').replace(/^https?:\/\//, '') + ' (×' + (h.count || 1) + ')').join('  ·  ')
+        : '';
+    }
     document.getElementById('ops-tunnel-log').textContent = (t.logTail || []).join('\n') || 'No tunnel output yet.';
     if((ops.audit || []).length){
       document.getElementById('ops-audit').textContent = ops.audit.slice(0,8).map(e => `${e.seq} ${e.action} · ${e.actor} · ${e.outcome}`).join('\n');

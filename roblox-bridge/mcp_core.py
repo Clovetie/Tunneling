@@ -1076,6 +1076,7 @@ class BridgeClient:
                 "tunnel_start": ("tunnel", {"action": "start", "protocol": p.get("protocol")}),
                 "tunnel_stop": ("tunnel", {"action": "stop"}),
                 "tunnel_restart": ("tunnel", {"action": "restart", "protocol": p.get("protocol")}),
+                "tunnel_history": ("tunnel", {"action": "history"}),
                 "queue_clear": ("queue_clear", {}),
                 "queue_pause": ("queue_pause", {"reason": p.get("reason")}),
                 "queue_resume": ("queue_resume", {}),
@@ -1114,13 +1115,14 @@ class BridgeClient:
             return self._http_request(
                 "GET", f"/api/events?once=1&since={int(p.get('cursor') or 0)}&limit={int(p.get('limit') or 50)}", timeout=20.0
             )
-        if action in ("tunnel", "tunnel_probe", "tunnel_start", "tunnel_stop", "tunnel_restart"):
+        if action in ("tunnel", "tunnel_probe", "tunnel_start", "tunnel_stop", "tunnel_restart", "tunnel_history"):
             sub = {
                 "tunnel": "status",
                 "tunnel_probe": "probe",
                 "tunnel_start": "start",
                 "tunnel_stop": "stop",
                 "tunnel_restart": "restart",
+                "tunnel_history": "history",
             }[action]
             if sub == "status":
                 return self._http_request("GET", "/api/tunnel", timeout=15.0)
@@ -2863,7 +2865,8 @@ TOOL_SPECS = [
             "public-tunnel control (start/stop/restart). Read actions: status, metrics, policy (the effective "
             "security posture: auth mode, gate mode, gated tool set, token roles, bind address, tunnel, body cap, "
             "CORS allowlist, plus a computed risk list), audit, audit_verify, events, tunnel, confirmations, "
-            "subscriptions. Control: tunnel_start, tunnel_stop, tunnel_restart, queue_pause, "
+            "subscriptions, tunnel_history (URL rotation history + latency stats). Control: tunnel_start, tunnel_stop, "
+            "tunnel_restart, queue_pause, "
             "queue_resume, queue_clear, sweep, reap, confirm_approve, confirm_deny. queue_pause stops handing jobs "
             "to Studio without dropping them. `confirmations` lists the pending human-approval requests of *this* "
             "MCP connection (the process answering the call). confirm_approve/confirm_deny answer one — but never "
@@ -2876,7 +2879,7 @@ TOOL_SPECS = [
                 "action": {
                     "type": "string",
                     "enum": ["status", "metrics", "policy", "audit", "audit_verify", "events", "tunnel",
-                             "tunnel_probe", "tunnel_start", "tunnel_stop", "tunnel_restart", "queue_pause", "queue_resume",
+                             "tunnel_probe", "tunnel_history", "tunnel_start", "tunnel_stop", "tunnel_restart", "queue_pause", "queue_resume",
                              "queue_clear", "sweep", "reap",
                              "confirmations", "confirm_approve", "confirm_deny", "subscriptions"],
                     "default": "status",
@@ -3864,7 +3867,7 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
     if name == "manage_device_simulator" and args.get("action", "status") in ("status", "list"):
         return True
     if name == "bridge_ops" and args.get("action", "status") in (
-        "status", "metrics", "audit", "audit_verify", "events", "tunnel", "tunnel_probe",
+        "status", "metrics", "audit", "audit_verify", "events", "tunnel", "tunnel_probe", "tunnel_history",
         "subscriptions", "confirmations", "policy",
     ):
         return True

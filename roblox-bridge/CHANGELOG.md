@@ -2,6 +2,47 @@
 
 All notable changes for the Roblox Studio bridge are documented here.
 
+## Unreleased
+
+### Added
+- **Tunnel URL history** (`urlHistory`) — the supervisor now persists a capped
+  (10-entry) history of every public URL it adopts, with `firstSeen`, `lastSeen`
+  and an adoption `count`, in `bridge_state/tunnel.json`. Survives restarts;
+  exposed in `GET /api/tunnel`, the new `POST /api/tunnel {"action":"history"}`
+  (read scope), and the Ops tab's "Recent URLs" line.
+- **Rolling latency window** — the last 50 `/api/health` probe latencies are
+  summarised in `health.latency` (`samples`, `minMs`, `avgMs`, `p50Ms`, `p95Ms`,
+  `maxMs`; nearest-rank percentiles) alongside the existing last-probe
+  `latencyMs`. `health.probes` counts probes and `health.versionMatch` reports
+  whether the bridge answering through the tunnel runs the same version as the
+  tunnel manager (a stale-tunnel detector); `health.lastOkAt` timestamps the
+  last good probe.
+- **Probe on connect** — a public URL scraped from the child (or a named-tunnel
+  edge registration) is probed immediately instead of only after the first
+  20 s interval. Set `BRIDGE_TUNNEL_PROBE_ON_CONNECT=0` (or
+  `probe_on_connect=False`) to disable.
+- **Named-tunnel token log redaction** — the token is scrubbed to
+  `[redacted-token]` from supervisor output before lines reach the in-memory
+  `logTail` the dashboard renders.
+- **`bridge_ops` `tunnel_history`** (read-only) — the URL-rotation history plus
+  health/latency snapshot over MCP and the direct-dispatch bus; added to the
+  read-only action set. `tunnel_probe` was already documented but missing from
+  the `bridge_ops` action list in `docs/OPS.md`; both are listed now.
+- **`arena_studio.py tunnel history`** — CLI passthrough for the new action.
+- **`BRIDGE_TUNNEL_HEALTH_INTERVAL`** — probe cadence override in seconds
+  (2–600, default 20); invalid values fall back to the default.
+
+### Changed
+- **Tunnel reconnect backoff** is now decorrelated with ±25% jitter so bridges
+  restarting together do not reconnect in lockstep; the 30 s cap is unchanged.
+- Test suite grows from 254 to 258 tests (new tunnel latency/history/redaction/probe-on-connect,
+  named-edge adoption, version-match and read-scope contracts).
+
+### Fixed
+- The immediate post-connect probe and the periodic prober no longer
+  double-count failures: `_probe_once` now stamps `_last_health`, so the
+  supervisor will not re-probe inside the same interval.
+
 ## 6.5.0 — Workflow canvas, push/pull agent control, image → mesh → skinned rig
 
 ### Added

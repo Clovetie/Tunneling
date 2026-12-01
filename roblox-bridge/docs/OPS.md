@@ -46,8 +46,11 @@ What the supervisor does:
 |---|---|
 | Auto-detect | `cloudflared`, then `ngrok` on `PATH` (install hints surface in the UI/API if absent) |
 | URL discovery | Scrapes `trycloudflare.com` / `ngrok` URLs from child output; remembers the last one |
-| Auto-restart | Exponential backoff 1 → 2 → 4 … 30 s when the child exits |
-| Health probes | Every 20 s calls `<publicUrl>/api/health`; 2 failures → `degraded`, 4 → restart |
+| URL history | Persisted, capped `urlHistory` in `bridge_state/tunnel.json` (last 10 URLs with first/last seen + adoption count); `GET /api/tunnel` and `POST /api/tunnel {"action":"history"}` expose it, and the Ops tab lists the last 3 |
+| Auto-restart | Exponential backoff 1 → 2 → 4 … 30 s with ±25% decorrelation when the child exits |
+| Health probes | Every 20 s (`BRIDGE_TUNNEL_HEALTH_INTERVAL`, seconds, 2–600) calls `<publicUrl>/api/health`; 2 failures → `degraded`, 4 → restart. One probe also fires immediately on connect (disable with `BRIDGE_TUNNEL_PROBE_ON_CONNECT=0` or `probe_on_connect=False`) |
+| Latency window | Rolling last-50 probe latencies in `health.latency` (`samples`, `minMs`, `avgMs`, `p50Ms`, `p95Ms`, `maxMs`, nearest-rank); `health.probes` counts probes and `health.versionMatch` flags a bridge whose `/api/health` version disagrees with the tunnel manager |
+| Token hygiene | The named-tunnel token is scrubbed to `[redacted-token]` from supervisor output before it reaches the in-memory `logTail` shown in the dashboard; it is never written to disk by the manager |
 | Reconnect accounting | `restarts`, `urlChanges`, `onlineSeconds`, `lastError`, `logTail` in `/api/tunnel` |
 | LAN sharing | `lanUrls` for phones/tablets on the same Wi-Fi (no tunnel needed) |
 | Named tunnel | `--tunnel-token` runs `cloudflared tunnel run --token …` for a stable hostname |
@@ -492,8 +495,11 @@ rewritten by `python3 -B tools/emit_facts.py` and verified by `--check`._
 ```
 
 `bridge_ops` actions: `status`, `metrics`, `audit`, `audit_verify`, `events`,
-`tunnel`, `tunnel_start`, `tunnel_stop`, `tunnel_restart`, `queue_pause`
-(`reason`), `queue_resume`, `queue_clear`, `sweep`, `reap`.
+`tunnel`, `tunnel_probe`, `tunnel_history`, `tunnel_start`, `tunnel_stop`,
+`tunnel_restart`, `queue_pause`
+(`reason`), `queue_resume`, `queue_clear`, `sweep`, `reap`. `tunnel_history` is
+read-only: it returns the persisted URL-rotation history, recent health/latency
+stats and reconnect accounting without touching the tunnel.
 
 ---
 
@@ -519,7 +525,7 @@ Override with `--state-dir` or `BRIDGE_STATE_DIR`.
 ## 9. Tests
 
 ```bash
-python3 -B roblox-bridge/test_bridge_mcp.py          # 254 tests, ~250 s
+python3 -B roblox-bridge/test_bridge_mcp.py          # 258 tests, ~250 s
 bash roblox-bridge/tools/check_globals.sh roblox-bridge   # undefined Luau globals
 python3 -B tools/verify_licences.py                  # kit asset licence manifest
 python3 roblox-bridge/image_pipeline.py --check      # committed asset manifest
