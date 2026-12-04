@@ -509,6 +509,18 @@ class TestTargetedOperatorDirectives(unittest.TestCase):
         self.assertEqual(right_ack["acknowledged"], 1)
         self.assertEqual(self.bus.chat_history()["messages"][-1]["deliveryState"], "acknowledged")
 
+    def test_public_intent_requires_registered_agent_and_is_explicitly_authored(self):
+        with self.assertRaisesRegex(ValueError, "registered agentId"):
+            self.bus.handle({"action": "public_intent", "text": "hello"})
+        with self.assertRaises(KeyError):
+            self.bus.handle({"action": "public_intent", "agentId": "not-registered", "text": "hello"})
+        result = self.bus.handle({"action": "public_intent", "agentId": self.a["id"], "text": "I am checking the task criteria."})
+        self.assertEqual(result["role"], "agent")
+        self.assertEqual(result["agentId"], self.a["id"])
+        self.assertEqual(result["meta"], {"kind": "public_intent", "authored": True})
+        self.assertEqual(result["deliveryState"], "delivered")
+        self.assertFalse(result["repliedByAgent"])
+
     def test_targeted_delivery_survives_reload_and_legacy_broadcast_remains(self):
         msg = self.bus.chat_send("Operator", "Private route", role="operator", to_agent=self.a["id"])
         restarted = AgentBus(Path(self.tmp) / "bus.json")

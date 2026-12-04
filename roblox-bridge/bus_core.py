@@ -1168,6 +1168,17 @@ class AgentBus:
             )
         if action in ("sweep", "sweep_stale"):
             return self.sweep_stale(p.get("offlineSeconds") or 900)
+        if action == "public_intent":
+            agent_id = str(p.get("agentId") or p.get("agent") or "").strip()
+            if not agent_id:
+                raise ValueError("public_intent requires a registered agentId")
+            with self.lock:
+                resolved = self._resolve_agent_unlocked(agent_id)
+                sender = self.agents[resolved].get("name") or resolved
+            return self.chat_send(
+                sender=sender, text=p.get("text") or "", role="agent", priority="normal",
+                ack_operator=False, meta={"kind": "public_intent", "authored": True}, agent_id=resolved,
+            )
         if action in ("chat_send", "direct_chat_send"):
             return self.chat_send(
                 sender=p.get("sender") or p.get("agentId") or p.get("from") or ("Operator" if p.get("role") == "operator" else "Agent"),

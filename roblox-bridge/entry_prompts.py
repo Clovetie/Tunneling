@@ -69,7 +69,7 @@ OPERATOR LIVE CHAT — the human is watching, and replying is part of the job.
 BUS_PARTICIPATION = """\
 PUBLIC INTENT AND TARGETED DIRECTIVES (explicitly published, never private reasoning)
 - Identify consistently on the bus: `agent_bus {"action":"register","name":"<stable display name>","role":"<role>"}`; reuse the returned agentId for later actions.
-- Before meaningful work and at milestones, blockers, and completion publish a concise update with `agent_bus {"action":"post","agentId":"<your agentId>","kind":"status","subject":"Intent","body":"Next: inspect task dependencies."}`. Omit secrets, private paths, and sensitive task data.
+- Before meaningful work and at milestones, blockers, and completion publish concise, deliberate public intent with `agent_bus {"action":"public_intent","agentId":"<your agentId>","text":"Next: inspect task dependencies."}`. Omit secrets, private paths, and sensitive task data.
 - Poll directives with `operator_chat {"action":"poll","agentId":"<your agentId>"}`. Acknowledge only messages actually received using `operator_chat {"action":"ack","agentId":"<your agentId>","messageIds":["<received message id>"]}`, then state your next action with `operator_chat {"action":"reply","agentId":"<your agentId>","message":"Received; next I will …","replyTo":"<received message id>"}`.
 - State when a directive conflicts with your task, policy, confirmation gates, or higher-priority instructions. Never disclose hidden reasoning or credentials. This is deliberate public intent, not chain-of-thought or an invented live stream.
 """

@@ -95,7 +95,7 @@ class TestRendering(unittest.TestCase):
                 # The chat block is complete in each brief, not a pointer to another.
                 self.assertIn("pinned directives", text.lower())
                 self.assertIn('agent_bus {"action":"register"', text)
-                self.assertIn('agent_bus {"action":"post"', text)
+                self.assertIn('agent_bus {"action":"public_intent"', text)
                 self.assertIn('operator_chat {"action":"poll","agentId"', text)
                 self.assertIn('operator_chat {"action":"ack","agentId"', text)
                 self.assertIn("not chain-of-thought", text)
