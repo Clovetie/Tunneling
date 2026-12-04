@@ -5,6 +5,7 @@ All notable changes for the Roblox Studio bridge are documented here.
 ## Unreleased
 
 ### Added
+- **Read-only multi-edit plan** — `multi_edit(planOnly=true)` computes an ordered script-edit diff/hash/syntax preview and returns apply arguments pinned to the source hash; it does not write to Studio or create missing scripts.
 - **QA task-551d87e8 follow-up note** — records local suite/task-path evidence and explicitly lists what still needs the operator's Place1/tunnel session; the referenced QA report itself was not present in this checkout.
 - **Self-test timeout and truthful per-tool coverage** — the internal regression-suite timeout defaults to 600 seconds (maximum 900); tools without executed end-to-end fixtures report `not_measured` rather than false `fail`. Long-running modern MCP tools (`self_test`, test runners, and playtest scenarios) return a task handle immediately when their estimate exceeds the 90-second HTTP safety window; poll via `tasks/get`. Legacy clients retain the existing inline behavior.
 - **V7 work-in-progress workflow metadata** — board responses now report page-scoped counts and explicit bounded truncation metadata after lane filtering; board schema and existing node/count fields remain intact.

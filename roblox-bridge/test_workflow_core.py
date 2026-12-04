@@ -640,7 +640,7 @@ class TestReliabilityBoundaries(WorkflowBusFixture):
 
     def test_lease_expires_at_exact_boundary_and_requeues_for_another_agent(self):
         task = self.push(title='Boundary lease')['task']
-        claimed = self.bus.claim_task(task['id'], self.builder['id'], lease_seconds=30)
+        self.bus.claim_task(task['id'], self.builder['id'], lease_seconds=30)
         self.bus.tasks[task['id']]['lease']['expiresAt'] = wf._now()
         reclaimed = self.bus.claim_task(task['id'], self.qa['id'], lease_seconds=15)
         self.assertEqual(reclaimed['assignee'], self.qa['id'])

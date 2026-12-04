@@ -358,6 +358,51 @@ class TestMultiEditValidation(unittest.TestCase):
                       [{"startLine": 3, "endLine": 4, "newText": "replace"}]):
             self.assertEqual(validate_action_arguments("multi_edit", {"edits": edits}), "")
 
+    def test_plan_only_reads_builds_diff_hash_and_never_writes(self):
+        from mcp_core import is_tool_call_read_only
+        client = BridgeClient()
+        source = chr(10).join(["local value = 1", "print(value)", ""])
+        live_hash = fnv1a_hex(source)
+        args = {"path": "ServerScriptService.Game", "edits": [{"oldText": "value = 1", "newText": "value = 2"}],
+                "expectedHash": live_hash, "planOnly": True}
+        with (mock.patch.object(client, "submit_job", return_value={"status": "done", "result": {"source": source}}) as job,
+              mock.patch("mcp_core.check_luau_source", return_value={"ok": True, "syntaxOk": True, "backend": "fixture", "compileErrors": [], "warnings": []})):
+            plan = execute_tool(client, "multi_edit", args)
+        job.assert_called_once_with("read_script", {"path": args["path"]}, wait=30.0, dm="auto", peer_id=None)
+        self.assertTrue(plan["planOnly"])
+        self.assertFalse(plan["applied"])
+        self.assertEqual(plan["beforeHash"], live_hash)
+        self.assertNotEqual(plan["beforeHash"], plan["afterHash"])
+        self.assertIn("local value = 2", plan["diff"])
+        self.assertEqual(plan["syntaxStatus"], "pass")
+        self.assertEqual(plan["applyArguments"]["expectedHash"], live_hash)
+        self.assertTrue(is_tool_call_read_only("multi_edit", args))
+
+    def test_read_only_inspector_allows_plan_but_blocks_the_apply(self):
+        from mcp_core import MCPDispatcher
+        client = BridgeClient(read_only=True)
+        dispatcher = MCPDispatcher(client)
+        base_args = {"path": "game.Script", "edits": [{"oldText": "a", "newText": "b"}]}
+        with mock.patch("mcp_core.execute_tool", return_value={"ok": True, "planOnly": True, "applied": False}) as execute:
+            plan = dispatcher.handle_payload({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                              "params": {"name": "multi_edit", "arguments": dict(base_args, planOnly=True)}})
+            self.assertFalse(plan["result"]["isError"])
+            denied = dispatcher.handle_payload({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                                "params": {"name": "multi_edit", "arguments": base_args}})
+            self.assertTrue(denied["result"]["isError"])
+            self.assertEqual(execute.call_count, 1)
+
+    def test_plan_only_refuses_stale_hash_and_ambiguous_edits(self):
+        client = BridgeClient()
+        source = chr(10).join(["x", "x", ""])
+        with mock.patch.object(client, "submit_job", return_value={"status": "done", "result": {"source": source}}) as job:
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                execute_tool(client, "multi_edit", {"path": "game.Script", "edits": [{"oldText": "x", "newText": "y"}],
+                                                         "expectedHash": "wrong", "planOnly": True})
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                execute_tool(client, "multi_edit", {"path": "game.Script", "edits": [{"oldText": "x", "newText": "y"}], "planOnly": True})
+        self.assertEqual(job.call_count, 2)
+
 
 class TestBatchWriteValidation(unittest.TestCase):
     def test_invalid_later_entry_never_starts_validation_task_or_job(self):
@@ -2043,7 +2088,6 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertEqual(body["error"]["code"], -32020)
 
     def test_long_tools_are_auto_tasked_without_waiting_for_the_http_response(self):
-        from mcp_core import MCPDispatcher
         dispatcher = self.state.mcp_dispatcher
         started = threading.Event()
         release = threading.Event()

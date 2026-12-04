@@ -25,6 +25,7 @@ Supports:
 """
 
 import base64
+import difflib
 import hashlib
 import ipaddress
 import json
@@ -1572,7 +1573,7 @@ TOOL_SPECS = [
     },
     {
         "name": "multi_edit",
-        "description": "Apply ordered edits to a script in one undo step. Each edit specifies either {oldText, newText, replaceAll?} OR {startLine, endLine, newText}. Hash and match checks precede the source write; syntax checking, when enabled, occurs after it. Creating a missing script can itself change the place before later checks fail.",
+        "description": "Apply ordered edits to a script in one undo step, or set planOnly=true to read the current source, validate the exact edit sequence, show a bounded diff/hash/syntax report, and return apply arguments without writing. Each edit specifies either {oldText, newText, replaceAll?} OR {startLine, endLine, newText}. Applying still requires the normal safety gates; planning never creates a missing script.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1597,6 +1598,7 @@ TOOL_SPECS = [
                 "expectedHash": {"type": "string", "description": "Optional FNV-1a hex hash guard."},
                 "replaceInstance": {"type": "boolean", "default": False, "description": "Recreate instance after edit to clear ModuleScript require() cache."},
                 "validateSyntax": {"type": "boolean", "default": True, "description": "Verify resulting source passes local Luau compiler check."},
+                "planOnly": {"type": "boolean", "default": False, "description": "Read current source and return a validated change plan without mutating Studio."},
                 "dm": DM_PROP,
                 "peerId": PEER_PROP,
             },
@@ -3858,6 +3860,8 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return not args.get("saveFile")
     if name == "find_and_replace_scripts" and args.get("dryRun") is True:
         return True
+    if name == "multi_edit" and args.get("planOnly") is True:
+        return True
     if name == "manage_attributes" and args.get("action", "get") == "get":
         return True
     if name == "manage_tags" and args.get("action", "list_all") in ("list_all", "find_tagged", "get"):
@@ -4106,6 +4110,75 @@ def _unwrap_job(job: dict) -> dict:
         f"Studio did not complete job {job.get('id')} in time (status={status}). "
         "Verify Roblox Studio is open and connected."
     )
+
+
+def _preview_multi_edit(source: str, edits: list) -> str:
+    """Mirror ArenaBridge's ordered multi_edit transformations without a write."""
+    working = normalize_newlines(str(source or ""))
+    for idx, edit in enumerate(edits, 1):
+        if edit.get("oldText") is not None:
+            needle = normalize_newlines(str(edit.get("oldText") or ""))
+            replacement = normalize_newlines(str(edit.get("newText") or ""))
+            if needle == "":
+                working = replacement + working
+                continue
+            count = working.count(needle)
+            if count == 0:
+                raise ValueError(f"edit #{idx} oldText not found in current source")
+            if edit.get("replaceAll"):
+                working = working.replace(needle, replacement)
+            else:
+                if count > 1:
+                    raise ValueError(f"edit #{idx} oldText is ambiguous; provide more context or set replaceAll=true")
+                working = working.replace(needle, replacement, 1)
+            continue
+        start = int(edit["startLine"])
+        end = int(edit["endLine"])
+        lines = working.split("\n")
+        if start > len(lines) + 1:
+            raise ValueError(f"edit #{idx} startLine {start} out of range ({len(lines)} lines)")
+        if end < start - 1:
+            raise ValueError(f"edit #{idx} endLine must be at least startLine - 1")
+        inserted = normalize_newlines(str(edit.get("newText") or "")).split("\n")
+        working = "\n".join(lines[:start - 1] + inserted + lines[end:])
+    return working
+
+
+def _plan_multi_edit(client, args, dm, peer_id):
+    if args.get("createIfMissing"):
+        raise ValueError("planOnly cannot create a missing script; read an existing target first")
+    live = _unwrap_job(client.submit_job("read_script", {"path": args["path"]},
+                                         wait=30.0, dm=dm, peer_id=peer_id))
+    source = normalize_newlines(str(live.get("source") or ""))
+    current_hash = fnv1a_hex(source)
+    expected = args.get("expectedHash")
+    if expected and expected != current_hash:
+        raise ValueError(f"hash mismatch: expected {expected}, live source is {current_hash}")
+    edited = _preview_multi_edit(source, args["edits"])
+    syntax = check_luau_source(edited, f"{args['path']}.lua") if args.get("validateSyntax", True) else None
+    syntax_status = ("skipped" if syntax is None else
+                     "pass" if syntax.get("syntaxOk") is True else
+                     "invalid" if syntax.get("syntaxOk") is False and syntax.get("reason") != "all_backends_failed" else
+                     "unavailable")
+    diff_lines = list(difflib.unified_diff(source.splitlines(keepends=True), edited.splitlines(keepends=True),
+                                           fromfile=args["path"] + " (current)",
+                                           tofile=args["path"] + " (planned)"))
+    diff_text = "".join(diff_lines)
+    diff_truncated = len(diff_text) > 120_000
+    apply_args = {"path": args["path"], "edits": args["edits"], "expectedHash": current_hash,
+                  "validateSyntax": args.get("validateSyntax", True),
+                  "replaceInstance": args.get("replaceInstance", False),
+                  "dm": dm, "peerId": peer_id}
+    return {"ok": syntax_status not in ("invalid",), "planOnly": True, "applied": False,
+            "path": live.get("path") or args["path"], "beforeHash": current_hash,
+            "afterHash": fnv1a_hex(edited), "editCount": len(args["edits"]),
+            "syntaxStatus": syntax_status,
+            "syntax": ({"compileErrors": syntax.get("compileErrors", []),
+                        "warnings": syntax.get("warnings", []),
+                        "backend": syntax.get("backend")} if syntax else None),
+            "diff": diff_text[:120_000], "diffTruncated": diff_truncated,
+            "applyArguments": apply_args,
+            "note": "No Studio write was issued. Reuse applyArguments for the gated multi_edit apply step; expectedHash protects against stale plans."}
 
 
 def _reported_version(value):
@@ -4566,6 +4639,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         return result
 
     if name == "multi_edit":
+        if args.get("planOnly"):
+            return _plan_multi_edit(client, args, dm, peer_id)
         res = _unwrap_job(client.submit_job("multi_edit", {
             "path": args["path"],
             "edits": args["edits"],
