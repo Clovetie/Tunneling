@@ -42,6 +42,7 @@
     selected: null,
     lane: '',
     query: '',
+    offset: 0,
     scale: 1,
     tx: 18,
     ty: 14,
@@ -199,8 +200,9 @@
 
   // ------------------------------------------------------------------- data
   function boardUrl() {
-    const params = ['limit=300'];
+    const params = ['limit=300', 'offset=' + String(state.offset || 0)];
     if (state.lane) params.push('lane=' + encodeURIComponent(state.lane));
+    if (state.query) params.push('query=' + encodeURIComponent(state.query.slice(0, 200)));
     return '/api/workflow?' + params.join('&');
   }
 
@@ -418,9 +420,12 @@
     const status = document.getElementById('wf-status');
     if (status) {
       const c = state.board.counts || {};
+      const page = state.board.pagination || {};
+      const truncation = page.truncated ? ' · Showing ' + page.returned + ' of ' + page.filteredTotal + ' filtered tasks; next offset ' + page.nextOffset : '';
       status.textContent = (state.paused ? 'Paused · ' : 'Live · ')
         + (c.agents || 0) + ' agents, ' + (c.open || 0) + ' open tasks, '
-        + (c.review || 0) + ' awaiting review · updated ' + new Date().toLocaleTimeString();
+        + (c.review || 0) + ' awaiting review' + truncation + ' · updated ' + new Date().toLocaleTimeString();
+      paginationControls();
     }
   }
 
@@ -461,6 +466,20 @@
     return button;
   }
 
+  async function exportPackage(taskId) {
+    try {
+      const response = await postJson({ action: 'package_export', taskId: taskId });
+      const blob = new Blob([JSON.stringify(response.package, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'arena-work-package-' + String(taskId).replace(/[^a-zA-Z0-9_-]/g, '_') + '.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+      notify('Work package exported; review it before sharing.');
+    } catch (err) { setStatus('Package export failed: ' + err.message); notify(err.message); }
+  }
+
   function taskInspector(host, node) {
     host.appendChild(el('h3', 'wf-inspect-title', node.title || node.taskId));
     kv(host, [
@@ -487,6 +506,37 @@
       node.artifacts.forEach((artifact) => list.appendChild(el('div', 'wf-mini-item', artifact)));
       artifacts.appendChild(list);
     }
+
+    const handoff = section(host, 'Reproducible handoff');
+    handoff.appendChild(el('p', 'muted small', 'Export a versioned JSON brief, or import one as an untrusted task draft. Imported text is never executed; import previews before creating a task.'));
+    const handoffButtons = el('div', 'wf-actions');
+    handoffButtons.appendChild(actionButton('Export work package', false, () => exportPackage(node.taskId)));
+    const fileInput = el('input');
+    fileInput.type = 'file';
+    fileInput.accept = 'application/json,.json';
+    fileInput.setAttribute('aria-label', 'Choose a work package JSON file');
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      if (file.size > 128 * 1024) { notify('Package exceeds the 128 KiB limit.'); return; }
+      try {
+        const pkg = JSON.parse(await file.text());
+        const preview = await postJson({ action: 'package_import', package: pkg, dryRun: true });
+        const box = section(host, 'Import preview');
+        box.appendChild(el('div', 'wf-note', (preview.preview.title || 'Untitled') + ' · ' + preview.preview.priority + ' · ' + preview.preview.acceptanceCriteria.length + ' acceptance checks. References remain unlinked; no instructions run.'));
+        box.appendChild(actionButton('Create task from package', true, async () => {
+          try {
+            const applied = await postJson({ action: 'package_import', package: pkg, dryRun: false, actor: actorName() });
+            notify('Imported as a new task: ' + applied.task.title);
+            await refresh(true);
+            select('task-' + applied.task.id);
+          } catch (err) { notify('Package import failed: ' + err.message); }
+        }));
+      } catch (err) { notify('Package rejected: ' + err.message); }
+      fileInput.value = '';
+    });
+    handoffButtons.appendChild(fileInput);
+    handoff.appendChild(handoffButtons);
 
     const assign = section(host, 'Push this task');
     const select = agentOptions(node.assigneeId || '');
@@ -682,6 +732,22 @@
     }
   }
 
+  function paginationControls() {
+    const status = document.getElementById('wf-status');
+    if (!status || !state.board || !state.board.pagination) return;
+    const p = state.board.pagination;
+    if (!p.filteredTotal) return;
+    const controls = el('span', 'wf-page-controls');
+    controls.appendChild(el('span', 'muted small', 'Tasks ' + (p.offset + 1) + '–' + (p.offset + p.returned) + ' of ' + p.filteredTotal));
+    if (p.offset > 0) controls.appendChild(actionButton('Previous page', false, () => {
+      state.offset = Math.max(0, state.offset - p.limit); refresh(true);
+    }));
+    if (p.truncated && p.nextOffset != null) controls.appendChild(actionButton('Next page', false, () => {
+      state.offset = p.nextOffset; refresh(true);
+    }));
+    status.appendChild(controls);
+  }
+
   function setStatus(text) {
     const status = document.getElementById('wf-status');
     if (status) status.textContent = text;
@@ -773,6 +839,7 @@
     if (!title.trim()) return notify('Give the task a title first.');
     const payload = {
       action: 'push_task',
+      template: (document.getElementById('wf-push-template') || {}).value || '',
       title: title.trim(),
       detail: (document.getElementById('wf-push-detail') || {}).value || '',
       agentId: (document.getElementById('wf-push-agent') || {}).value || '',
@@ -1038,10 +1105,14 @@
     bind('wf-push-cancel', 'click', closeComposer);
     bind('wf-directive-send', 'click', submitDirective);
     bind('wf-tray-clear', 'click', () => { state.tray = []; renderTray(); });
-    bind('wf-lane-filter', 'change', (event) => { state.lane = event.target.value; refresh(); });
+    bind('wf-lane-filter', 'change', (event) => { state.lane = event.target.value; state.offset = 0; refresh(true); });
+    let searchTimer = null;
     bind('wf-search', 'input', (event) => {
-      state.query = event.target.value;
+      state.query = String(event.target.value || '').slice(0, 200);
+      state.offset = 0;
       render();
+      window.clearTimeout(searchTimer);
+      searchTimer = window.setTimeout(() => refresh(true), 220);
     });
 
     fillAgents(document.getElementById('wf-push-agent'), '');

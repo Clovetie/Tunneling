@@ -737,6 +737,41 @@ check('the workflow canvas is wired into the dashboard shell', () => {
   return 'tab, pane, script order, styles and showTab hook all present';
 });
 
+check('Facility is separate, bus-backed, accessible, and explicitly decorative', () => {
+  const html = fs.readFileSync(path.join(STATIC, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(STATIC, 'dashboard.css'), 'utf8');
+  const src = stripComments(fs.readFileSync(path.join(STATIC, 'facility.js'), 'utf8'));
+  assert(/data-args='\["facility"\]'/.test(html) && /id="tab-facility"/.test(html), 'Facility must be a separate tab/pane');
+  assert(/Intent &amp; directives/.test(html) && /id="facility-directive"/.test(html), 'public intent/directive panel is absent');
+  assert(/prefers-reduced-motion/.test(css) && /facility-paused/.test(css), 'reduced-motion/pause styling missing');
+  assert(/toAgent:\(state\.selected\.item\.agentId\|\|state\.selected\.item\.id\)/.test(src), 'directive target is not the registered agent id');
+  assert(/decorative/i.test(src) && /simulated only/i.test(src), 'visual movement must be explicitly labeled simulated');
+  assert(!/\.innerHTML\s*=|insertAdjacentHTML|document\.write|eval\(/.test(src), 'Facility must not render untrusted text through HTML/eval sinks');
+  assert(/aria-pressed/.test(src) && /textContent/.test(src), 'accessible pause state or safe text rendering missing');
+  return 'distinct tab; reduced-motion/pause controls; actual target id; decorative note; safe DOM text';
+});
+
+check('workflow canvas surfaces truncation and requests bounded pages', () => {
+  const src = stripComments(fs.readFileSync(path.join(STATIC, 'workflow_canvas.js'), 'utf8'));
+  assert(/'limit=300', 'offset='/.test(src), 'canvas request omits offset pagination');
+  assert(/query=' \+ encodeURIComponent/.test(src), 'server-side search is not sent');
+  assert(/Showing ' \+ page\.returned \+ ' of ' \+ page\.filteredTotal/.test(src), 'partial graph is not surfaced');
+  assert(/state\.offset = p\.nextOffset/.test(src), 'next-page control does not advance');
+  assert(/state\.offset = Math\.max\(0, state\.offset - p\.limit\)/.test(src), 'previous-page control does not retreat');
+  return 'offset/query are bounded; truncation is visible; previous/next page actions exist';
+});
+
+check('work package UI uses a server dry-run before explicit import', () => {
+  const src = stripComments(fs.readFileSync(path.join(STATIC, 'workflow_canvas.js'), 'utf8'));
+  assert(/action: 'package_export'/.test(src), 'task inspector has no work package export action');
+  assert(/action: 'package_import',[\s\S]{0,80}dryRun: true/.test(src), 'package import lacks a server-side preview');
+  assert(/dryRun: false/.test(src), 'explicit apply control is missing');
+  assert(/128 \* 1024/.test(src), 'browser package size guard missing');
+  assert(/Imported text is never executed/.test(src), 'UI does not warn about untrusted imported content');
+  assert(!/\.innerHTML\s*=|insertAdjacentHTML|document\.write|eval\(/.test(src), 'package UI added unsafe rendering');
+  return 'bounded JSON input, server dry-run, explicit apply, no instruction execution, safe DOM rendering';
+});
+
 check('the canvas starts paused and only polls while visible', () => {
   assert(wf.state.active === false, 'the canvas must not poll before its tab is opened');
   assert(wf.state.mounted === false, 'the canvas mounted itself before activation');

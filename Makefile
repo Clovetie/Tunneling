@@ -21,6 +21,7 @@ test:	## full regression suite + sandbox/relay + web + entry-prompt tests, ~225 
 	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
 	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
 	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
+	cd $(BRIDGE) && $(PYTHON) -B test_state_backup.py
 
 test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --fast
@@ -30,6 +31,7 @@ test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
 	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
 	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
+	cd $(BRIDGE) && $(PYTHON) -B test_state_backup.py
 
 test-unit:	## offline classes only: no port is bound, 63 tests in ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --unit
@@ -51,6 +53,7 @@ image-test:	## image -> silhouette -> mesh -> skinned rig -> Luau, ~28 s
 
 workflow-test:	## workflow canvas: board model, push/pull/review, brief, HTTP, MCP, ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
+	cd $(BRIDGE) && $(PYTHON) -B test_state_backup.py
 
 sandbox:	## run a virtual Studio sandbox in the foreground (no Roblox install)
 	cd $(BRIDGE) && $(PYTHON) -B sandbox_up.py

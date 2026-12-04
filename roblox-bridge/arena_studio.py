@@ -241,6 +241,10 @@ def main() -> int:
 
     sub.add_parser("health")
     sub.add_parser("doctor", help="diagnose bridge access and peer registry without sending Studio jobs or showing credentials")
+    p = sub.add_parser("bus-backup", help="versioned bus-state backup or validated dry-run restore (local files only)")
+    p.add_argument("action", choices=["export", "import", "rollback"])
+    p.add_argument("file", nargs="?", help="backup filename (basename only) under bridge_state/backups/; omit for rollback")
+    p.add_argument("--apply", action="store_true", help="perform import; default import is validation-only dry run")
     sub.add_parser("guide", help="print the ten most useful commands, generated from this parser")
     sub.add_parser("peers")
     sub.add_parser("state")
@@ -623,6 +627,32 @@ def main() -> int:
     args = ap.parse_args()
     if args.cmd == "guide":
         return print_guide(ap)   # offline: no client, no token, no request
+    if args.cmd == "bus-backup":
+        import state_backup
+        state_dir = Path(__file__).resolve().parent / "bridge_state"
+        if args.action == "rollback":
+            if args.file:
+                ap.error("rollback does not take a backup filename")
+            backup_path = None
+        else:
+            if not args.file:
+                ap.error("export/import require a backup filename")
+            name = Path(args.file).name
+            if name != args.file or name in ("", ".", ".."):
+                ap.error("backup file must be a basename inside bridge_state/backups/")
+            backup_path = state_dir / "backups" / name
+        try:
+            if args.action == "export":
+                result = state_backup.create_backup(state_dir / "bus.json", backup_path)
+            elif args.action == "import":
+                result = state_backup.restore_backup(backup_path, state_dir / "bus.json", dry_run=not args.apply)
+            else:
+                result = state_backup.rollback_restore(state_dir / "bus.json", apply=args.apply)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            return 0
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            return 1
     client = BridgeClient(base_url=BASE, token=TOKEN)
 
     if args.cmd == "mcp-tools":
@@ -645,8 +675,24 @@ def main() -> int:
 
     if args.cmd == "doctor":
         result = execute_tool(client, "diagnose_connection", {})
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-        return 0 if result["status"] == "connected" else 1
+        if args.raw_json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print("Bridge doctor — read-only diagnostic (no Studio job submitted)")
+            print(f"Overall: {result.get('status', 'unknown')}")
+            bridge = result.get("bridge", {})
+            print(f"Bridge: {bridge.get('status', 'unknown')} · version {bridge.get('version') or 'unknown'} · auth posture {result.get('readAccess', 'unknown')}")
+            peers = result.get("peers", {})
+            print(f"Studio peers: {peers.get('status', 'unknown')} · online {peers.get('online', '?')} · stale/offline {peers.get('stale', '?')}")
+            for key in ("localPrerequisites", "storage", "tunnel"):
+                item = result.get(key, {})
+                print(f"{key}: {item.get('status', 'untested')}")
+            for check in result.get("checks", []):
+                print(f"- {check.get('severity', 'info')}: {check.get('code', 'check')} — {check.get('nextStep', '')}")
+            for limitation in result.get("limitations", []):
+                print(f"Limit: {limitation}")
+            print("No environment changes were made.")
+        return 0 if result.get("status") == "connected" else 1
 
     if args.cmd == "health":
         print(json.dumps(call("GET", "/api/health"), indent=2, ensure_ascii=False))

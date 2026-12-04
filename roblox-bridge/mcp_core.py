@@ -1031,6 +1031,10 @@ class BridgeClient:
                 params.append("lane=" + urllib.parse.quote(str(payload["lane"])))
             if payload.get("status"):
                 params.append("status=" + urllib.parse.quote(str(payload["status"])))
+            if payload.get("query"):
+                params.append("query=" + urllib.parse.quote(str(payload["query"])))
+            if payload.get("offset") is not None:
+                params.append("offset=" + str(int(payload["offset"])))
             return self._http_request("GET", "/api/workflow" + (("?" + "&".join(params)) if params else ""),
                                       timeout=20.0)
         return self._http_request("POST", "/api/workflow", payload, timeout=30.0)
@@ -2807,17 +2811,21 @@ TOOL_SPECS = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["board", "scorecard", "push_task", "push_directive", "pull_result",
+                    "enum": ["board", "scorecard", "templates", "package_export", "package_import", "push_task", "push_directive", "pull_result",
                              "claim", "assign", "review"],
                     "default": "board",
                 },
                 "taskId": {"type": "string", "description": "Target task for claim/assign/pull_result/review."},
+                "package": {"type": "object", "description": "Versioned arena-work-package/1 object for package_import; imported instructions are never executed."},
+                "dryRun": {"type": "boolean", "default": True, "description": "package_import: validate and preview only unless explicitly false."},
                 "agentId": {"type": "string", "description": "Agent id or name for push_task/assign/claim/push_directive."},
                 "title": {"type": "string", "description": "push_task: short task title."},
+                "template": {"type": "string", "enum": ["implementation", "audit", "review", "playtest"], "description": "Optional task template; explicit fields override template defaults."},
                 "detail": {"type": "string", "description": "push_task: what done looks like."},
                 "priority": {"type": "string", "enum": ["low", "normal", "high", "critical"], "description": "push_task priority (or directive priority)."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "push_task tags."},
                 "dependsOn": {"type": "array", "items": {"type": "string"}, "description": "push_task: task ids that must finish first."},
+                "acceptanceCriteria": {"type": "array", "items": {"type": "string"}, "description": "Observable criteria that define task completion."},
                 "estimateMinutes": {"type": "integer", "description": "push_task: rough size."},
                 "directive": {"type": "string", "description": "push_task: optional operator message sent with the task."},
                 "pinDirective": {"type": "boolean", "description": "push_task: pin the directive so agents keep seeing it."},
@@ -2829,6 +2837,8 @@ TOOL_SPECS = [
                 "actor": {"type": "string", "description": "Who is acting; recorded in the task history (default operator)."},
                 "lane": {"type": "string", "enum": ["queued", "active", "blocked", "review", "done"], "description": "board: only this lane."},
                 "status": {"type": "string", "description": "board: filter by raw task status."},
+                "query": {"type": "string", "description": "board: bounded text search over task title, detail, assignee, tags, criteria, and result."},
+                "offset": {"type": "integer", "minimum": 0, "description": "board: zero-based task offset for bounded pagination."},
                 "includeDone": {"type": "boolean", "description": "board: include finished tasks (default true)."},
                 "limit": {"type": "integer", "description": "board: max tasks (default 200)."},
             },
@@ -3546,7 +3556,9 @@ TOOL_SPECS = [
                 "priority": {"type": "string", "enum": ["low", "normal", "high", "critical"], "default": "normal"},
                 "pinned": {"type": "boolean", "default": False, "description": "Pin message as a standing operator directive."},
                 "replyTo": {"type": "string", "description": "Optional operator message ID being answered."},
+                "agentId": {"type": "string", "description": "Your registered bus agent id for targeted polling and acknowledgment, or the operator directive recipient when sending."},
                 "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
+                "messageIds": {"type": "array", "items": {"type": "string"}, "description": "Specific received operator directive ids to acknowledge."},
                 "clearPins": {"type": "boolean", "default": False},
             },
         },
@@ -4173,6 +4185,22 @@ def diagnose_connection_helper(client):
         report["checks"].append({"code": "older_plugin_reported", "severity": "warning", "nextStep": "Review the installed plugin version and update it through the setup workflow if appropriate; probe required features separately."})
     if unknown:
         report["checks"].append({"code": "unknown_plugin_version", "severity": "warning", "nextStep": "Check the connected plugin version locally; do not infer compatibility from an unknown version."})
+    # Best-effort read-only checks of operator-local prerequisites and storage.
+    import sys as _sys
+    local_state = Path(__file__).resolve().parent / "bridge_state"
+    storage_status = "healthy" if local_state.is_dir() and os.access(local_state, os.R_OK) else "unavailable"
+    report["storage"] = {"status": storage_status, "stateDirectoryPresent": local_state.is_dir(),
+                         "busStatePresent": (local_state / "bus.json").is_file(),
+                         "credentialsInspected": False}
+    report["localPrerequisites"] = {"status": "healthy" if _sys.version_info >= (3, 10) else "failed",
+                                    "pythonVersion": ".".join(map(str, _sys.version_info[:3])),
+                                    "pythonMinimum": "3.10", "runtimeDependencies": "stdlib-only"}
+    report["tunnel"] = {"status": "untested", "reason": "This diagnostic does not probe or change tunnel state."}
+    report["checks"].append({"code": "storage_" + storage_status,
+                              "severity": "info" if storage_status == "healthy" else "warning",
+                              "nextStep": "Check bridge_state directory permissions and available disk space locally; doctor does not repair storage."})
+    report["checks"].append({"code": "tunnel_untested", "severity": "info",
+                              "nextStep": "Use the read-only tunnel status command if tunnel health is relevant."})
     return report
 
 
@@ -11438,6 +11466,8 @@ def operator_chat_helper(client: BridgeClient, args: dict) -> dict:
             "priority": args.get("priority") or ("high" if role == "operator" else "normal"),
             "pinned": bool(args.get("pinned", False)),
             "replyTo": args.get("replyTo"),
+            "toAgent": args.get("agentId") if role == "operator" else None,
+            "agentId": args.get("agentId") if role != "operator" else None,
         })
         return {
             "ok": True,
@@ -11446,7 +11476,8 @@ def operator_chat_helper(client: BridgeClient, args: dict) -> dict:
             "message": sent,
         }
     if act == "poll":
-        popped = _bus_call({"action": "chat_poll", "deliveredVia": "operator_chat", "markDelivered": True})
+        popped = _bus_call({"action": "chat_poll", "deliveredVia": "operator_chat", "markDelivered": True,
+                            "agentId": args.get("agentId")})
         return {
             "ok": True,
             "action": "poll",
@@ -11462,7 +11493,8 @@ def operator_chat_helper(client: BridgeClient, args: dict) -> dict:
             **hist,
         }
     if act == "ack":
-        acked = _bus_call({"action": "chat_ack", "clearPins": bool(args.get("clearPins", False))})
+        acked = _bus_call({"action": "chat_ack", "clearPins": bool(args.get("clearPins", False)),
+                           "messageIds": args.get("messageIds"), "agentId": args.get("agentId")})
         return {
             "ok": True,
             "action": "ack",

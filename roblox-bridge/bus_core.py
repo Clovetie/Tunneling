@@ -153,7 +153,7 @@ class AgentBus:
         now = _now()
         for task in self.tasks.values():
             lease = task.get("lease") or {}
-            if task.get("status") == "in_progress" and lease.get("expiresAt") and lease["expiresAt"] < now:
+            if task.get("status") == "in_progress" and lease.get("expiresAt") and lease["expiresAt"] <= now:
                 prev_owner = task.get("assignee")
                 task["status"] = "todo"
                 task["assignee"] = None
@@ -391,6 +391,8 @@ class AgentBus:
         reply_to: str = None,
         ack_operator: bool = True,
         meta: dict = None,
+        to_agent: str = None,
+        agent_id: str = None,
     ) -> dict:
         text = _clean(text, 4000).strip()
         if not text:
@@ -401,6 +403,7 @@ class AgentBus:
             priority = "high" if role_norm == "operator" else "normal"
         now = _now()
         with self.lock:
+            target_agent = self._resolve_agent_unlocked(to_agent) if role_norm == "operator" and to_agent else None
             entry = {
                 "id": "chat-" + uuid.uuid4().hex[:10],
                 "seq": self._next_seq_unlocked(),
@@ -414,6 +417,9 @@ class AgentBus:
                 "deliveredToAgent": (role_norm != "operator"),
                 "deliveredAt": now if role_norm != "operator" else None,
                 "repliedByAgent": False,
+                "toAgent": target_agent,
+                "agentId": _clean(agent_id, 120).strip() if role_norm == "agent" and agent_id else None,
+                "deliveryState": "sent" if role_norm == "operator" else "delivered",
                 "meta": meta if isinstance(meta, dict) else {},
             }
             self.direct_chat.append(entry)
@@ -429,12 +435,14 @@ class AgentBus:
                 })
             if role_norm == "agent" and ack_operator:
                 for m in self.direct_chat:
-                    if m.get("role") == "operator":
+                    if m.get("role") == "operator" and (not m.get("toAgent") or m.get("toAgent") == (agent_id or sender_clean)):
                         if not m.get("deliveredToAgent"):
                             m["deliveredToAgent"] = True
                             m["deliveredAt"] = now
                         if not reply_to or m.get("id") == reply_to:
                             m["repliedByAgent"] = True
+                            m["deliveryState"] = "acknowledged"
+                            m["acknowledgedAt"] = now
             self._emit_unlocked("chat.message", {
                 "id": entry["id"],
                 "role": role_norm,
@@ -483,17 +491,22 @@ class AgentBus:
                 "serverTime": _now(),
             }
 
-    def chat_pop_unread_for_agent(self, delivered_via: str = "mcp_tool", mark_delivered: bool = True) -> dict:
+    def chat_pop_unread_for_agent(self, delivered_via: str = "mcp_tool", mark_delivered: bool = True,
+                                  agent_id: str = None) -> dict:
         now = _now()
+        agent_id = _clean(agent_id, 120).strip() if agent_id else None
         with self.lock:
             unread = []
             for m in self.direct_chat:
-                if m.get("role") == "operator" and not m.get("deliveredToAgent"):
+                target = m.get("toAgent")
+                eligible = (not target and not m.get("deliveredToAgent")) or (target and target == agent_id and m.get("deliveryState") == "sent")
+                if m.get("role") == "operator" and eligible:
                     unread.append(dict(m))
                     if mark_delivered:
                         m["deliveredToAgent"] = True
                         m["deliveredAt"] = now
                         m["deliveredVia"] = delivered_via
+                        m["deliveryState"] = "delivered"
             if unread and mark_delivered:
                 self._save()
             return {
@@ -502,7 +515,8 @@ class AgentBus:
                 "pinnedDirectives": list(self.pinned_directives),
             }
 
-    def chat_ack(self, message_ids=None, clear_pins: bool = False, unpin_id: str = None) -> dict:
+    def chat_ack(self, message_ids=None, clear_pins: bool = False, unpin_id: str = None,
+                 agent_id: str = None) -> dict:
         now = _now()
         acked = 0
         with self.lock:
@@ -512,9 +526,13 @@ class AgentBus:
                     continue
                 if id_set and m.get("id") not in id_set:
                     continue
-                if not m.get("deliveredToAgent"):
+                if m.get("toAgent") and m.get("toAgent") != agent_id:
+                    continue
+                if m.get("deliveredToAgent") or not m.get("toAgent"):
                     m["deliveredToAgent"] = True
-                    m["deliveredAt"] = now
+                    m["deliveredAt"] = m.get("deliveredAt") or now
+                    m["deliveryState"] = "acknowledged"
+                    m["acknowledgedAt"] = now
                     acked += 1
             if clear_pins:
                 self.pinned_directives = []
@@ -543,6 +561,7 @@ class AgentBus:
         tags=None,
         depends_on=None,
         estimate_minutes: int = None,
+        acceptance_criteria=None,
     ) -> dict:
         title = (title or "").strip()
         if not title:
@@ -550,6 +569,10 @@ class AgentBus:
         if priority not in PRIORITIES:
             priority = "normal"
         with self.lock:
+            dependencies = [str(d) for d in (depends_on or [])][:20]
+            missing = [d for d in dependencies if d not in self.tasks]
+            if missing:
+                raise ValueError("unknown dependencies: " + ", ".join(missing))
             now = _now()
             task = {
                 "id": "task-" + uuid.uuid4().hex[:8],
@@ -560,7 +583,8 @@ class AgentBus:
                 "status": "todo",
                 "priority": priority,
                 "tags": [str(t)[:40] for t in (tags or [])][:20],
-                "dependsOn": [str(d) for d in (depends_on or [])][:20],
+                "dependsOn": dependencies,
+                "acceptanceCriteria": [ _clean(item, 500).strip() for item in (acceptance_criteria or []) if str(item).strip() ][:30],
                 "estimateMinutes": int(estimate_minutes) if estimate_minutes else None,
                 "created": now,
                 "updated": now,
@@ -636,7 +660,7 @@ class AgentBus:
             if current and current != agent_id and task.get("lease"):
                 raise ValueError(f"Task {task_id} is already claimed by {current} until the lease expires")
             now = _now()
-            lease_s = int(lease_seconds or self.default_lease_seconds)
+            lease_s = max(1, min(int(lease_seconds or self.default_lease_seconds), 3600))
             task.update({
                 "assignee": agent_id,
                 "status": "in_progress",
@@ -650,13 +674,15 @@ class AgentBus:
 
     def renew_task(self, task_id: str, agent_id: str, lease_seconds: int = None) -> dict:
         with self.lock:
+            self._expire_leases_unlocked()
             task = self.tasks.get(task_id)
             if not task:
                 raise KeyError(f"Unknown task id: {task_id!r}")
             lease = task.get("lease") or {}
             if lease.get("owner") != agent_id:
                 raise ValueError("Only the current lease owner can renew this task")
-            lease_s = int(lease_seconds or lease.get("seconds") or self.default_lease_seconds)
+            lease_s = max(1, min(int(lease_seconds or lease.get("seconds") or self.default_lease_seconds), 3600))
+            lease["seconds"] = lease_s
             lease["expiresAt"] = _now() + lease_s
             task["lease"] = lease
             task["updated"] = _now()
@@ -668,6 +694,10 @@ class AgentBus:
             task = self.tasks.get(task_id)
             if not task:
                 raise KeyError(f"Unknown task id: {task_id!r}")
+            lease = dict(task.get("lease") or {})
+            self._expire_leases_unlocked()
+            if lease and (lease.get("owner") != agent_id or float(lease.get("expiresAt") or 0) <= _now()):
+                raise ValueError("Only the current unexpired lease owner can release this task")
             task.update({"assignee": None, "status": "todo", "lease": None, "updated": _now()})
             task.setdefault("history", []).append({"ts": _now(), "actor": agent_id, "action": "released", "note": note})
             self._emit_unlocked("task.released", {"taskId": task_id, "agentId": agent_id})
@@ -675,7 +705,7 @@ class AgentBus:
             return dict(task)
 
     def update_task(self, task_id: str, actor: str = "unknown", **changes) -> dict:
-        allowed = {"status", "priority", "assignee", "detail", "tags", "dependsOn", "title"}
+        allowed = {"status", "priority", "assignee", "detail", "tags", "dependsOn", "title", "acceptanceCriteria"}
         with self.lock:
             task = self.tasks.get(task_id)
             if not task:
@@ -684,6 +714,30 @@ class AgentBus:
                 raise ValueError(f"status must be one of {', '.join(TASK_STATUSES)}")
             if changes.get("priority") and changes["priority"] not in PRIORITIES:
                 raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+            if "dependsOn" in changes and changes["dependsOn"] is not None:
+                dependencies = list(dict.fromkeys(str(d) for d in (changes["dependsOn"] or [])))[:20]
+                missing = [d for d in dependencies if d not in self.tasks]
+                if missing:
+                    raise ValueError("unknown dependencies: " + ", ".join(missing))
+                if task_id in dependencies:
+                    raise ValueError("a task cannot depend on itself")
+                graph = {tid: list(t.get("dependsOn") or []) for tid, t in self.tasks.items()}
+                graph[task_id] = dependencies
+                def reaches(start, target, seen):
+                    if start == target:
+                        return True
+                    if start in seen:
+                        return False
+                    seen.add(start)
+                    return any(reaches(child, target, seen) for child in graph.get(start, []))
+                if any(reaches(dep, task_id, set()) for dep in dependencies):
+                    raise ValueError("dependency change would create a cycle")
+                changes["dependsOn"] = dependencies
+            if "acceptanceCriteria" in changes and changes["acceptanceCriteria"] is not None:
+                value = changes["acceptanceCriteria"]
+                if not isinstance(value, list):
+                    raise ValueError("acceptanceCriteria must be a list of strings")
+                changes["acceptanceCriteria"] = [_clean(v, 500).strip() for v in value if str(v).strip()][:30]
             for key, value in changes.items():
                 if key in allowed and value is not None:
                     if key in ("detail", "title"):
@@ -702,9 +756,15 @@ class AgentBus:
             task = self.tasks.get(task_id)
             if not task:
                 raise KeyError(f"Unknown task id: {task_id!r}")
-            lease_owner = (task.get("lease") or {}).get("owner")
-            if lease_owner and lease_owner != agent_id and task.get("assignee") not in (None, agent_id):
-                raise ValueError(f"Task {task_id} is leased to {lease_owner}")
+            prior_lease = dict(task.get("lease") or {})
+            self._expire_leases_unlocked()
+            lease_owner = prior_lease.get("owner")
+            if prior_lease and (lease_owner != agent_id or float(prior_lease.get("expiresAt") or 0) <= _now()):
+                raise ValueError(f"Task {task_id} has no active lease for {agent_id}")
+            if not prior_lease and task.get("assignee") not in (None, agent_id):
+                raise ValueError(f"Task {task_id} is assigned to {task.get('assignee')}")
+            if not prior_lease and int(task.get("leaseExpiries") or 0) > 0 and task.get("status") != "in_progress":
+                raise ValueError(f"Task {task_id} lease expired; claim it again before completion")
             now = _now()
             task.update({
                 "status": status,
@@ -1065,6 +1125,7 @@ class AgentBus:
                 tags=p.get("tags"),
                 depends_on=p.get("dependsOn"),
                 estimate_minutes=p.get("estimateMinutes"),
+                acceptance_criteria=p.get("acceptanceCriteria"),
             )
         if action == "task_claim":
             return self.claim_task(p.get("taskId") or p.get("id"), p.get("agentId") or p.get("agent"), p.get("leaseSeconds"))
@@ -1084,7 +1145,7 @@ class AgentBus:
             return self.update_task(
                 p.get("taskId") or p.get("id"),
                 actor=p.get("agentId") or p.get("actor") or "unknown",
-                **{k: p.get(k) for k in ("status", "priority", "assignee", "detail", "tags", "dependsOn", "title") if k in p},
+                **{k: p.get(k) for k in ("status", "priority", "assignee", "detail", "tags", "dependsOn", "title", "acceptanceCriteria") if k in p},
             )
         if action == "task_complete":
             return self.complete_task(
@@ -1117,6 +1178,8 @@ class AgentBus:
                 reply_to=p.get("replyTo"),
                 ack_operator=bool(p.get("ackOperator", True)),
                 meta=p.get("meta"),
+                to_agent=p.get("toAgent") or p.get("to"),
+                agent_id=p.get("agentId"),
             )
         if action in ("chat_history", "direct_chat", "chat_list"):
             return self.chat_history(
@@ -1128,12 +1191,14 @@ class AgentBus:
             return self.chat_pop_unread_for_agent(
                 delivered_via=str(p.get("deliveredVia") or "agent_bus"),
                 mark_delivered=bool(p.get("markDelivered", True)),
+                agent_id=p.get("agentId"),
             )
         if action in ("chat_ack", "chat_clear_pins"):
             return self.chat_ack(
                 message_ids=p.get("messageIds"),
                 clear_pins=bool(p.get("clearPins") or action == "chat_clear_pins"),
                 unpin_id=p.get("unpinId"),
+                agent_id=p.get("agentId"),
             )
         if action == "stats":
             return self.stats()

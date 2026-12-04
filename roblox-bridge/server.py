@@ -3039,8 +3039,10 @@ def make_http_handler(state: BridgeState):
                     return self._send(200, state.workflow_snapshot(
                         include_done=(qs.get("includeDone") or ["1"])[0] not in ("0", "false", "no"),
                         limit=self._int_qs(qs, "limit", 200, 1, 500),
+                        offset=self._int_qs(qs, "offset", 0, 0, 10_000_000),
                         lane=(qs.get("lane") or [None])[0],
                         status=(qs.get("status") or [None])[0],
+                        query=(qs.get("query") or [None])[0],
                     ))
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
@@ -3540,6 +3542,8 @@ def make_http_handler(state: BridgeState):
                             priority=body.get("priority") or ("high" if role == "operator" else "normal"),
                             pinned=bool(body.get("pinned", False)),
                             reply_to=body.get("replyTo"),
+                            to_agent=body.get("toAgent") or body.get("agentId"),
+                            agent_id=body.get("agentId"),
                         )
                         state.telemetry.events.emit("chat.message", {
                             "id": res["id"], "role": res["role"], "sender": res["sender"], "text": res["text"][:200],
@@ -3549,12 +3553,14 @@ def make_http_handler(state: BridgeState):
                         return self._send(200, state.bus.chat_pop_unread_for_agent(
                             delivered_via=str(body.get("deliveredVia") or "http_api"),
                             mark_delivered=bool(body.get("markDelivered", True)),
+                            agent_id=body.get("agentId"),
                         ))
                     if act == "ack":
                         return self._send(200, state.bus.chat_ack(
                             message_ids=body.get("messageIds"),
                             clear_pins=bool(body.get("clearPins", False)),
                             unpin_id=body.get("unpinId"),
+                            agent_id=body.get("agentId"),
                         ))
                     return self._send(200, state.bus.chat_history(
                         limit=int(body.get("limit") or 80),
@@ -3815,6 +3821,7 @@ STATIC_ASSETS = {
     "dashboard.css": ("text/css; charset=utf-8", True),
     "dashboard.js": ("application/javascript; charset=utf-8", True),
     "workflow_canvas.js": ("application/javascript; charset=utf-8", True),
+    "facility.js": ("application/javascript; charset=utf-8", True),
 }
 
 

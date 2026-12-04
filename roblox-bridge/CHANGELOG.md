@@ -5,6 +5,19 @@ All notable changes for the Roblox Studio bridge are documented here.
 ## Unreleased
 
 ### Added
+- **V7 work-in-progress workflow metadata** — board responses now report page-scoped counts and explicit bounded truncation metadata after lane filtering; board schema and existing node/count fields remain intact.
+- **Targeted operator directives (partial)** — direct chat accepts a recipient agent id, and targeted directives are isolated during poll/ack with persisted sent/delivered/acknowledged state. Legacy untargeted messages remain broadcasts.
+- **Facility dashboard (early preview)** — added a separate bus-backed visualization tab with explicit simulated-motion disclaimer, reduced-motion and pause controls, search, and operator directive composer. Not a completed Facility acceptance implementation.
+- **Public intent participation contract** — all six entry briefs now request deliberate public updates and targeted directive handling; hidden reasoning is explicitly excluded.
+- **Versioned bus backup utility** — `arena_studio.py bus-backup export|import <basename>` supports a bounded versioned JSON backup of coordination state (credentials excluded); import defaults to dry-run and requires `--apply` to atomically restore. Applied restores preserve an existing target in a mode-0600 `.pre-restore` file and refuse to clobber an existing rollback copy; `bus-backup rollback [--apply]` previews or restores that local snapshot while preserving a `.post-rollback` redo copy.
+- **Task orchestration fields (partial)** — tasks accept bounded acceptance criteria and reject missing dependencies and dependency cycles on update.
+- **Workflow templates and search (partial)** — read-only template discovery exposes implementation, audit, review, and playtest task defaults; board filtering searches bounded task text before pagination.
+- **Workflow offset pagination** — board query accepts a bounded offset and returns `nextOffset`; Canvas now surfaces partial results and supports previous/next task pages while preserving server-side search.
+- **Work packages (early implementation)** — workflow actions now export/import bounded `arena-work-package/1` briefs with criteria and reference context. Canvas task inspector exports JSON and validates chosen packages before an explicit create-task step. Import previews by default; imported instructions are never executed and dependency references are not implicitly linked.
+- **Doctor output** — CLI doctor now prints a human-readable summary by default, with `--json` retaining machine-readable output; reports local Python/storage observations and labels tunnel state untested instead of probing or mutating it.
+
+### Changed
+- **Lease safety** — claims/renewals are bounded to 1–3,600 seconds; stale renewals/completions are refused, and release requires the unexpired owner. Existing consumers depending on stale-owner completion/release must claim again.
 - **Tunnel URL history** (`urlHistory`) — the supervisor now persists a capped
   (10-entry) history of every public URL it adopts, with `firstSeen`, `lastSeen`
   and an adoption `count`, in `bridge_state/tunnel.json`. Survives restarts;

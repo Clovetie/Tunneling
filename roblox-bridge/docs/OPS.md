@@ -23,6 +23,18 @@ old workflow breaks.
 
 ---
 
+## Coordination bus backup (V7 work in progress)
+
+```sh
+python3 arena_studio.py bus-backup export bus-2026-12-01.json
+python3 arena_studio.py bus-backup import bus-2026-12-01.json  # validation/dry-run
+python3 arena_studio.py bus-backup import bus-2026-12-01.json --apply
+python3 arena_studio.py bus-backup rollback             # validate rollback dry-run
+python3 arena_studio.py bus-backup rollback --apply     # recover pre-restore bus state
+```
+
+Export/import filenames are restricted to basenames under `bridge_state/backups/`. Format version 1 backs up the bus state only, caps files at 8 MiB, validates row shapes/bounds and excludes credential-named fields. Common bearer/token assignments in strings are redacted; arbitrary secrets in free-form messages cannot be reliably identified, so review files locally before transfer. Import defaults to dry-run; `--apply` atomically replaces `bridge_state/bus.json` after preserving the current state as a mode-0600 `.pre-restore` file (and refuses to overwrite an existing rollback file). Rollback also defaults to dry-run; `--apply` restores that prior state, preserves the current version as `.post-rollback` for recovery, and removes the consumed rollback file only after replacement. Stop the bridge before restore or rollback to avoid concurrent writes. Telemetry, snapshots, tunnel settings and credentials are out of scope.
+
 ## 1. Supervised tunnel
 
 `setup.py --tunnel` now hands the tunnel to a supervisor instead of a one-shot
