@@ -54,6 +54,38 @@ class WorkflowBusFixture(unittest.TestCase):
         return wf.handle(self.bus, payload)
 
 
+class TestFacilitySubtasks(WorkflowBusFixture):
+    def test_multiple_agents_claim_distinct_subtasks_and_completion_is_persisted(self):
+        task = self.bus.create_task("Containment review", subtasks=["Inspect logs", {"title": "Check chamber", "detail": "Visual inspection"}])
+        self.bus.claim_task(task["id"], self.builder["id"], lease_seconds=60)
+        self.bus.claim_task(task["id"], self.qa["id"], lease_seconds=60)
+        live = self.bus.tasks[task["id"]]
+        self.assertEqual(len({p["activeSubtaskId"] for p in live["participants"].values()}), 2)
+        self.assertEqual(len(live["assignees"]), 2)
+        qa_subtask = live["participants"][self.qa["id"]]["activeSubtaskId"]
+        primary_lease = dict(live["lease"])
+        qa_lease = dict(live["participants"][self.qa["id"]]["lease"])
+        renewed = self.bus.renew_task(task["id"], self.qa["id"], lease_seconds=120)
+        self.assertEqual(renewed["lease"], primary_lease, "participant renewal must not alter primary lease")
+        self.assertGreater(renewed["participants"][self.qa["id"]]["lease"]["expiresAt"], qa_lease["expiresAt"])
+        self.bus.release_task(task["id"], self.qa["id"], note="handoff")
+        released = self.bus.tasks[task["id"]]
+        self.assertEqual(released["lease"], primary_lease, "participant release must not release the major task")
+        self.assertNotIn(self.qa["id"], released["participants"])
+        self.bus.claim_task(task["id"], self.qa["id"], lease_seconds=60, subtask_id=qa_subtask)
+        self.bus.complete_subtask(task["id"], qa_subtask, self.qa["id"], "Inspection recorded")
+        board_node = next(n for n in wf.build_board(self.bus)["nodes"] if n.get("taskId") == task["id"])
+        self.assertEqual(board_node["subtasks"][1]["status"], "done")
+        self.assertEqual(board_node["subtasks"][1]["result"], "Inspection recorded")
+        self.assertEqual(set(board_node["assigneeNames"]), {"Builder", "QA"})
+        with self.assertRaisesRegex(ValueError, "subtasks remain unfinished"):
+            self.bus.complete_task(task["id"], self.builder["id"])
+        reloaded = AgentBus(Path(self.tmp) / "bus.json")
+        self.assertEqual(reloaded.tasks[task["id"]]["subtasks"][1]["status"], "done")
+        with self.assertRaises(ValueError):
+            self.bus.complete_subtask(task["id"], qa_subtask, self.builder["id"])
+
+
 class TestBoardModel(WorkflowBusFixture):
     def test_board_has_lanes_edges_and_kpis(self):
         first = self.push(title="Build the HUD", agentId="Builder", priority="high",
@@ -327,6 +359,15 @@ class TestWorkflowHTTP(unittest.TestCase):
 
         status, _ = self.req("/api/workflow?limit=1&lane=queued", token=reader)
         self.assertEqual(status, 200)
+        for index in range(3):
+            self.state.bus.create_task("Page task " + str(index))
+        status, page = self.req("/api/workflow?limit=1&offset=1&query=Page%20task", token=reader)
+        self.assertEqual(status, 200)
+        self.assertEqual(page["pagination"]["offset"], 1)
+        self.assertEqual(page["pagination"]["returned"], 1)
+        self.assertEqual(page["pagination"]["filteredTotal"], 3)
+        self.assertTrue(page["pagination"]["truncated"])
+        self.assertEqual(page["pagination"]["nextOffset"], 2)
 
         # A read token cannot push; the same body is accepted with write.
         push = {"action": "push_task", "title": "HTTP task", "agentId": "Builder"}
@@ -347,6 +388,37 @@ class TestWorkflowHTTP(unittest.TestCase):
                                   {"action": "pull_result", "taskId": "task-nope"}, writer)[0], 404)
         self.assertEqual(self.req("/api/workflow", "POST",
                                   {"action": "pull_result", "taskId": task_id}, writer)[0], 400)
+
+    def test_template_discovery_and_search_http_scope(self):
+        reader = self.state.tokens.create("wf-template-reader", role="read", rate_limit=100, burst=100)["token"]
+        writer = self.state.tokens.create("wf-template-writer", role="write", rate_limit=100, burst=100)["token"]
+        status, templates = self.req("/api/workflow", "POST", {"action": "templates"}, reader)
+        self.assertEqual(status, 200)
+        self.assertIn("audit", templates["templates"])
+        status, created = self.req("/api/workflow", "POST", {"action": "push_task", "title": "API audit needle",
+                                  "template": "audit", "acceptanceCriteria": ["inspect evidence"]}, writer)
+        self.assertEqual(status, 200)
+        self.assertEqual(created["task"]["acceptanceCriteria"], ["inspect evidence"])
+        status, board = self.req("/api/workflow?query=needle&limit=1", token=reader)
+        self.assertEqual(status, 200)
+        tasks = [node for node in board["nodes"] if node["kind"] == "task"]
+        self.assertEqual([task["title"] for task in tasks], ["API audit needle"])
+        self.assertEqual(board["pagination"]["filteredTotal"], 1)
+
+    def test_work_package_http_permissions(self):
+        reader = self.state.tokens.create("wf-package-reader", role="read", rate_limit=100, burst=100)["token"]
+        writer = self.state.tokens.create("wf-package-writer", role="write", rate_limit=100, burst=100)["token"]
+        task = self.state.bus.create_task("Package over REST", detail="portable brief")
+        status, exported = self.req("/api/workflow", "POST", {"action": "package_export", "taskId": task["id"]}, reader)
+        self.assertEqual(status, 200)
+        package = exported["package"]
+        self.assertEqual(self.req("/api/workflow", "POST", {"action": "package_import", "package": package}, reader)[0], 403)
+        status, preview = self.req("/api/workflow", "POST", {"action": "package_import", "package": package}, writer)
+        self.assertEqual(status, 200)
+        self.assertTrue(preview["dryRun"])
+        status, created = self.req("/api/workflow", "POST", {"action": "package_import", "package": package, "dryRun": False}, writer)
+        self.assertEqual(status, 200)
+        self.assertEqual(created["task"]["title"], "Package over REST")
 
     def test_full_pull_review_over_http(self):
         writer = self.state.tokens.create("wf-loop", role="write", rate_limit=100, burst=100)["token"]
@@ -422,6 +494,8 @@ class TestMcpWiring(unittest.TestCase):
 
         self.assertTrue(is_tool_call_read_only("workflow_board", {"action": "board"}))
         self.assertTrue(is_tool_call_read_only("workflow_board", {"action": "scorecard"}))
+        self.assertTrue(is_tool_call_read_only("workflow_board", {"action": "package_export", "taskId": "x"}))
+        self.assertFalse(is_tool_call_read_only("workflow_board", {"action": "package_import", "package": {}}))
         self.assertFalse(is_tool_call_read_only("workflow_board", {"action": "push_task"}))
         self.assertTrue(is_tool_call_read_only("workflow_brief", {}))
         self.assertFalse(is_tool_call_read_only("workflow_brief", {"write": True}))
@@ -444,6 +518,168 @@ class TestMcpWiring(unittest.TestCase):
         scores = execute_tool(client, "workflow_board", {"action": "scorecard"})
         self.assertIn("agents", scores)
 
+
+class TestTargetedOperatorDirectives(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-chat-route-")
+        self.bus = AgentBus(Path(self.tmp) / "bus.json")
+        self.a = self.bus.register_agent("Agent A", "builder")
+        self.b = self.bus.register_agent("Agent B", "qa")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_targeted_message_is_only_delivered_and_acknowledged_by_recipient(self):
+        msg = self.bus.chat_send("Operator", "Review dependency X", role="operator", to_agent=self.a["id"])
+        other = self.bus.chat_pop_unread_for_agent(agent_id=self.b["id"])
+        self.assertEqual(other["unreadCount"], 0)
+        delivered = self.bus.chat_pop_unread_for_agent(agent_id=self.a["id"])
+        self.assertEqual([m["id"] for m in delivered["unreadMessages"]], [msg["id"]])
+        wrong_ack = self.bus.chat_ack([msg["id"]], agent_id=self.b["id"])
+        self.assertEqual(wrong_ack["acknowledged"], 0)
+        right_ack = self.bus.chat_ack([msg["id"]], agent_id=self.a["id"])
+        self.assertEqual(right_ack["acknowledged"], 1)
+        self.assertEqual(self.bus.chat_history()["messages"][-1]["deliveryState"], "acknowledged")
+
+    def test_public_intent_requires_registered_agent_and_is_explicitly_authored(self):
+        with self.assertRaisesRegex(ValueError, "registered agentId"):
+            self.bus.handle({"action": "public_intent", "text": "hello"})
+        with self.assertRaises(KeyError):
+            self.bus.handle({"action": "public_intent", "agentId": "not-registered", "text": "hello"})
+        result = self.bus.handle({"action": "public_intent", "agentId": self.a["id"], "text": "I am checking the task criteria."})
+        self.assertEqual(result["role"], "agent")
+        self.assertEqual(result["agentId"], self.a["id"])
+        self.assertEqual(result["meta"], {"kind": "public_intent", "authored": True})
+        self.assertEqual(result["deliveryState"], "delivered")
+        self.assertFalse(result["repliedByAgent"])
+
+    def test_targeted_delivery_survives_reload_and_legacy_broadcast_remains(self):
+        msg = self.bus.chat_send("Operator", "Private route", role="operator", to_agent=self.a["id"])
+        restarted = AgentBus(Path(self.tmp) / "bus.json")
+        self.assertEqual(restarted.chat_pop_unread_for_agent(agent_id=self.b["id"])["unreadCount"], 0)
+        self.assertEqual(restarted.chat_pop_unread_for_agent(agent_id=self.a["id"])["unreadMessages"][0]["id"], msg["id"])
+        broadcast = restarted.chat_send("Operator", "Legacy broadcast", role="operator")
+        self.assertTrue(any(m["id"] == broadcast["id"] for m in restarted.chat_pop_unread_for_agent(agent_id=self.b["id"])["unreadMessages"]))
+
+class TestWorkPackages(WorkflowBusFixture):
+    def test_export_import_dry_run_limits_redaction_and_no_execution(self):
+        dependency = self.bus.create_task("Prerequisite")
+        source = self.bus.create_task("Package task", detail="Read docs token=SECRET123", depends_on=[dependency["id"]],
+                                      acceptance_criteria=["verify locally"])
+        self.bus.complete_task(source["id"], self.builder["id"], result="Bearer PRIVATESECRET", artifacts=["docs/result.md"])
+        exported = wf.handle(self.bus, {"action": "package_export", "taskId": source["id"]})
+        package = exported["package"]
+        self.assertEqual(package["schema"], "arena-work-package/1")
+        encoded = json.dumps(package)
+        self.assertNotIn("SECRET123", encoded)
+        self.assertNotIn("PRIVATESECRET", encoded)
+        before = len(self.bus.tasks)
+        preview = wf.handle(self.bus, {"action": "package_import", "package": package})
+        self.assertTrue(preview["dryRun"])
+        self.assertEqual(len(self.bus.tasks), before)
+        self.assertFalse(preview["preview"]["instructionsExecuted"])
+        imported = wf.handle(self.bus, {"action": "package_import", "package": package, "dryRun": False})
+        self.assertEqual(len(self.bus.tasks), before + 1)
+        self.assertFalse(imported["instructionsExecuted"])
+        self.assertFalse(imported["dependenciesLinked"])
+        self.assertIn("Imported dependency reference", imported["task"]["detail"])
+
+    def test_rejects_wrong_schema_oversize_and_malformed_criteria(self):
+        with self.assertRaisesRegex(ValueError, "schema"):
+            wf.handle(self.bus, {"action": "package_import", "package": {"schema": "old"}})
+        package = {"schema": "arena-work-package/1", "task": {"title": "valid", "acceptanceCriteria": ["x"] * 31}}
+        with self.assertRaisesRegex(ValueError, "acceptanceCriteria"):
+            wf.handle(self.bus, {"action": "package_import", "package": package})
+        package = {"schema": "arena-work-package/1", "task": {"title": "x"}, "extra": "z" * (128 * 1024)}
+        with self.assertRaisesRegex(ValueError, "128 KiB"):
+            wf.handle(self.bus, {"action": "package_import", "package": package})
+
+class TestTaskTemplates(WorkflowBusFixture):
+    def test_template_action_and_task_defaults(self):
+        templates = wf.handle(self.bus, {"action": "templates"})["templates"]
+        self.assertIn("playtest", templates)
+        self.assertTrue(wf.is_read_only({"action": "templates"}))
+        created = self.push(title="Verify session", template="playtest")["task"]
+        self.assertEqual(created["template"], "playtest")
+        self.assertEqual(created["priority"], "high")
+        self.assertGreaterEqual(len(created["acceptanceCriteria"]), 3)
+        custom = self.push(title="Custom checks", template="audit", acceptanceCriteria=["custom"])['task']
+        self.assertEqual(custom["acceptanceCriteria"], ["custom"])
+        with self.assertRaisesRegex(ValueError, "unknown task template"):
+            self.push(title="Invalid", template="made-up")
+
+class TestTaskOrchestrationValidation(WorkflowBusFixture):
+    def test_criteria_and_dependency_validation_prevent_cycles(self):
+        first = self.bus.create_task("First", acceptance_criteria=["works", "passes test"])
+        second = self.bus.create_task("Second", depends_on=[first["id"]])
+        self.assertEqual(first["acceptanceCriteria"], ["works", "passes test"])
+        with self.assertRaisesRegex(ValueError, "unknown dependencies"):
+            self.bus.create_task("Missing", depends_on=["task-absent"])
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            self.bus.update_task(first["id"], dependsOn=[second["id"]])
+        with self.assertRaisesRegex(ValueError, "itself"):
+            self.bus.update_task(first["id"], dependsOn=[first["id"]])
+        updated = self.bus.update_task(second["id"], acceptanceCriteria=["review result"])
+        self.assertEqual(updated["acceptanceCriteria"], ["review result"])
+
+class TestReliabilityBoundaries(WorkflowBusFixture):
+    def test_lane_filter_applies_before_cap_and_reports_truncation(self):
+        for i in range(3):
+            self.push(title=f"Queued {i}")
+        done = self.push(title="Finished")['task']
+        self.bus.complete_task(done['id'], self.builder['id'], result='ok')
+        self.bus.review_task(done['id'], decision='approved')
+        board = wf.build_board(self.bus, lane='done', limit=1)
+        self.assertEqual(board['pagination'], {'limit': 1, 'offset': 0, 'returned': 1, 'filteredTotal': 1,
+                                               'truncated': False, 'nextOffset': None})
+        self.assertEqual(board['countsScope'], 'returned_page')
+        board = wf.build_board(self.bus, lane='queued', limit=2)
+        self.assertEqual(board['pagination']['filteredTotal'], 3)
+        self.assertTrue(board['pagination']['truncated'])
+
+    def test_release_requires_owner_and_expired_lease_cannot_renew_or_complete(self):
+        task = self.push(title='Lease protected')['task']
+        claimed = self.bus.claim_task(task['id'], self.builder['id'], lease_seconds=30)
+        self.assertEqual(claimed['lease']['seconds'], 30)
+        with self.assertRaises(ValueError):
+            self.bus.release_task(task['id'], self.qa['id'])
+        self.bus.tasks[task['id']]['lease']['expiresAt'] = 1
+        with self.assertRaises(ValueError):
+            self.bus.renew_task(task['id'], self.builder['id'])
+        with self.assertRaises(ValueError):
+            self.bus.complete_task(task['id'], self.builder['id'], 'stale')
+        self.assertEqual(self.bus.tasks[task['id']]['status'], 'todo')
+
+    def test_bounded_search_filters_before_pagination(self):
+        self.push(title="Inspect door", detail="Find Alpha", tags=["audit"])
+        self.push(title="Inspect window", detail="Find Beta", tags=["audit"])
+        board = wf.build_board(self.bus, query="ALPHA", limit=1)
+        self.assertEqual(board["pagination"]["filteredTotal"], 1)
+        self.assertEqual([n["title"] for n in board["nodes"] if n["kind"] == "task"], ["Inspect door"])
+        board = wf.build_board(self.bus, query="audit", limit=1)
+        self.assertEqual(board["pagination"]["filteredTotal"], 2)
+        self.assertTrue(board["pagination"]["truncated"])
+        next_page = wf.build_board(self.bus, query="audit", limit=1, offset=1)
+        self.assertEqual(next_page["pagination"]["offset"], 1)
+        self.assertEqual(next_page["pagination"]["returned"], 1)
+        self.assertFalse(next_page["pagination"]["truncated"])
+        self.assertIsNone(next_page["pagination"]["nextOffset"])
+
+    def test_claim_lease_duration_is_bounded(self):
+        task = self.push(title='Bounded lease')['task']
+        claimed = self.bus.claim_task(task['id'], self.builder['id'], lease_seconds=999999)
+        self.assertEqual(claimed['lease']['seconds'], 3600)
+
+    def test_lease_expires_at_exact_boundary_and_requeues_for_another_agent(self):
+        task = self.push(title='Boundary lease')['task']
+        self.bus.claim_task(task['id'], self.builder['id'], lease_seconds=30)
+        self.bus.tasks[task['id']]['lease']['expiresAt'] = wf._now()
+        reclaimed = self.bus.claim_task(task['id'], self.qa['id'], lease_seconds=15)
+        self.assertEqual(reclaimed['assignee'], self.qa['id'])
+        self.assertEqual(reclaimed['leaseExpiries'], 1)
+        expired = [event for event in self.bus.feed(since=0, limit=100)['events']
+                   if event.get('kind') == 'task.lease_expired']
+        self.assertEqual(len(expired), 1)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

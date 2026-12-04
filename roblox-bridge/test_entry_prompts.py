@@ -94,6 +94,11 @@ class TestRendering(unittest.TestCase):
                 self.assertIn("Never say you replied unless", text)
                 # The chat block is complete in each brief, not a pointer to another.
                 self.assertIn("pinned directives", text.lower())
+                self.assertIn('agent_bus {"action":"register"', text)
+                self.assertIn('agent_bus {"action":"public_intent"', text)
+                self.assertIn('operator_chat {"action":"poll","agentId"', text)
+                self.assertIn('operator_chat {"action":"ack","agentId"', text)
+                self.assertIn("not chain-of-thought", text)
 
     def test_every_brief_carries_effort_evidence_and_safety(self):
         for name in ENTRY_NAMES:

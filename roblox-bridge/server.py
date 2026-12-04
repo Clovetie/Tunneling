@@ -520,17 +520,18 @@ class BridgeState:
                         job["note"] = (job.get("note") or "") + f" [crash loop: peer {owner} died {attempts}×]"
                         crash_loops += 1
                         evt = self.job_events.get(job["id"])
-                        if evt:
-                            evt.set()
                         self.telemetry.record_job(job)
                         self.telemetry.events.emit("job.crash_loop", {
                             "id": job["id"], "type": job["type"], "peer": owner,
                             "attempts": attempts, "cap": cap,
                         }, level="error")
-                        self.telemetry.audit.append(
+                        audit_entry = self.telemetry.audit.append(
                             "job.crash_loop", actor="reaper", target=job["id"],
                             detail={"type": job["type"], "peer": owner,
                                     "attempts": attempts, "cap": cap}, outcome="error")
+                        job["auditSeq"] = audit_entry.get("seq")
+                        if evt:
+                            evt.set()
                         continue
                     job["status"] = "queued"
                     job["claimedBy"] = None
@@ -554,11 +555,12 @@ class BridgeState:
                     job["duration_ms"] = round((now - claimed) * 1000, 1)
                     timed_out += 1
                     evt = self.job_events.get(job["id"])
+                    self.telemetry.record_job(job)
+                    audit_entry = self.telemetry.audit.append("job.timeout", actor="reaper", target=job["id"],
+                                                              detail={"type": job["type"], "peer": owner}, outcome="error")
+                    job["auditSeq"] = audit_entry.get("seq")
                     if evt:
                         evt.set()
-                    self.telemetry.record_job(job)
-                    self.telemetry.audit.append("job.timeout", actor="reaper", target=job["id"],
-                                                detail={"type": job["type"], "peer": owner}, outcome="error")
         self.telemetry.metrics.inc("bridge_jobs_reaped_total", recovered + timed_out)
         if crash_loops:
             self.telemetry.metrics.inc("bridge_jobs_crash_loop_total", crash_loops)
@@ -998,6 +1000,11 @@ class BridgeState:
             now = _now()
             for _pid, pinfo in list(self.peers.items()):
                 if pinfo.get("dm") in ("server", "client"):
+                    busy = any(j.get("status") == "running" and j.get("claimedBy") == _pid for j in self.jobs.values())
+                    if busy:
+                        # A peer cannot heartbeat while its synchronous handler is running.
+                        # Do not evict that worker mid-job; let its result or job watchdog decide.
+                        continue
                     if (now - pinfo.get("lastPoll", 0.0)) < PEER_ONLINE_WINDOW and not pinfo.get("evicted"):
                         evicted_peers += 1
                     pinfo["lastPoll"] = now - (PEER_ONLINE_WINDOW + 1.0)
@@ -1044,8 +1051,15 @@ class BridgeState:
         for p in self.peers.values():
             age = round(now - p["lastPoll"], 2)
             entry = dict(p)
+            active_job = next((j for j in self.jobs.values()
+                               if j.get("status") == "running" and j.get("claimedBy") == p.get("peerId")), None)
             entry["ageSeconds"] = age
-            entry["online"] = age < PEER_ONLINE_WINDOW
+            entry["busy"] = active_job is not None
+            if active_job:
+                entry["currentJobId"] = active_job.get("id")
+                entry["online"] = True
+            else:
+                entry["online"] = age < PEER_ONLINE_WINDOW
             out.append(entry)
         order = {"edit": 0, "server": 1, "client": 2}
         out.sort(key=lambda x: (not x["online"], order.get(x["dm"], 9), x["peerId"]))
@@ -1506,17 +1520,18 @@ class BridgeState:
             start_t = job.get("claimed") or job["created"]
             job["duration_ms"] = round((now - start_t) * 1000, 1)
             evt = self.job_events.get(jid)
-            if evt:
-                evt.set()
             if job.get("type") == "playtest" and isinstance(job.get("payload"), dict):
                 if job["payload"].get("action") in ("stop", "force_stop", "cleanup"):
                     self.evict_playtest_peers(reason="playtest_job_completed")
             self.telemetry.record_job(job)
             if not ok:
-                self.telemetry.audit.append(
+                audit_entry = self.telemetry.audit.append(
                     "job.error", actor=job.get("claimedBy") or "studio", target=jid,
                     detail={"type": job["type"], "error": str(job.get("error"))[:300]}, outcome="error",
                 )
+                job["auditSeq"] = audit_entry.get("seq")
+            if evt:
+                evt.set()
             return True
 
     def cancel_job(self, jid: str) -> dict:
@@ -2949,7 +2964,7 @@ def make_http_handler(state: BridgeState):
                     return
                 # A read token or Inspector must never initiate the live write/delete cycle.
                 smoke_allowed = not state.read_only and ctx.get("role") in ("write", "admin")
-                return self._send(200, run_bridge_self_test(state.mcp_client, include_studio_smoke=smoke_allowed, timeout=180))
+                return self._send(200, run_bridge_self_test(state.mcp_client, include_studio_smoke=smoke_allowed, timeout=600))
 
             if path == "/api/agent-guide":
                 if not self._require(qs, "read", allow_loopback=True):
@@ -3039,8 +3054,10 @@ def make_http_handler(state: BridgeState):
                     return self._send(200, state.workflow_snapshot(
                         include_done=(qs.get("includeDone") or ["1"])[0] not in ("0", "false", "no"),
                         limit=self._int_qs(qs, "limit", 200, 1, 500),
+                        offset=self._int_qs(qs, "offset", 0, 0, 10_000_000),
                         lane=(qs.get("lane") or [None])[0],
                         status=(qs.get("status") or [None])[0],
+                        query=(qs.get("query") or [None])[0],
                     ))
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
@@ -3540,6 +3557,8 @@ def make_http_handler(state: BridgeState):
                             priority=body.get("priority") or ("high" if role == "operator" else "normal"),
                             pinned=bool(body.get("pinned", False)),
                             reply_to=body.get("replyTo"),
+                            to_agent=body.get("toAgent") or body.get("agentId"),
+                            agent_id=body.get("agentId"),
                         )
                         state.telemetry.events.emit("chat.message", {
                             "id": res["id"], "role": res["role"], "sender": res["sender"], "text": res["text"][:200],
@@ -3549,12 +3568,14 @@ def make_http_handler(state: BridgeState):
                         return self._send(200, state.bus.chat_pop_unread_for_agent(
                             delivered_via=str(body.get("deliveredVia") or "http_api"),
                             mark_delivered=bool(body.get("markDelivered", True)),
+                            agent_id=body.get("agentId"),
                         ))
                     if act == "ack":
                         return self._send(200, state.bus.chat_ack(
                             message_ids=body.get("messageIds"),
                             clear_pins=bool(body.get("clearPins", False)),
                             unpin_id=body.get("unpinId"),
+                            agent_id=body.get("agentId"),
                         ))
                     return self._send(200, state.bus.chat_history(
                         limit=int(body.get("limit") or 80),
@@ -3815,6 +3836,7 @@ STATIC_ASSETS = {
     "dashboard.css": ("text/css; charset=utf-8", True),
     "dashboard.js": ("application/javascript; charset=utf-8", True),
     "workflow_canvas.js": ("application/javascript; charset=utf-8", True),
+    "facility.js": ("application/javascript; charset=utf-8", True),
 }
 
 

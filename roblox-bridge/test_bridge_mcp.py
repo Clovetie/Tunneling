@@ -358,6 +358,51 @@ class TestMultiEditValidation(unittest.TestCase):
                       [{"startLine": 3, "endLine": 4, "newText": "replace"}]):
             self.assertEqual(validate_action_arguments("multi_edit", {"edits": edits}), "")
 
+    def test_plan_only_reads_builds_diff_hash_and_never_writes(self):
+        from mcp_core import is_tool_call_read_only
+        client = BridgeClient()
+        source = chr(10).join(["local value = 1", "print(value)", ""])
+        live_hash = fnv1a_hex(source)
+        args = {"path": "ServerScriptService.Game", "edits": [{"oldText": "value = 1", "newText": "value = 2"}],
+                "expectedHash": live_hash, "planOnly": True}
+        with (mock.patch.object(client, "submit_job", return_value={"status": "done", "result": {"source": source}}) as job,
+              mock.patch("mcp_core.check_luau_source", return_value={"ok": True, "syntaxOk": True, "backend": "fixture", "compileErrors": [], "warnings": []})):
+            plan = execute_tool(client, "multi_edit", args)
+        job.assert_called_once_with("read_script", {"path": args["path"]}, wait=30.0, dm="auto", peer_id=None)
+        self.assertTrue(plan["planOnly"])
+        self.assertFalse(plan["applied"])
+        self.assertEqual(plan["beforeHash"], live_hash)
+        self.assertNotEqual(plan["beforeHash"], plan["afterHash"])
+        self.assertIn("local value = 2", plan["diff"])
+        self.assertEqual(plan["syntaxStatus"], "pass")
+        self.assertEqual(plan["applyArguments"]["expectedHash"], live_hash)
+        self.assertTrue(is_tool_call_read_only("multi_edit", args))
+
+    def test_read_only_inspector_allows_plan_but_blocks_the_apply(self):
+        from mcp_core import MCPDispatcher
+        client = BridgeClient(read_only=True)
+        dispatcher = MCPDispatcher(client)
+        base_args = {"path": "game.Script", "edits": [{"oldText": "a", "newText": "b"}]}
+        with mock.patch("mcp_core.execute_tool", return_value={"ok": True, "planOnly": True, "applied": False}) as execute:
+            plan = dispatcher.handle_payload({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                              "params": {"name": "multi_edit", "arguments": dict(base_args, planOnly=True)}})
+            self.assertFalse(plan["result"]["isError"])
+            denied = dispatcher.handle_payload({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                                "params": {"name": "multi_edit", "arguments": base_args}})
+            self.assertTrue(denied["result"]["isError"])
+            self.assertEqual(execute.call_count, 1)
+
+    def test_plan_only_refuses_stale_hash_and_ambiguous_edits(self):
+        client = BridgeClient()
+        source = chr(10).join(["x", "x", ""])
+        with mock.patch.object(client, "submit_job", return_value={"status": "done", "result": {"source": source}}) as job:
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                execute_tool(client, "multi_edit", {"path": "game.Script", "edits": [{"oldText": "x", "newText": "y"}],
+                                                         "expectedHash": "wrong", "planOnly": True})
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                execute_tool(client, "multi_edit", {"path": "game.Script", "edits": [{"oldText": "x", "newText": "y"}], "planOnly": True})
+        self.assertEqual(job.call_count, 2)
+
 
 class TestBatchWriteValidation(unittest.TestCase):
     def test_invalid_later_entry_never_starts_validation_task_or_job(self):
@@ -522,6 +567,56 @@ class TestActionSafety(unittest.TestCase):
         finally:
             state._reaper_stop.set()
             state.tunnel.stop()
+
+
+class TestServerJobLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-server-jobs-")
+        self.state = BridgeState(state_dir=self.tmp)
+
+    def tearDown(self):
+        self.state._reaper_stop.set()
+        self.state.tunnel.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_busy_server_peer_stays_online_and_is_not_evicted(self):
+        peer = self.state.record_poll({"peer": ["server-long"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+        job, _ = self.state.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=30)
+        with self.state.lock:
+            self.state.jobs[job["id"]].update({"status": "running", "claimedBy": peer["peerId"], "claimed": time.time() - 8})
+            self.state.peers[peer["peerId"]]["lastPoll"] = time.time() - 8
+        with self.state.lock:
+            rows = self.state._active_peers_unlocked()
+        row = next(p for p in rows if p["peerId"] == peer["peerId"])
+        self.assertTrue(row["online"])
+        self.assertTrue(row["busy"])
+        self.assertEqual(row["currentJobId"], job["id"])
+        outcome = self.state.evict_playtest_peers("playtest_job_completed")
+        self.assertEqual(outcome["evictedPeers"], 0)
+        with self.state.lock:
+            row = next(p for p in self.state._active_peers_unlocked() if p["peerId"] == peer["peerId"])
+        self.assertTrue(row["online"])
+
+    def test_job_error_and_wait_timeout_surface_diagnostics(self):
+        import mcp_core
+        with self.assertRaisesRegex(RuntimeError, "probe_timeout.*auditSeq=41.*claimedBy=server-worker"):
+            mcp_core._unwrap_job({"id": "job-1", "status": "error", "error": "probe_timeout: timed out",
+                                 "auditSeq": 41, "claimedBy": "server-worker"})
+        with self.assertRaisesRegex(RuntimeError, "claimed and running on peer=server-worker"):
+            mcp_core._unwrap_job({"id": "job-2", "status": "running", "claimedBy": "server-worker", "attempts": 1})
+
+    def test_probe_error_response_waits_for_audit_sequence(self):
+        peer = self.state.record_poll({"peer": ["server-error"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+        job, done = self.state.enqueue_job("run_luau", {"code": "task.wait(40)"}, dm="server", timeout=45)
+        claimed = self.state.poll_for_job(peer, wait_seconds=0.01)
+        self.assertEqual(claimed["id"], job["id"])
+        self.assertTrue(self.state.complete_job({"id": job["id"], "ok": False,
+                                                "error": "probe_timeout: timed out waiting for runtime result",
+                                                "peerId": peer["peerId"], "dm": "server"}))
+        self.assertTrue(done.is_set())
+        final = self.state.direct_dispatch("get_job", {"id": job["id"]})
+        self.assertEqual(final["error"].split(":", 1)[0], "probe_timeout")
+        self.assertIsInstance(final.get("auditSeq"), int)
 
 
 class TestLuauOfflineSafety(unittest.TestCase):
@@ -762,8 +857,12 @@ class TestConnectionDiagnostics(unittest.TestCase):
         env = dict(os.environ, BRIDGE_URL=base, BRIDGE_TOKEN="wrong-secret")
         result = subprocess.run([sys.executable, str(HERE / "arena_studio.py"), "doctor"], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 1)
-        self.assertEqual(json.loads(result.stdout)["status"], "auth_error")
+        self.assertIn("Overall: auth_error", result.stdout)
+        self.assertIn("Bridge doctor", result.stdout)
         self.assertNotIn("wrong-secret", result.stdout + result.stderr)
+        as_json = subprocess.run([sys.executable, str(HERE / "arena_studio.py"), "--json", "doctor"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(json.loads(as_json.stdout)["status"], "auth_error")
+        self.assertNotIn("wrong-secret", as_json.stdout + as_json.stderr)
         unreachable = execute_tool(BridgeClient(base_url=f"http://127.0.0.1:{_free_port()}", token="unique-private-token"), "diagnose_connection", {})
         self.assertEqual(unreachable["status"], "bridge_unreachable")
         self.assertNotIn("unique-private-token", json.dumps(unreachable))
@@ -2038,6 +2137,46 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertEqual(exc.code, 400)
             self.assertEqual(body["error"]["code"], -32020)
 
+    def test_long_tools_are_auto_tasked_without_waiting_for_the_http_response(self):
+        dispatcher = self.state.mcp_dispatcher
+        started = threading.Event()
+        release = threading.Event()
+        def slow_tool(name, args):
+            started.set()
+            release.wait(2)
+            return {"isError": False, "structuredContent": {"ok": True}, "content": []}
+        dispatcher._invoke_tool = slow_tool
+        begin = time.monotonic()
+        _, response = self._req("/mcp", method="POST", body={"jsonrpc": "2.0", "id": 10,
+            "method": "tools/call", "params": {"name": "self_test", "arguments": {"includeStudioSmoke": False},
+            "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}}, token=self.admin_token)
+        elapsed = time.monotonic() - begin
+        self.assertLess(elapsed, 0.5, "self_test must return a task handle instead of holding HTTP open")
+        self.assertIn("result", response, msg=json.dumps(response))
+        handle = response["result"]
+        self.assertEqual(handle["resultType"], "task")
+        self.assertTrue(handle["taskId"].startswith("task-"))
+        print(f"AUTO_TASK_HTTP status=200 elapsed={elapsed:.3f}s taskId={handle['taskId']} poll=tasks/get")
+        self.assertTrue(started.wait(1))
+        _, polled = self._req("/mcp", method="POST", body={"jsonrpc": "2.0", "id": 11,
+            "method": "tasks/get", "params": {"taskId": handle["taskId"]}}, token=self.admin_token)
+        self.assertIn(polled["result"]["status"], ("working", "completed"))
+        release.set()
+
+    def test_self_test_marks_unexecuted_fixtures_not_measured(self):
+        from mcp_core import run_bridge_self_test
+        output = ('ARENA_TOOL_METRICS={"diagnose_connection":{"calls":1,"durationSec":0.01,"status":"pass"},"generate_mesh":{"calls":1,"durationSec":0.02,"status":"pass"}}\n'
+                  'Ran 1 test\nFAILED')
+        fake = mock.Mock(returncode=1, stdout=output)
+        with mock.patch("subprocess.run", return_value=fake):
+            result = run_bridge_self_test(self.state.mcp_client, include_studio_smoke=False, timeout=600)
+        by_name = {row["tool"]: row for row in result["toolMatrix"]}
+        self.assertEqual(by_name["diagnose_connection"]["status"], "pass")
+        self.assertEqual(by_name["generate_mesh"]["status"], "pass")
+        self.assertEqual(by_name["capture_viewport"]["status"], "not_measured")
+        self.assertEqual(by_name["capture_viewport"]["testedBy"], "no_end_to_end_fixture_executed")
+        self.assertNotIn("capture_viewport", [row["tool"] for row in result["toolMatrix"] if row["status"] == "fail"])
+
     def test_mcp_tasks_lifecycle(self):
         from mcp_core import MCPDispatcher
         dispatcher = MCPDispatcher(self.state.mcp_client)
@@ -2650,7 +2789,9 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
                 self_test_api = json.loads(self_test_resp.read().decode("utf-8"))
             self.assertTrue(self_test_api["ok"], msg=self_test_api["humanTable"])
             self.assertEqual(len(self_test_api["toolMatrix"]), len(TOOL_SPECS))
-            self.assertTrue(all("durationSec" in row and row["calls"] > 0 for row in self_test_api["toolMatrix"]))
+            self.assertTrue(all("durationSec" in row for row in self_test_api["toolMatrix"]))
+            self.assertTrue(all(row["calls"] > 0 for row in self_test_api["toolMatrix"] if row["status"] in ("pass", "fail")))
+            self.assertTrue(all(row["status"] in ("pass", "fail", "not_measured") for row in self_test_api["toolMatrix"]))
 
         # v6.1.0 (P0-S2): a credential in a query string is refused everywhere
         # except the SSE stream, so `?token=` on /mcp no longer authenticates —
@@ -2968,7 +3109,8 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         self.assertNotIn(self.token, json.dumps(diagnostics))
         doctor = subprocess.run([sys.executable, str(HERE / "arena_studio.py"), "doctor"], env=dict(os.environ, BRIDGE_URL=self.base_url, BRIDGE_TOKEN=self.token), capture_output=True, text=True, timeout=10)
         self.assertEqual(doctor.returncode, 0)
-        self.assertEqual(json.loads(doctor.stdout)["status"], "connected")
+        self.assertIn("Overall: connected", doctor.stdout)
+        self.assertIn("localPrerequisites: healthy", doctor.stdout)
         self.assertNotIn(self.token, doctor.stdout + doctor.stderr)
         catalog = self.call_tool("search_tools", {"query": "performance", "readOnlyOnly": True})
         self.assertEqual(catalog["results"][0]["name"], "perf_audit")
@@ -3340,10 +3482,12 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         finally:
             record_tool_metric("open_cloud_action", time.monotonic() - cloud_started, cloud_passed)
         if not nested_suite_reason():
-            self_test = self.call_tool("self_test", {"includeStudioSmoke": False, "timeout": 120})
+            self_test = self.call_tool("self_test", {"includeStudioSmoke": False, "timeout": 600})
             self.assertTrue(self_test["ok"], msg=json.dumps(self_test.get("suite"), indent=2))
             self.assertEqual(len(self_test["toolMatrix"]), len(TOOL_SPECS))
             self.assertTrue(all(row["status"] == "pass" for row in self_test["toolMatrix"]))
+            self.assertTrue(self_test["coverageComplete"])
+            print("SELF_TEST_VERIFICATION", self_test["humanTable"])
 
         biome = self.call_tool("build_biome", {"preset": "tundra", "center": [0, 0, 0], "size": [24, 24], "tileSize": 12, "seed": 7, "decorationDensity": 0})
         self.assertEqual(biome["tiles"], 4)

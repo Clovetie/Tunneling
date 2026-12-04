@@ -1,9 +1,9 @@
-# Fetch the official x64 Luau 0.744 Windows tools and verify the release archive.
+# Fetch the official x64 Luau 0.748 Windows tools and verify the release archive.
 # Run from PowerShell: .\tools\install_luau_windows.ps1
 $ErrorActionPreference = 'Stop'
-$Version = '0.744'
+$Version = '0.748'
 $Url = "https://github.com/luau-lang/luau/releases/download/$Version/luau-windows.zip"
-$ExpectedSha256 = 'fde3e22c557aac6afe20a34e8050b7d8c290fa42638c04274a307ed5d0ef0db8'
+$ExpectedSha256 = '072b06454fb0fa5c355a6aaae361a01c4d35d120a37d0fe4fd1a880a9ffebeab'
 $Tools = $PSScriptRoot
 $Temp = Join-Path ([System.IO.Path]::GetTempPath()) ("arena-luau-" + [guid]::NewGuid().ToString('N'))
 $Zip = Join-Path $Temp 'luau-windows.zip'

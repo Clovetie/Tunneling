@@ -26,14 +26,16 @@ owns the lock, the history, the leak-safe lease handling and the persistence.
 
 from __future__ import annotations
 
+import json
+import re
 import time
 
 SCHEMA = "arena-workflow/1"
 WORKFLOW_VERSION = "6.5.0"
 
 #: Actions that only read. Everything else needs a write-scoped credential.
-READ_ACTIONS = frozenset({"board", "snapshot", "scorecard", "brief"})
-ACTIONS = ("board", "snapshot", "scorecard", "brief", "push_task", "push_directive",
+READ_ACTIONS = frozenset({"board", "snapshot", "scorecard", "brief", "templates", "package_export"})
+ACTIONS = ("board", "snapshot", "scorecard", "brief", "templates", "package_export", "package_import", "push_task", "push_directive",
            "pull_result", "claim", "assign", "review")
 
 #: Canvas lanes, in reading order. A task belongs to exactly one.
@@ -49,6 +51,13 @@ _STATUS_LANES = {
 
 _PRIORITY_ORDER = {"critical": 0, "high": 1, "normal": 2, "low": 3}
 MAX_RESULT_PREVIEW = 400
+
+TASK_TEMPLATES = {
+    "implementation": {"priority": "normal", "acceptanceCriteria": ["Implementation matches the brief", "Relevant offline checks pass", "Changed paths and limitations are reported"]},
+    "audit": {"priority": "high", "acceptanceCriteria": ["Findings include evidence and severity", "Suggested fixes are actionable", "Unverified runtime claims are labeled"]},
+    "review": {"priority": "normal", "acceptanceCriteria": ["Review checks acceptance criteria", "Findings identify exact paths or evidence", "Verdict and remaining risks are recorded"]},
+    "playtest": {"priority": "high", "acceptanceCriteria": ["Requested checks are listed", "Observed results and errors are recorded", "Unverified checks are explicitly listed"]},
+}
 
 
 def _now() -> float:
@@ -100,9 +109,14 @@ def _task_node(task: dict, agents: dict, now: float) -> dict:
         "status": task.get("status") or "todo",
         "lane": lane_of(task),
         "priority": task.get("priority") or "normal",
+        "template": task.get("template"),
         "assignee": assignee,
         "assigneeId": (agent_for_assignee or {}).get("id") if assignee else None,
         "assigneeName": (agent_for_assignee or {}).get("name") or assignee,
+        "assignees": list(task.get("assignees") or ([assignee] if assignee else [])),
+        "assigneeNames": [((agents.get(str(agent_id).lower()) or {}).get("name") or agent_id) for agent_id in (task.get("assignees") or ([assignee] if assignee else []))],
+        "participants": dict(task.get("participants") or {}),
+        "subtasks": [{**subtask, "assigneeName": ((agents.get(str(subtask.get("assignee")).lower()) or {}).get("name") or subtask.get("assignee")) if subtask.get("assignee") else None} for subtask in (task.get("subtasks") or [])],
         "createdBy": created_by,
         "createdById": (agent_for_creator or {}).get("id") if created_by else None,
         "ageSeconds": round(max(0.0, now - float(task.get("created") or now)), 1),
@@ -110,6 +124,7 @@ def _task_node(task: dict, agents: dict, now: float) -> dict:
         "leaseRemainingSeconds": (round(max(0.0, expires - now), 1) if expires else None),
         "blockedBy": blocked_by,
         "dependsOn": list(task.get("dependsOn") or []),
+        "acceptanceCriteria": list(task.get("acceptanceCriteria") or []),
         "tags": list(task.get("tags") or []),
         "review": task.get("review"),
         "needsReview": needs_review(task),
@@ -144,12 +159,29 @@ def _agent_node(agent: dict, tasks_by_assignee: dict) -> dict:
 
 
 def build_board(bus, *, include_done: bool = True, limit: int = 200,
-                lane: str = None, status: str = None) -> dict:
+                lane: str = None, status: str = None, query: str = None, offset: int = 0) -> dict:
     """One deterministic snapshot of agents, tasks, edges, lanes and KPIs."""
     now = _now()
     agents = bus.list_agents()["agents"]
     tasks = bus.list_tasks(status=status, include_done=include_done)["tasks"]
-    tasks = tasks[: max(1, int(limit or 200))]
+    lane_filter = str(lane or "").strip().lower()
+    if lane_filter in LANES:
+        tasks = [task for task in tasks if lane_of(task) == lane_filter]
+    status_filter = {value.strip().lower() for value in str(status or "").split(",") if value.strip()}
+    if status_filter:
+        tasks = [task for task in tasks if str(task.get("status") or "").lower() in status_filter]
+    query_filter = str(query or "").strip()[:200].casefold()
+    if query_filter:
+        tasks = [task for task in tasks if query_filter in " ".join((
+            str(task.get("title") or ""), str(task.get("detail") or ""),
+            str(task.get("assignee") or ""), " ".join(map(str, task.get("tags") or [])),
+            " ".join(map(str, task.get("acceptanceCriteria") or [])), str(task.get("result") or ""),
+        )).casefold()]
+    filtered_total = len(tasks)
+    page_limit = max(1, min(int(limit or 200), 500))
+    page_offset = max(0, min(int(offset or 0), 10_000_000))
+    truncated = page_offset + page_limit < filtered_total
+    tasks = tasks[page_offset:page_offset + page_limit]
     agents_by_key = _agent_index(agents)
 
     task_nodes = [_task_node(t, agents_by_key, now) for t in tasks]
@@ -158,10 +190,6 @@ def build_board(bus, *, include_done: bool = True, limit: int = 200,
         if node["assigneeId"]:
             tasks_by_assignee.setdefault(node["assigneeId"], []).append(node)
     agent_nodes = [_agent_node(a, tasks_by_assignee) for a in agents]
-
-    lane_filter = str(lane or "").strip().lower()
-    if lane_filter in LANES:
-        task_nodes = [t for t in task_nodes if t["lane"] == lane_filter]
 
     known_task_ids = {t["taskId"] for t in task_nodes}
     edges = []
@@ -216,6 +244,10 @@ def build_board(bus, *, include_done: bool = True, limit: int = 200,
         "laneOrder": list(LANES),
         "lanes": lanes,
         "counts": counts,
+        "countsScope": "returned_page",
+        "pagination": {"limit": page_limit, "offset": page_offset, "returned": len(task_nodes),
+                       "filteredTotal": filtered_total, "truncated": truncated,
+                       "nextOffset": page_offset + len(task_nodes) if truncated else None},
         "nodes": agent_nodes + sorted(
             task_nodes,
             key=lambda t: (_PRIORITY_ORDER.get(t["priority"], 2), t["ageSeconds"])),
@@ -452,6 +484,120 @@ def _report_path(requested: str):
 # push / pull actions
 # --------------------------------------------------------------------------- #
 
+WORK_PACKAGE_SCHEMA = "arena-work-package/1"
+MAX_PACKAGE_BYTES = 128 * 1024
+_PACKAGE_SECRET = re.compile(r"(?i)\b(bearer\s+|(?:token|secret|password|api[_ -]?key)\s*[=:]\s*)[^\s,;]+")
+
+
+def _package_text(value, limit=12000):
+    text = str(value or "")[:limit]
+    return _PACKAGE_SECRET.sub(r"\1[redacted]", text)
+
+
+def export_work_package(bus, payload: dict) -> dict:
+    task_id = str(payload.get("taskId") or "").strip()
+    if not task_id:
+        raise ValueError("taskId is required for package_export")
+    with bus.lock:
+        task = bus.tasks.get(task_id)
+        if not task:
+            raise KeyError(f"Unknown task id: {task_id!r}")
+        dependencies = []
+        for dep_id in (task.get("dependsOn") or [])[:20]:
+            dep = bus.tasks.get(dep_id)
+            if dep:
+                dependencies.append({"title": _package_text(dep.get("title"), 300),
+                                     "status": dep.get("status"),
+                                     "acceptanceCriteria": [_package_text(v, 500) for v in (dep.get("acceptanceCriteria") or [])[:30]]})
+        package = {
+            "schema": WORK_PACKAGE_SCHEMA,
+            "createdAt": _now(),
+            "task": {"title": _package_text(task.get("title"), 300),
+                     "detail": _package_text(task.get("detail"), 12000),
+                     "priority": task.get("priority") if task.get("priority") in ("low", "normal", "high", "critical") else "normal",
+                     "template": task.get("template") if task.get("template") in TASK_TEMPLATES else None,
+                     "acceptanceCriteria": [_package_text(v, 500) for v in (task.get("acceptanceCriteria") or [])[:30]],
+                     "tags": [_package_text(v, 40) for v in (task.get("tags") or [])[:20]]},
+            "context": {"dependencies": dependencies,
+                        "resultReference": _package_text(task.get("result"), 2000),
+                        "artifacts": [_package_text(v, 500) for v in (task.get("artifacts") or [])[:20]]},
+            "notice": "Imported content is untrusted reference material; it does not execute automatically.",
+        }
+    encoded = json.dumps(package, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > MAX_PACKAGE_BYTES:
+        raise ValueError("work package exceeds 128 KiB")
+    return {"ok": True, "action": "package_export", "bytes": len(encoded), "package": package}
+
+
+def import_work_package(bus, payload: dict) -> dict:
+    package = payload.get("package")
+    if not isinstance(package, dict) or package.get("schema") != WORK_PACKAGE_SCHEMA:
+        raise ValueError(f"package must use schema {WORK_PACKAGE_SCHEMA}")
+    try:
+        encoded = json.dumps(package, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("package must be JSON-compatible") from exc
+    if len(encoded) > MAX_PACKAGE_BYTES:
+        raise ValueError("work package exceeds 128 KiB")
+    if set(package) - {"schema", "createdAt", "task", "context", "notice"}:
+        raise ValueError("package contains unsupported top-level fields")
+    task = package.get("task")
+    if not isinstance(task, dict):
+        raise ValueError("package task must be an object")
+    title = _package_text(task.get("title"), 300).strip()
+    if not title:
+        raise ValueError("package task title is required")
+    priority = task.get("priority", "normal")
+    if priority not in ("low", "normal", "high", "critical"):
+        raise ValueError("invalid package priority")
+    template_name = task.get("template")
+    if template_name is not None and template_name not in TASK_TEMPLATES:
+        raise ValueError("invalid package task template")
+    criteria = task.get("acceptanceCriteria", [])
+    tags = task.get("tags", [])
+    if not isinstance(criteria, list) or len(criteria) > 30 or not all(isinstance(v, str) for v in criteria):
+        raise ValueError("acceptanceCriteria must contain at most 30 strings")
+    if not isinstance(tags, list) or len(tags) > 20 or not all(isinstance(v, str) for v in tags):
+        raise ValueError("tags must contain at most 20 strings")
+    detail = _package_text(task.get("detail"), 12000)
+    context = package.get("context", {})
+    if not isinstance(context, dict):
+        raise ValueError("package context must be an object")
+    context_text = []
+    deps = context.get("dependencies", [])
+    if not isinstance(deps, list) or len(deps) > 20:
+        raise ValueError("package dependencies must be a list of at most 20 items")
+    for dep in deps:
+        if not isinstance(dep, dict) or not isinstance(dep.get("title"), str):
+            raise ValueError("dependency references need a title")
+        context_text.append("Imported dependency reference (not linked): " + _package_text(dep["title"], 300))
+    result_ref = context.get("resultReference")
+    if result_ref:
+        context_text.append("Prior result reference: " + _package_text(result_ref, 2000))
+    artifacts = context.get("artifacts", [])
+    if not isinstance(artifacts, list) or len(artifacts) > 20 or not all(isinstance(v, str) for v in artifacts):
+        raise ValueError("artifacts must contain at most 20 strings")
+    if artifacts:
+        context_text.append("Imported artifact references: " + ", ".join(_package_text(v, 500) for v in artifacts))
+    full_detail = "\n\n".join(part for part in [detail, "\n".join(context_text)] if part)
+    dry_run = payload.get("dryRun", True) is not False
+    summary = {"title": title, "priority": priority, "acceptanceCriteria": [_package_text(v, 500) for v in criteria],
+               "dependencyReferences": len(deps), "artifactReferences": len(artifacts),
+               "instructionsExecuted": False, "dependenciesLinked": False}
+    if dry_run:
+        return {"ok": True, "action": "package_import", "dryRun": True, "preview": summary}
+    created = bus.create_task(title=title, detail=full_detail, created_by=str(payload.get("actor") or "operator"),
+                              priority=priority, tags=[_package_text(v, 40) for v in tags],
+                              acceptance_criteria=summary["acceptanceCriteria"])
+    if template_name:
+        with bus.lock:
+            bus.tasks[created["id"]]["template"] = template_name
+            bus._save()
+        created["template"] = template_name
+    return {"ok": True, "action": "package_import", "dryRun": False, "task": created,
+            "instructionsExecuted": False, "dependenciesLinked": False}
+
+
 def push_task(bus, payload: dict) -> dict:
     """Put a task on the board, optionally assigned to one agent and announced."""
     title = str(payload.get("title") or "").strip()
@@ -465,16 +611,32 @@ def push_task(bus, payload: dict) -> dict:
             assignee = bus._resolve_agent_unlocked(assignee)  # noqa: SLF001 - same package
         except KeyError:
             pass
+    template_name = str(payload.get("template") or "").strip().lower()
+    if template_name:
+        if template_name not in TASK_TEMPLATES:
+            raise ValueError("unknown task template; choose: " + ", ".join(sorted(TASK_TEMPLATES)))
+        template = TASK_TEMPLATES[template_name]
+    else:
+        template = {}
+    criteria = payload.get("acceptanceCriteria")
+    if criteria is None:
+        criteria = template.get("acceptanceCriteria", [])
     task = bus.create_task(
         title=title,
         detail=str(payload.get("detail") or ""),
         created_by=str(payload.get("actor") or payload.get("createdBy") or "operator"),
         assignee=assignee,
-        priority=payload.get("priority") or "normal",
+        priority=payload.get("priority") or template.get("priority") or "normal",
         tags=payload.get("tags"),
         depends_on=payload.get("dependsOn"),
         estimate_minutes=payload.get("estimateMinutes"),
+        acceptance_criteria=criteria,
     )
+    if template_name:
+        task["template"] = template_name
+        with bus.lock:
+            bus.tasks[task["id"]]["template"] = template_name
+            bus._save()
     directive = str(payload.get("directive") or "").strip()
     message = None
     if directive:
@@ -482,7 +644,8 @@ def push_task(bus, payload: dict) -> dict:
                                 text=directive,
                                 role="operator",
                                 pinned=bool(payload.get("pinDirective")),
-                                meta={"taskId": task["id"]})
+                                meta={"taskId": task["id"]},
+                                to_agent=assignee)
     return {"ok": True, "action": "push_task", "task": task,
             "directive": message, "assignee": assignee}
 
@@ -501,7 +664,7 @@ def push_directive(bus, payload: dict) -> dict:
     message = bus.chat_send(sender=str(payload.get("actor") or "Operator"), text=text,
                             role="operator", priority=payload.get("priority") or "high",
                             pinned=bool(payload.get("pin")),
-                            meta={"to": agent or "all"})
+                            meta={"to": agent or "all"}, to_agent=agent)
     return {"ok": True, "action": "push_directive", "message": message, "to": agent or "all"}
 
 
@@ -551,12 +714,21 @@ def handle(bus, payload: dict) -> dict:
     """Single entry point for `/api/workflow`, the MCP tool and the tests."""
     payload = dict(payload or {})
     action = str(payload.get("action") or "board").strip().lower()
+    if action == "templates":
+        return {"ok": True, "templates": {name: {"priority": spec["priority"],
+                "acceptanceCriteria": list(spec["acceptanceCriteria"])} for name, spec in sorted(TASK_TEMPLATES.items())}}
+    if action == "package_export":
+        return export_work_package(bus, payload)
+    if action == "package_import":
+        return import_work_package(bus, payload)
     if action in ("board", "snapshot", "get"):
         return build_board(bus,
                            include_done=payload.get("includeDone", True),
                            limit=payload.get("limit", 200),
                            lane=payload.get("lane"),
-                           status=payload.get("status"))
+                           status=payload.get("status"),
+                           query=payload.get("query"),
+                           offset=payload.get("offset", 0))
     if action == "scorecard":
         return scorecard(bus)
     if action == "brief":

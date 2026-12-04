@@ -25,6 +25,7 @@ Supports:
 """
 
 import base64
+import difflib
 import hashlib
 import ipaddress
 import json
@@ -71,6 +72,19 @@ LEGACY_PROTOCOL_VERSIONS = tuple(v for v in SUPPORTED_PROTOCOL_VERSIONS if v != 
 # Beyond this many tracked tasks the oldest finished ones are pruned.
 TASK_HISTORY_LIMIT = 200
 TASK_DEFAULT_TTL_MS = 3_600_000
+# Keep these calls off an ordinary HTTP response: hosted edges commonly impose
+# ~100s limits, while the bridge work can legitimately take several minutes.
+SAFE_HTTP_CALL_WINDOW_MS = 90_000
+try:
+    PROBE_TIMEOUT_DEFAULT_S = max(30, min(int(float(os.environ.get("ARENA_PROBE_TIMEOUT_S", "60"))), 120))
+except (TypeError, ValueError):
+    PROBE_TIMEOUT_DEFAULT_S = 60
+LONG_RUNNING_TOOL_ESTIMATES_MS = {
+    "self_test": 360_000,
+    "run_testez_suite": 180_000,
+    "run_studio_tests": 180_000,
+    "run_playtest_scenario": 120_000,
+}
 TASK_POLL_INTERVAL_MS = 1000
 
 # --- 2026-07-28 era plumbing -------------------------------------------------
@@ -1031,6 +1045,10 @@ class BridgeClient:
                 params.append("lane=" + urllib.parse.quote(str(payload["lane"])))
             if payload.get("status"):
                 params.append("status=" + urllib.parse.quote(str(payload["status"])))
+            if payload.get("query"):
+                params.append("query=" + urllib.parse.quote(str(payload["query"])))
+            if payload.get("offset") is not None:
+                params.append("offset=" + str(int(payload["offset"])))
             return self._http_request("GET", "/api/workflow" + (("?" + "&".join(params)) if params else ""),
                                       timeout=20.0)
         return self._http_request("POST", "/api/workflow", payload, timeout=30.0)
@@ -1218,28 +1236,38 @@ class BridgeClient:
         payload = dict(payload or {})
         effective_place = place_id if place_id is not None else self.default_place_id
         requested_dm = dm or "auto"
+        if job_type == "run_luau" and requested_dm in ("server", "client"):
+            payload.setdefault("_timeout", PROBE_TIMEOUT_DEFAULT_S)
         if job_type != "playtest" or payload.get("action") != "stop":
+            peer_rows = []
+            def is_target(p):
+                if requested_dm in ("auto", ""):
+                    return True
+                if p.get("dm") == requested_dm:
+                    return True
+                return requested_dm == "client" and p.get("dm") == "server" and (p.get("hasClient") or int(p.get("playerCount", 0)) > 0)
             try:
                 peer_rows = self.peers().get("peers", [])
-                def is_target(p):
-                    if requested_dm in ("auto", ""):
-                        return True
-                    if p.get("dm") == requested_dm:
-                        return True
-                    return requested_dm == "client" and p.get("dm") == "server" and (p.get("hasClient") or int(p.get("playerCount", 0)) > 0)
-                live = [p for p in peer_rows if is_target(p) and p.get("online") is True
+                live = [p for p in peer_rows if is_target(p) and p.get("online") is True and not p.get("busy")
                         and float(p.get("ageSeconds", 0.0)) <= 5.0 and (not peer_id or p.get("peerId") == peer_id)]
             except Exception:
                 live = []
             if not live:
-                return {"status": "error", "reason": "no_client_peer" if requested_dm == "client" else "no_peer", "dm": requested_dm,
-                        "error": f"No live {requested_dm} DataModel peer is connected."}
+                busy_target = any(is_target(p) and p.get("online") is True and p.get("busy")
+                                  and (not peer_id or p.get("peerId") == peer_id) for p in peer_rows)
+                reason = "peer_busy" if busy_target else ("no_client_peer" if requested_dm == "client" else "no_peer")
+                detail = "A matching DataModel peer is executing another job." if busy_target else f"No live {requested_dm} DataModel peer is connected."
+                return {"status": "error", "reason": reason, "dm": requested_dm, "error": detail}
         body = {
             "type": job_type,
             "payload": payload,
             "note": note or f"mcp:{job_type}",
             "wait": wait,
         }
+        if job_type == "run_luau" and requested_dm in ("server", "client") and wait > 0:
+            # Let the plugin's bounded probe timeout fire and report its actual
+            # error before the server-side orphan/watchdog timeout wins the race.
+            body["timeout"] = min(120.0, max(30.0, float(wait) + 5.0))
         # v5.4.0: tag the job with the MCP request that caused it, so a queued
         # job can be traced back to the caller and (when the client forwarded
         # OpenTelemetry context) into that caller's own spans.
@@ -1559,7 +1587,7 @@ TOOL_SPECS = [
     },
     {
         "name": "multi_edit",
-        "description": "Apply ordered edits to a script in one undo step. Each edit specifies either {oldText, newText, replaceAll?} OR {startLine, endLine, newText}. Hash and match checks precede the source write; syntax checking, when enabled, occurs after it. Creating a missing script can itself change the place before later checks fail.",
+        "description": "Apply ordered edits to a script in one undo step, or set planOnly=true to read the current source, validate the exact edit sequence, show a bounded diff/hash/syntax report, and return apply arguments without writing. Each edit specifies either {oldText, newText, replaceAll?} OR {startLine, endLine, newText}. Applying still requires the normal safety gates; planning never creates a missing script.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1584,6 +1612,7 @@ TOOL_SPECS = [
                 "expectedHash": {"type": "string", "description": "Optional FNV-1a hex hash guard."},
                 "replaceInstance": {"type": "boolean", "default": False, "description": "Recreate instance after edit to clear ModuleScript require() cache."},
                 "validateSyntax": {"type": "boolean", "default": True, "description": "Verify resulting source passes local Luau compiler check."},
+                "planOnly": {"type": "boolean", "default": False, "description": "Read current source and return a validated change plan without mutating Studio."},
                 "dm": DM_PROP,
                 "peerId": PEER_PROP,
             },
@@ -1684,7 +1713,7 @@ TOOL_SPECS = [
                 "code": {"type": "string", "description": "Luau source code to execute."},
                 "dm": DM_PROP,
                 "playerName": {"type": "string", "description": "Optional player name when dm='client' in multi-client tests."},
-                "timeout": {"type": "number", "default": 60, "minimum": 1, "maximum": 120},
+                "timeout": {"type": "number", "default": PROBE_TIMEOUT_DEFAULT_S, "minimum": 1, "maximum": 120},
                 "validateSyntax": {"type": "boolean", "default": True, "description": "Run local syntax check before executing."},
                 "peerId": PEER_PROP,
             },
@@ -1746,7 +1775,7 @@ TOOL_SPECS = [
                         "restore it afterwards), which is how you catch mobile-orientation layout regressions."
                     ),
                 },
-                "timeout": {"type": "number", "default": 45, "minimum": 5, "maximum": 120},
+                "timeout": {"type": "number", "default": PROBE_TIMEOUT_DEFAULT_S, "minimum": 5, "maximum": 120},
                 "keepAlive": {"type": "boolean", "default": True, "description": "Keep the play session running after the scenario; call start_stop_play(stop) explicitly to end it."},
                 "autoRestart": {"type": "boolean", "default": False, "description": "Restart the session once if the server peer disappears before probes complete."},
                 "consoleLimit": {"type": "integer", "default": 200, "minimum": 1, "maximum": 2000, "description": "Maximum game log entries included in the scenario console slice."},
@@ -2663,8 +2692,8 @@ TOOL_SPECS = [
     },
     {
         "name": "self_test",
-        "description": "Run the local test suite, syntax/toolchain checks, kit/asset integrity checks, and a Studio scratch write-read-delete smoke test when a live edit peer is available. Returns a per-tool pass/fail/call-count/timing matrix plus a human-readable summary.",
-        "inputSchema": {"type": "object", "properties": {"includeStudioSmoke": {"type": "boolean", "default": True}, "timeout": {"type": "integer", "default": 180, "minimum": 10, "maximum": 600}}},
+        "description": "Run the local test suite, syntax/toolchain checks, kit/asset integrity checks, and a Studio scratch write-read-delete smoke test when a live edit peer is available. This long-running tool automatically returns an MCP task handle; poll with tasks/get and collect the result when complete. Returns per-tool pass/fail/not_measured, call-count/timing, and a human-readable summary.",
+        "inputSchema": {"type": "object", "properties": {"includeStudioSmoke": {"type": "boolean", "default": True}, "timeout": {"type": "integer", "default": 600, "minimum": 10, "maximum": 900}}},
         "annotations": _ann("Run Bridge Self Test", read_only=False, destructive=False, idempotent=True),
     },
     {
@@ -2753,7 +2782,7 @@ TOOL_SPECS = [
                     "enum": [
                         "register", "heartbeat", "status", "agents", "post", "inbox", "thread", "mark_read",
                         "tasks", "task_create", "task_claim", "task_renew", "task_release", "task_update",
-                        "task_complete", "task_delete", "feed", "export", "stats",
+                        "task_subtask_complete", "task_complete", "task_delete", "feed", "export", "stats",
                     ],
                     "description": "Bus operation to perform.",
                 },
@@ -2777,6 +2806,8 @@ TOOL_SPECS = [
                 "all": {"type": "boolean", "description": "Mark every message read."},
                 "taskId": {"type": "string", "description": "Task id for claim/renew/release/update/complete/delete."},
                 "title": {"type": "string", "description": "Task title for `task_create`."},
+                "subtasks": {"type": "array", "maxItems": 50, "items": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "detail": {"type": "string"}}}]}, "description": "Visible subtask titles/details on `task_create`; collaborators claim distinct unfinished subtasks."},
+                "subtaskId": {"type": "string", "description": "Optional target for `task_claim`; assigned automatically if omitted. Required for `task_subtask_complete`, which only the active lease owner may perform."},
                 "detail": {"type": "string", "description": "Task detail / acceptance criteria."},
                 "assignee": {"type": "string", "description": "Optional pre-assigned agent id for `task_create`/`task_update`."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Task tags."},
@@ -2807,17 +2838,21 @@ TOOL_SPECS = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["board", "scorecard", "push_task", "push_directive", "pull_result",
+                    "enum": ["board", "scorecard", "templates", "package_export", "package_import", "push_task", "push_directive", "pull_result",
                              "claim", "assign", "review"],
                     "default": "board",
                 },
                 "taskId": {"type": "string", "description": "Target task for claim/assign/pull_result/review."},
+                "package": {"type": "object", "description": "Versioned arena-work-package/1 object for package_import; imported instructions are never executed."},
+                "dryRun": {"type": "boolean", "default": True, "description": "package_import: validate and preview only unless explicitly false."},
                 "agentId": {"type": "string", "description": "Agent id or name for push_task/assign/claim/push_directive."},
                 "title": {"type": "string", "description": "push_task: short task title."},
+                "template": {"type": "string", "enum": ["implementation", "audit", "review", "playtest"], "description": "Optional task template; explicit fields override template defaults."},
                 "detail": {"type": "string", "description": "push_task: what done looks like."},
                 "priority": {"type": "string", "enum": ["low", "normal", "high", "critical"], "description": "push_task priority (or directive priority)."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "push_task tags."},
                 "dependsOn": {"type": "array", "items": {"type": "string"}, "description": "push_task: task ids that must finish first."},
+                "acceptanceCriteria": {"type": "array", "items": {"type": "string"}, "description": "Observable criteria that define task completion."},
                 "estimateMinutes": {"type": "integer", "description": "push_task: rough size."},
                 "directive": {"type": "string", "description": "push_task: optional operator message sent with the task."},
                 "pinDirective": {"type": "boolean", "description": "push_task: pin the directive so agents keep seeing it."},
@@ -2829,6 +2864,8 @@ TOOL_SPECS = [
                 "actor": {"type": "string", "description": "Who is acting; recorded in the task history (default operator)."},
                 "lane": {"type": "string", "enum": ["queued", "active", "blocked", "review", "done"], "description": "board: only this lane."},
                 "status": {"type": "string", "description": "board: filter by raw task status."},
+                "query": {"type": "string", "description": "board: bounded text search over task title, detail, assignee, tags, criteria, and result."},
+                "offset": {"type": "integer", "minimum": 0, "description": "board: zero-based task offset for bounded pagination."},
                 "includeDone": {"type": "boolean", "description": "board: include finished tasks (default true)."},
                 "limit": {"type": "integer", "description": "board: max tasks (default 200)."},
             },
@@ -3546,7 +3583,9 @@ TOOL_SPECS = [
                 "priority": {"type": "string", "enum": ["low", "normal", "high", "critical"], "default": "normal"},
                 "pinned": {"type": "boolean", "default": False, "description": "Pin message as a standing operator directive."},
                 "replyTo": {"type": "string", "description": "Optional operator message ID being answered."},
+                "agentId": {"type": "string", "description": "Your registered bus agent id for targeted polling and acknowledgment, or the operator directive recipient when sending."},
                 "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 500},
+                "messageIds": {"type": "array", "items": {"type": "string"}, "description": "Specific received operator directive ids to acknowledge."},
                 "clearPins": {"type": "boolean", "default": False},
             },
         },
@@ -3837,6 +3876,8 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return not args.get("saveFile")
     if name == "find_and_replace_scripts" and args.get("dryRun") is True:
         return True
+    if name == "multi_edit" and args.get("planOnly") is True:
+        return True
     if name == "manage_attributes" and args.get("action", "get") == "get":
         return True
     if name == "manage_tags" and args.get("action", "list_all") in ("list_all", "find_tagged", "get"):
@@ -4080,11 +4121,94 @@ def _unwrap_job(job: dict) -> dict:
     if status == "error":
         if job.get("reason") in ("no_peer", "no_client_peer"):
             raise NoPeerError(job.get("dm") or "server")
-        raise RuntimeError(job.get("error") or "Studio job failed")
-    raise RuntimeError(
-        f"Studio did not complete job {job.get('id')} in time (status={status}). "
-        "Verify Roblox Studio is open and connected."
-    )
+        reason = job.get("reason") or job.get("error") or "Studio job failed"
+        details = [str(reason)]
+        if job.get("id"):
+            details.append("job=" + str(job["id"]))
+        if job.get("auditSeq") is not None:
+            details.append("auditSeq=" + str(job["auditSeq"]))
+        if job.get("claimedBy"):
+            details.append("claimedBy=" + str(job["claimedBy"]))
+        raise RuntimeError("; ".join(details))
+    details = [f"Studio job {job.get('id')} did not finish within its {status} wait window"]
+    if job.get("claimedBy"):
+        details.append("claimed and running on peer=" + str(job["claimedBy"]))
+    if job.get("attempts") is not None:
+        details.append("attempts=" + str(job.get("attempts")))
+    if job.get("error"):
+        details.append("error=" + str(job["error"]))
+    if job.get("auditSeq") is not None:
+        details.append("auditSeq=" + str(job["auditSeq"]))
+    raise RuntimeError("; ".join(details))
+
+
+def _preview_multi_edit(source: str, edits: list) -> str:
+    """Mirror ArenaBridge's ordered multi_edit transformations without a write."""
+    working = normalize_newlines(str(source or ""))
+    for idx, edit in enumerate(edits, 1):
+        if edit.get("oldText") is not None:
+            needle = normalize_newlines(str(edit.get("oldText") or ""))
+            replacement = normalize_newlines(str(edit.get("newText") or ""))
+            if needle == "":
+                working = replacement + working
+                continue
+            count = working.count(needle)
+            if count == 0:
+                raise ValueError(f"edit #{idx} oldText not found in current source")
+            if edit.get("replaceAll"):
+                working = working.replace(needle, replacement)
+            else:
+                if count > 1:
+                    raise ValueError(f"edit #{idx} oldText is ambiguous; provide more context or set replaceAll=true")
+                working = working.replace(needle, replacement, 1)
+            continue
+        start = int(edit["startLine"])
+        end = int(edit["endLine"])
+        lines = working.split("\n")
+        if start > len(lines) + 1:
+            raise ValueError(f"edit #{idx} startLine {start} out of range ({len(lines)} lines)")
+        if end < start - 1:
+            raise ValueError(f"edit #{idx} endLine must be at least startLine - 1")
+        inserted = normalize_newlines(str(edit.get("newText") or "")).split("\n")
+        working = "\n".join(lines[:start - 1] + inserted + lines[end:])
+    return working
+
+
+def _plan_multi_edit(client, args, dm, peer_id):
+    if args.get("createIfMissing"):
+        raise ValueError("planOnly cannot create a missing script; read an existing target first")
+    live = _unwrap_job(client.submit_job("read_script", {"path": args["path"]},
+                                         wait=30.0, dm=dm, peer_id=peer_id))
+    source = normalize_newlines(str(live.get("source") or ""))
+    current_hash = fnv1a_hex(source)
+    expected = args.get("expectedHash")
+    if expected and expected != current_hash:
+        raise ValueError(f"hash mismatch: expected {expected}, live source is {current_hash}")
+    edited = _preview_multi_edit(source, args["edits"])
+    syntax = check_luau_source(edited, f"{args['path']}.lua") if args.get("validateSyntax", True) else None
+    syntax_status = ("skipped" if syntax is None else
+                     "pass" if syntax.get("syntaxOk") is True else
+                     "invalid" if syntax.get("syntaxOk") is False and syntax.get("reason") != "all_backends_failed" else
+                     "unavailable")
+    diff_lines = list(difflib.unified_diff(source.splitlines(keepends=True), edited.splitlines(keepends=True),
+                                           fromfile=args["path"] + " (current)",
+                                           tofile=args["path"] + " (planned)"))
+    diff_text = "".join(diff_lines)
+    diff_truncated = len(diff_text) > 120_000
+    apply_args = {"path": args["path"], "edits": args["edits"], "expectedHash": current_hash,
+                  "validateSyntax": args.get("validateSyntax", True),
+                  "replaceInstance": args.get("replaceInstance", False),
+                  "dm": dm, "peerId": peer_id}
+    return {"ok": syntax_status not in ("invalid",), "planOnly": True, "applied": False,
+            "path": live.get("path") or args["path"], "beforeHash": current_hash,
+            "afterHash": fnv1a_hex(edited), "editCount": len(args["edits"]),
+            "syntaxStatus": syntax_status,
+            "syntax": ({"compileErrors": syntax.get("compileErrors", []),
+                        "warnings": syntax.get("warnings", []),
+                        "backend": syntax.get("backend")} if syntax else None),
+            "diff": diff_text[:120_000], "diffTruncated": diff_truncated,
+            "applyArguments": apply_args,
+            "note": "No Studio write was issued. Reuse applyArguments for the gated multi_edit apply step; expectedHash protects against stale plans."}
 
 
 def _reported_version(value):
@@ -4173,6 +4297,22 @@ def diagnose_connection_helper(client):
         report["checks"].append({"code": "older_plugin_reported", "severity": "warning", "nextStep": "Review the installed plugin version and update it through the setup workflow if appropriate; probe required features separately."})
     if unknown:
         report["checks"].append({"code": "unknown_plugin_version", "severity": "warning", "nextStep": "Check the connected plugin version locally; do not infer compatibility from an unknown version."})
+    # Best-effort read-only checks of operator-local prerequisites and storage.
+    import sys as _sys
+    local_state = Path(__file__).resolve().parent / "bridge_state"
+    storage_status = "healthy" if local_state.is_dir() and os.access(local_state, os.R_OK) else "unavailable"
+    report["storage"] = {"status": storage_status, "stateDirectoryPresent": local_state.is_dir(),
+                         "busStatePresent": (local_state / "bus.json").is_file(),
+                         "credentialsInspected": False}
+    report["localPrerequisites"] = {"status": "healthy" if _sys.version_info >= (3, 10) else "failed",
+                                    "pythonVersion": ".".join(map(str, _sys.version_info[:3])),
+                                    "pythonMinimum": "3.10", "runtimeDependencies": "stdlib-only"}
+    report["tunnel"] = {"status": "untested", "reason": "This diagnostic does not probe or change tunnel state."}
+    report["checks"].append({"code": "storage_" + storage_status,
+                              "severity": "info" if storage_status == "healthy" else "warning",
+                              "nextStep": "Check bridge_state directory permissions and available disk space locally; doctor does not repair storage."})
+    report["checks"].append({"code": "tunnel_untested", "severity": "info",
+                              "nextStep": "Use the read-only tunnel status command if tunnel health is relevant."})
     return report
 
 
@@ -4267,7 +4407,7 @@ SELF_TEST_DELEGATE_SUITES = {
 }
 
 
-def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 180) -> dict:
+def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 600) -> dict:
     """Run isolated full regression suite plus a tightly-scoped optional Studio smoke test."""
     import sys
     test_file = Path(__file__).resolve().parent / "test_bridge_mcp.py"
@@ -4275,13 +4415,21 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
     try:
         child_env = os.environ.copy()
         child_env["ARENA_SELF_TEST_CHILD"] = "1"
-        proc = subprocess.run([sys.executable, "-B", str(test_file)], cwd=str(test_file.parent), env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=max(10, min(int(timeout), 600)))
+        proc = subprocess.run([sys.executable, "-B", str(test_file)], cwd=str(test_file.parent), env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=max(10, min(int(timeout), 900)))
         suite_ok = proc.returncode == 0
         summary_line = next((ln.strip() for ln in reversed(proc.stdout.splitlines()) if "Ran " in ln or "FAILED" in ln or ln.strip() == "OK"), "no unittest summary found")
         suite = {"status": "pass" if suite_ok else "fail", "returnCode": proc.returncode, "summary": summary_line, "outputTail": proc.stdout[-12000:]}
+    except subprocess.TimeoutExpired as exc:
+        suite_ok = False
+        partial = exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        suite = {"status": "timeout", "timeoutSeconds": max(10, min(int(timeout), 900)),
+                 "error": "local regression suite exceeded its configured timeout",
+                 "outputTail": str(partial)[-12000:]}
     except Exception as exc:
         suite_ok = False
-        suite = {"status": "fail", "error": str(exc)}
+        suite = {"status": "fail", "error": str(exc), "outputTail": ""}
     smoke = {"status": "skipped", "reason": "disabled" if not include_studio_smoke else "no_peer"}
     if include_studio_smoke:
         try:
@@ -4301,9 +4449,6 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
         except Exception as exc:
             smoke = {"status": "fail", "error": str(exc)}
 
-    tested_sources = set(re.findall(r'call_tool\("([^"]+)"', test_file.read_text(encoding="utf-8")))
-    test_text = test_file.read_text(encoding="utf-8")
-    tested_sources.update(name for name in ("open_cloud_action", "self_test") if name in test_text)
     tool_metrics = {}
     for line in (suite.get("outputTail") or "").splitlines():
         if line.startswith("ARENA_TOOL_METRICS="):
@@ -4315,11 +4460,16 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
     for spec in TOOL_SPECS:
         tool_name = spec["name"]
         metric = tool_metrics.get(tool_name, {})
-        if tool_name == "self_test" and tool_name in tested_sources:
-            metric = {"status": "pass" if suite_ok else "fail", "calls": 1, "durationSec": round(time.monotonic() - started, 4)}
-        covered = tool_name in tested_sources and metric.get("calls", 0) > 0
-        status = "pass" if suite_ok and covered and metric.get("status") == "pass" else "fail"
-        tool_matrix.append({"tool": tool_name, "status": status, "calls": metric.get("calls", 0), "durationSec": metric.get("durationSec", 0.0), "testedBy": "isolated_mock_regression_suite" if covered else "missing_or_unmeasured_end_to_end_fixture"})
+        if tool_name == "self_test":
+            metric = {"status": "pass" if suite_ok else "fail", "calls": 1,
+                      "durationSec": round(time.monotonic() - started, 4)}
+        calls = int(metric.get("calls", 0) or 0)
+        measured = calls > 0 and metric.get("status") in ("pass", "fail")
+        status = metric.get("status") if measured else "not_measured"
+        tool_matrix.append({"tool": tool_name, "status": status, "calls": calls,
+                            "durationSec": metric.get("durationSec", 0.0),
+                            "testedBy": ("isolated_mock_regression_suite" if measured else
+                                         "no_end_to_end_fixture_executed")})
     missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
 
     delegate_runs = {}
@@ -4338,7 +4488,7 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
                 delegate = subprocess.run(
                     [sys.executable, "-B", "-m", "unittest", suite_path.stem],
                     cwd=str(suite_path.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, timeout=max(30, min(int(timeout), 600)))
+                    text=True, timeout=max(30, min(int(timeout), 900)))
                 delegate_runs[suite_name] = delegate.returncode == 0
             except Exception:  # noqa: BLE001 - a broken delegate is a failed check, not a crash
                 delegate_runs[suite_name] = False
@@ -4353,9 +4503,18 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
                 # process made the call.
                 row["calls"] = 1
     missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
-    passed = suite_ok and not missing and smoke["status"] != "fail"
-    table = ["CHECK | STATUS | DETAIL", f"mock regression suite | {suite['status']} | {suite.get('summary', suite.get('error',''))}", f"Studio scratch cycle | {smoke['status']} | {smoke.get('reason', smoke.get('path', smoke.get('error','')))}", f"registered MCP tools | {'pass' if not missing else 'fail'} | {len(TOOL_SPECS)} tested; missing: {', '.join(missing) or 'none'}"]
-    return {"ok": passed, "warnings": [] if smoke["status"] == "pass" else [f"Studio smoke {smoke['status']}: {smoke.get('reason', '')}"], "durationSec": round(time.monotonic() - started, 2), "suite": suite, "studioSmoke": smoke, "toolMatrix": tool_matrix, "humanTable": chr(10).join(table)}
+    failed_tools = [row["tool"] for row in tool_matrix if row["status"] == "fail"]
+    unmeasured_tools = [row["tool"] for row in tool_matrix if row["status"] == "not_measured"]
+    passed = suite_ok and not failed_tools and smoke["status"] != "fail"
+    coverage_complete = not failed_tools and not unmeasured_tools
+    coverage_status = "pass" if coverage_complete else "incomplete" if not failed_tools else "fail"
+    table = ["CHECK | STATUS | DETAIL", f"mock regression suite | {suite['status']} | {suite.get('summary', suite.get('error',''))}", f"Studio scratch cycle | {smoke['status']} | {smoke.get('reason', smoke.get('path', smoke.get('error','')))}", f"registered MCP tools | {coverage_status} | {len(TOOL_SPECS) - len(unmeasured_tools)} measured; {len(unmeasured_tools)} not measured; failures: {', '.join(failed_tools) or 'none'}"]
+    warnings = []
+    if smoke["status"] != "pass":
+        warnings.append(f"Studio smoke {smoke['status']}: {smoke.get('reason', '')}")
+    if unmeasured_tools:
+        warnings.append(f"{len(unmeasured_tools)} registered tools were not measured by an end-to-end fixture")
+    return {"ok": passed, "coverageComplete": coverage_complete, "warnings": warnings, "durationSec": round(time.monotonic() - started, 2), "suite": suite, "studioSmoke": smoke, "toolMatrix": tool_matrix, "humanTable": chr(10).join(table)}
 
 
 def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
@@ -4375,7 +4534,7 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         return client.ops_action(args)
 
     if name == "self_test":
-        return run_bridge_self_test(client, include_studio_smoke=args.get("includeStudioSmoke", True), timeout=args.get("timeout", 180))
+        return run_bridge_self_test(client, include_studio_smoke=args.get("includeStudioSmoke", True), timeout=args.get("timeout", 600))
 
     if name == "luau_check":
         # This tool is advertised as offline/read-only. Never submit a
@@ -4510,6 +4669,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         return result
 
     if name == "multi_edit":
+        if args.get("planOnly"):
+            return _plan_multi_edit(client, args, dm, peer_id)
         res = _unwrap_job(client.submit_job("multi_edit", {
             "path": args["path"],
             "edits": args["edits"],
@@ -4614,13 +4775,17 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
             if not chk.get("ok"):
                 validation_warning = "Syntax validation unavailable; execution proceeded without validation."
 
-        payload = {"code": args["code"], "_timeout": float(args.get("timeout", 60.0))}
+        probe_timeout = max(1.0, min(float(args.get("timeout", PROBE_TIMEOUT_DEFAULT_S)), 120.0))
+        dispatch_wait = min(120.0, probe_timeout + 5.0)
+        payload = {"code": args["code"], "_timeout": probe_timeout}
         if args.get("playerName"):
             payload["_playerName"] = args["playerName"]
         res = _unwrap_job(client.submit_job(
             "run_luau",
             payload,
-            wait=float(args.get("timeout", 60.0)),
+            wait=dispatch_wait,
+            # Give the plugin a short result-post margin after its bounded probe
+            # deadline; BridgeClient adds the separate job watchdog margin.
             dm=dm,
             peer_id=peer_id,
         ))
@@ -4681,7 +4846,7 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     if name == "run_playtest_scenario":
         mode = args.get("mode", "run")
         start_act = "start_play" if mode == "play" else "start_run"
-        timeout = float(args.get("timeout", 45.0))
+        timeout = float(args.get("timeout", PROBE_TIMEOUT_DEFAULT_S))
         t_start = time.monotonic()
         phase_timings = {}
         _unwrap_job(client.submit_job("playtest", {"action": start_act}, wait=20.0, dm="edit", peer_id=peer_id))
@@ -4819,12 +4984,12 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
         phase_start = time.monotonic()
         if args.get("serverCode"):
-            sj = client.submit_job("run_luau", {"code": args["serverCode"], "_timeout": timeout}, wait=timeout, dm="server", peer_id=peer_id)
+            sj = client.submit_job("run_luau", {"code": args["serverCode"], "_timeout": timeout}, wait=min(120.0, timeout + 5.0), dm="server", peer_id=peer_id)
             server_out = _unwrap_job(sj)
         phase_timings["serverProbeSec"] = round(time.monotonic() - phase_start, 3)
         phase_start = time.monotonic()
         if args.get("clientCode"):
-            cj = client.submit_job("run_luau", {"code": args["clientCode"], "_timeout": timeout, "_playerName": args.get("playerName")}, wait=timeout, dm="client", peer_id=peer_id)
+            cj = client.submit_job("run_luau", {"code": args["clientCode"], "_timeout": timeout, "_playerName": args.get("playerName")}, wait=min(120.0, timeout + 5.0), dm="client", peer_id=peer_id)
             client_out = _unwrap_job(cj)
         phase_timings["clientProbeSec"] = round(time.monotonic() - phase_start, 3)
         phase_start = time.monotonic()
@@ -11438,6 +11603,8 @@ def operator_chat_helper(client: BridgeClient, args: dict) -> dict:
             "priority": args.get("priority") or ("high" if role == "operator" else "normal"),
             "pinned": bool(args.get("pinned", False)),
             "replyTo": args.get("replyTo"),
+            "toAgent": args.get("agentId") if role == "operator" else None,
+            "agentId": args.get("agentId") if role != "operator" else None,
         })
         return {
             "ok": True,
@@ -11446,7 +11613,8 @@ def operator_chat_helper(client: BridgeClient, args: dict) -> dict:
             "message": sent,
         }
     if act == "poll":
-        popped = _bus_call({"action": "chat_poll", "deliveredVia": "operator_chat", "markDelivered": True})
+        popped = _bus_call({"action": "chat_poll", "deliveredVia": "operator_chat", "markDelivered": True,
+                            "agentId": args.get("agentId")})
         return {
             "ok": True,
             "action": "poll",
@@ -11462,7 +11630,8 @@ def operator_chat_helper(client: BridgeClient, args: dict) -> dict:
             **hist,
         }
     if act == "ack":
-        acked = _bus_call({"action": "chat_ack", "clearPins": bool(args.get("clearPins", False))})
+        acked = _bus_call({"action": "chat_ack", "clearPins": bool(args.get("clearPins", False)),
+                           "messageIds": args.get("messageIds"), "agentId": args.get("agentId")})
         return {
             "ok": True,
             "action": "ack",
@@ -13059,7 +13228,7 @@ class MCPDispatcher:
         return handle
 
     def _start_task(self, name: str, args: dict, ttl_ms: int, ctx: dict = None, inline: bool = False,
-                    start: bool = True) -> dict:
+                    start: bool = True, preapproved: bool = False) -> dict:
         """Register a background execution and start the worker immediately."""
         task_id = "task-" + uuid.uuid4().hex[:20]
         now = time.time()
@@ -13081,6 +13250,7 @@ class MCPDispatcher:
             "modern": bool(ctx.get("modern")),
             "elicitation": bool(ctx.get("elicitation_capable")),
             "inline": inline,
+            "preapproved": bool(preapproved),
             "requestId": None,
             "inputRequests": None,
             "requestState": None,
@@ -13113,7 +13283,7 @@ class MCPDispatcher:
                 "logLevel": None, "_logCursor": 0,
             })
             try:
-                gate = self._gate_for_task(name, args, task, publish_waiting)
+                gate = None if task.get("preapproved") else self._gate_for_task(name, args, task, publish_waiting)
                 if gate is not None and gate.get("verdict") != "run":
                     payload = gate.get("result") or {
                         "isError": True,
@@ -13893,7 +14063,8 @@ class MCPDispatcher:
                 # out, so the task itself goes to `input_required` and `tasks/update`
                 # answers it. A retry that carries `requestState` is answered
                 # in-band and runs inline instead.
-                if isinstance(params.get("task"), dict) and not params.get("requestState"):
+                explicit_task = isinstance(params.get("task"), dict) and not params.get("requestState")
+                if explicit_task:
                     if ctx.get("modern") and not ctx.get("tasks_capable"):
                         return self._err(msg_id, -32021,
                                          "Task handles need the io.modelcontextprotocol/tasks extension "
@@ -13905,6 +14076,18 @@ class MCPDispatcher:
                 gated = self._gate_pre(tname, targs, params, ctx)
                 if gated is not None:
                     return self._ok(msg_id, gated)
+
+                estimated_ms = LONG_RUNNING_TOOL_ESTIMATES_MS.get(tname, 0)
+                if (estimated_ms > SAFE_HTTP_CALL_WINDOW_MS and ctx.get("modern")
+                        and not params.get("requestState")):
+                    # Some edge proxies terminate ordinary POST responses around
+                    # 100 seconds. Modern clients receive a task handle immediately;
+                    # even clients that omitted task capabilities can use tasks/get
+                    # from the returned handle. Legacy clients retain their inline
+                    # response contract for compatibility.
+                    task = self._start_task(tname, targs, TASK_DEFAULT_TTL_MS, ctx=ctx,
+                                            preapproved=bool(params.get("requestState")))
+                    return self._ok(msg_id, self._task_handle(task["taskId"]))
 
                 if self.auto_task_ms > 0 and ctx.get("tasks_capable"):
                     task = self._start_task(tname, targs, TASK_DEFAULT_TTL_MS, ctx=ctx, inline=True)

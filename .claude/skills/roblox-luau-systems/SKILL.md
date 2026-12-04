@@ -24,6 +24,11 @@ Instead of rewriting boilerplate every session, call `install_kit_module(module=
 - `StateStore` — Observable state dictionary (`Get`, `Set`, `Increment`, `Observe`)
 - `Assets` — Auto-maintained map of imported repo image URIs (`Assets.Images.<key>`)
 
+## Luau Reference and Compiler Updates
+- Read [`docs/LUAU_AGENT_GUIDE.md`](../../../docs/LUAU_AGENT_GUIDE.md) for project conventions, strict typing, remotes/security, native-codegen cautions, and current type-solver guidance.
+- Roblox's New Type Solver reached general release in November 2025; the offline analyzer and Studio configuration can differ. Report exact toolchain availability and do not infer runtime correctness from compilation.
+- Official Luau 0.748 installers are checksum-pinned: `roblox-bridge/tools/install_luau_linux.sh` and `install_luau_windows.ps1`. Only run the platform installer with operator approval because it replaces local compiler binaries.
+
 ## Critical Luau Safety Rules
 1. **Always run `luau_check` first**: Catch syntax errors, non-strict undefined globals (e.g. a renamed helper function), and unused variables offline before pushing to Studio.
 2. **Bust cached `ModuleScript`s**: Luau caches `require(module)` once per DataModel lifetime. Pass `replaceInstance: true` on `write_script` / `multi_edit`, or test isolated changes via `require_fresh`.
