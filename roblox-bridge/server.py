@@ -3543,10 +3543,12 @@ def make_http_handler(state: BridgeState):
             # --- v5/v6 collaboration, direct live chat & web UI import --------
             if path == "/api/chat":
                 act = str(body.get("action") or "send").strip().lower()
-                is_ro = act in ("history", "list", "poll") and not body.get("markDelivered")
+                is_ro = act in ("history", "list") or (act == "poll" and body.get("markDelivered") is False)
                 ctx = self._require(qs, "read" if is_ro else "write", allow_loopback=True)
                 if not ctx:
                     return
+                if state.read_only and not is_ro:
+                    return self._send(403, {"error": "Blocked by Read-Only Inspector mode"})
                 try:
                     if act in ("send", "reply"):
                         role = body.get("role") or ("agent" if act == "reply" else "operator")
@@ -3581,6 +3583,8 @@ def make_http_handler(state: BridgeState):
                         limit=int(body.get("limit") or 80),
                         since_seq=int(body.get("since") or 0),
                     ))
+                except KeyError as exc:
+                    return self._send(404, {"error": str(exc)})
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
 

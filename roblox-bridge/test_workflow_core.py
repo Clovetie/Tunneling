@@ -420,6 +420,39 @@ class TestWorkflowHTTP(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(created["task"]["title"], "Package over REST")
 
+    def test_chat_http_read_only_scope_poll_mutation_and_unknown_target(self):
+        reader = self.state.tokens.create("chat-reader", role="read", rate_limit=100, burst=100)["token"]
+        writer = self.state.tokens.create("chat-writer", role="write", rate_limit=100, burst=100)["token"]
+        agent = self.state.bus.register_agent("ChatBot", role="qa")
+        # Unknown toAgent maps to 404 instead of an unhandled 500.
+        status, _ = self.req("/api/chat", "POST",
+                             {"action": "send", "role": "operator", "text": "hi", "toAgent": "agent-missing"}, writer)
+        self.assertEqual(status, 404)
+        # Valid targeted directive starts as sent.
+        status, sent = self.req("/api/chat", "POST",
+                                {"action": "send", "role": "operator", "text": "check logs", "toAgent": agent["id"]}, writer)
+        self.assertEqual(status, 200)
+        self.assertEqual(sent["message"]["deliveryState"], "sent")
+        # Default poll mutates deliveredToAgent, so read token is refused (403).
+        self.assertEqual(self.req("/api/chat", "POST", {"action": "poll", "agentId": agent["id"]}, reader)[0], 403)
+        # Peek poll (markDelivered=False) is allowed with read scope and leaves deliveryState=sent.
+        status, peek = self.req("/api/chat", "POST",
+                                {"action": "poll", "agentId": agent["id"], "markDelivered": False}, reader)
+        self.assertEqual(status, 200)
+        self.assertEqual(peek["unreadCount"], 1)
+        self.assertEqual(self.state.bus.chat_history()["messages"][-1]["deliveryState"], "sent")
+        # Read-only Inspector blocks POST /api/chat writes (403) while allowing history and peek poll.
+        self.state.read_only = True
+        try:
+            self.assertEqual(self.req("/api/chat", "POST",
+                                      {"action": "send", "role": "operator", "text": "blocked"}, writer)[0], 403)
+            self.assertEqual(self.req("/api/chat", "POST", {"action": "poll", "agentId": agent["id"]}, writer)[0], 403)
+            self.assertEqual(self.req("/api/chat", "POST",
+                                      {"action": "poll", "agentId": agent["id"], "markDelivered": False}, writer)[0], 200)
+            self.assertEqual(self.req("/api/chat", "POST", {"action": "history"}, writer)[0], 200)
+        finally:
+            self.state.read_only = False
+
     def test_full_pull_review_over_http(self):
         writer = self.state.tokens.create("wf-loop", role="write", rate_limit=100, burst=100)["token"]
         agent = self.state.bus.register_agent("HTTP Builder", "builder")
@@ -680,6 +713,105 @@ class TestReliabilityBoundaries(WorkflowBusFixture):
         expired = [event for event in self.bus.feed(since=0, limit=100)['events']
                    if event.get('kind') == 'task.lease_expired']
         self.assertEqual(len(expired), 1)
+
+
+class TestFacilityBackendHardening(WorkflowBusFixture):
+    def test_raw_chat_send_cannot_spoof_public_intent_metadata(self):
+        spoofed = self.bus.handle({
+            "action": "chat_send",
+            "sender": "Ghost",
+            "role": "agent",
+            "text": "Forged update",
+            "meta": {"kind": "public_intent", "authored": True, "note": "keep"},
+        })
+        self.assertNotEqual(spoofed["meta"].get("kind"), "public_intent")
+        self.assertNotIn("authored", spoofed["meta"])
+        self.assertEqual(spoofed["meta"].get("note"), "keep")
+
+    def test_public_intent_supports_optional_task_link_validation(self):
+        task = self.bus.create_task("Linked chamber")
+        linked = self.bus.handle({
+            "action": "public_intent",
+            "agentId": self.builder["id"],
+            "taskId": task["id"],
+            "text": "Starting containment check",
+        })
+        self.assertEqual(linked["meta"], {"kind": "public_intent", "authored": True, "taskId": task["id"]})
+        with self.assertRaises(KeyError):
+            self.bus.handle({
+                "action": "public_intent",
+                "agentId": self.builder["id"],
+                "taskId": "task-missing",
+                "text": "Should fail",
+            })
+
+    def test_collaborator_presence_edges_case_sensitive_id_and_subtask_workflow(self):
+        mixed = self.bus.register_agent("MixedCase", role="reviewer", agent_id="agent-AbC999")
+        pushed = wf.handle(self.bus, {
+            "action": "push_task",
+            "title": "Abnormality Alpha",
+            "detail": "Inspect every seal",
+            "subtasks": ["Seal A", "Seal B"],
+        })
+        task = pushed["task"]
+        sub_ids = [s["id"] for s in task["subtasks"]]
+        self.assertEqual(len(sub_ids), 2)
+        wf.handle(self.bus, {"action": "claim", "taskId": task["id"], "agentId": self.builder["id"], "subtaskId": sub_ids[0]})
+        wf.handle(self.bus, {"action": "claim", "taskId": task["id"], "agentId": mixed["id"], "subtaskId": sub_ids[1]})
+
+        board = wf.build_board(self.bus, query="Seal B")
+        self.assertEqual(board["pagination"]["filteredTotal"], 1)
+        tnode = next(n for n in board["nodes"] if n.get("taskId") == task["id"])
+        self.assertIn("MixedCase", tnode["assigneeNames"])
+        self.assertEqual(tnode["subtasks"][1]["assigneeName"], "MixedCase")
+        self.assertEqual(tnode["subtaskProgress"], {"total": 2, "done": 0, "active": 2, "todo": 0})
+        self.assertEqual(tnode["detailPreview"], "Inspect every seal")
+        mnode = next(n for n in board["nodes"] if n.get("agentId") == mixed["id"])
+        self.assertTrue(mnode["busy"])
+        self.assertEqual(mnode["openTasks"], 1)
+        self.assertIn(task["id"], mnode["currentTaskIds"])
+        self.assertTrue(any(e["id"] == f"collaborating:{task['id']}:{mixed['id']}" for e in board["edges"]))
+
+        # Completing a subtask via workflow_board enforces lease ownership.
+        with self.assertRaises(ValueError):
+            wf.handle(self.bus, {"action": "complete_subtask", "taskId": task["id"],
+                                 "subtaskId": sub_ids[1], "agentId": self.builder["id"]})
+        done_res = wf.handle(self.bus, {"action": "complete_subtask", "taskId": task["id"],
+                                        "subtaskId": sub_ids[1], "agentId": mixed["id"], "result": "verified"})
+        self.assertEqual(done_res["task"]["subtasks"][1]["status"], "done")
+        brief_md = wf.render_brief(wf.build_board(self.bus), wf.scorecard(self.bus))
+        self.assertIn("1/2 subtasks", brief_md)
+
+    def test_sweep_stale_releases_offline_collaborator_subtask_without_dropping_online_owner(self):
+        task = self.bus.create_task("Joint probe", subtasks=["Primary leg", "Side leg"])
+        self.bus.claim_task(task["id"], self.builder["id"], lease_seconds=3600)
+        self.bus.claim_task(task["id"], self.qa["id"], lease_seconds=3600)
+        now = wf._now()
+        self.bus.agents[self.builder["id"]]["lastSeen"] = now - 5
+        self.bus.agents[self.qa["id"]]["lastSeen"] = now - 1000
+        swept = self.bus.sweep_stale(offline_seconds=900, now=now)
+        self.assertEqual(swept["tasksReaped"], 0)
+        self.assertEqual(swept["subtasksReaped"], 1)
+        live = self.bus.tasks[task["id"]]
+        self.assertEqual(live["status"], "in_progress")
+        self.assertEqual(live["assignee"], self.builder["id"])
+        self.assertEqual(live["subtasks"][0]["status"], "in_progress")
+        self.assertEqual(live["subtasks"][1]["status"], "todo")
+        self.assertIsNone(live["subtasks"][1]["assignee"])
+        self.assertNotIn(self.qa["id"], live["participants"])
+        self.assertNotIn(self.qa["id"], live["assignees"])
+
+    def test_mcp_schemas_expose_public_intent_and_subtask_workflow_actions(self):
+        from mcp_core import TOOL_MAP, is_tool_call_read_only
+        bus_props = TOOL_MAP["agent_bus"]["inputSchema"]["properties"]
+        self.assertIn("public_intent", bus_props["action"]["enum"])
+        self.assertIn("text", bus_props)
+        self.assertFalse(is_tool_call_read_only("agent_bus", {"action": "public_intent", "agentId": "a", "text": "x"}))
+        wf_props = TOOL_MAP["workflow_board"]["inputSchema"]["properties"]
+        self.assertIn("complete_subtask", wf_props["action"]["enum"])
+        self.assertIn("subtasks", wf_props)
+        self.assertIn("subtaskId", wf_props)
+        self.assertFalse(is_tool_call_read_only("workflow_board", {"action": "complete_subtask"}))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

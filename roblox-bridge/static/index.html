@@ -847,6 +847,9 @@
             <button class="sm" id="wf-zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
             <button class="sm" id="wf-fit">Fit</button>
             <button class="sm" id="wf-relayout">Auto layout</button>
+            <button class="sm" id="wf-minimap-toggle" aria-pressed="true" title="Toggle canvas minimap">Map</button>
+            <button class="sm" id="wf-layout-export" title="Export manual card layout as JSON">Export layout</button>
+            <button class="sm" id="wf-layout-import" title="Import manual card layout JSON">Import layout</button>
             <button class="sm" id="wf-brief" title="Copy the board as a markdown standup brief">Copy brief</button>
             <button class="sm" id="wf-pause" aria-pressed="false">Pause</button>
             <button class="primary sm" id="wf-compose">Push work</button>
@@ -864,6 +867,9 @@
             <div class="wf-lane-heads" id="wf-lane-heads"></div>
             <div class="wf-cards" id="wf-cards"></div>
           </div>
+          <div class="wf-minimap-box" id="wf-minimap-box" aria-label="Canvas minimap. Click to pan viewport">
+            <svg class="wf-minimap" id="wf-minimap" viewBox="0 0 180 110" role="img" aria-label="Workflow board overview"></svg>
+          </div>
           <div class="wf-empty" id="wf-empty" hidden>
             <strong>Nothing on the board yet.</strong>
             <span>Register an agent, then use <em>Push work</em> to put a task on the canvas.</span>
@@ -871,7 +877,7 @@
         </div>
         <div class="wf-statusline">
           <span id="wf-status">Loading the board&hellip;</span>
-          <span class="muted small">Scroll to pan &middot; Ctrl+scroll to zoom &middot; drag a card to place it &middot; press <kbd>w</kbd> from anywhere</span>
+          <span class="muted small">Scroll to pan &middot; Ctrl+scroll to zoom &middot; drag a card to place it &middot; press <kbd>g</kbd> then <kbd>w</kbd> from anywhere</span>
         </div>
       </div>
 
@@ -895,6 +901,9 @@
           </label>
           <label class="wf-field"><span>Detail</span>
             <textarea id="wf-push-detail" rows="2" placeholder="What done looks like, files to touch, constraints"></textarea>
+          </label>
+          <label class="wf-field"><span>Subtasks (optional, one per line)</span>
+            <textarea id="wf-push-subtasks" rows="2" placeholder="Inspect logs&#10;Verify respawn&#10;Capture proof"></textarea>
           </label>
           <div class="wf-row">
             <label class="wf-field"><span>Assign to</span>
@@ -941,12 +950,177 @@
   </section>
 
   <section class="tab-pane" id="tab-facility">
-    <div class="card">
-      <h2>Facility <span class="pill small" id="facility-state">connecting</span></h2>
-      <p class="muted">A decorative visualization of current bus state. Agent movement is simulated and is never evidence of real work. “Intent &amp; directives” shows only deliberately published updates and operator messages.</p>
-      <div class="facility-controls"><button id="facility-pause" class="sm" aria-pressed="false">Pause animation</button><label><input id="facility-reduced" type="checkbox"> Reduced motion</label><button id="facility-zoom-out" class="sm" aria-label="Zoom out">−</button><button id="facility-zoom-in" class="sm" aria-label="Zoom in">+</button><button id="facility-pan-left" class="sm" aria-label="Pan map left">←</button><button id="facility-pan-right" class="sm" aria-label="Pan map right">→</button><button id="facility-pan-up" class="sm" aria-label="Pan map up">↑</button><button id="facility-pan-down" class="sm" aria-label="Pan map down">↓</button><input id="facility-search" type="search" placeholder="Search agents and tasks" aria-label="Search agents and tasks"><button id="facility-refresh" class="sm">Refresh</button></div>
-      <div class="facility-shell"><div class="facility-map" id="facility-map" tabindex="0" aria-label="Facility schematic. Use tab to navigate chambers and agents"><div class="facility-corridor" aria-hidden="true"></div><div class="facility-rooms" id="facility-rooms"></div></div>
-      <aside class="card facility-panel"><h3 id="facility-detail-title">Select an agent or chamber</h3><div id="facility-detail" class="muted">Task state and agent status are read from the bridge. No synthetic updates are shown.</div><h3>Intent &amp; directives</h3><div class="muted small">Public updates are authored by agents; directives are clearly marked as operator-authored.</div><div id="facility-timeline" class="facility-timeline" aria-live="polite"></div><label class="wf-field"><span>Operator directive</span><textarea id="facility-directive" rows="3" placeholder="Tell the selected online agent what you want next"></textarea></label><button id="facility-send" class="primary sm" disabled>Send targeted directive</button><div id="facility-status" class="muted small" role="status"></div></aside></div>
+    <div class="card facility-card">
+      <div class="facility-head">
+        <div>
+          <h2>
+            Facility
+            <span class="pill small info-pill" id="facility-state">idle</span>
+            <span class="pill small ro" title="Avatar motion is purely decorative and never proof of real work">Decorative &middot; non-evidence</span>
+            <span class="pill small off" id="facility-truncated" hidden></span>
+          </h2>
+          <p class="muted facility-lead">Live bus-backed schematic of registered agents and task chambers. Agent movement is simulated and is never evidence of real work. &ldquo;Intent &amp; directives&rdquo; shows only deliberately published updates and operator messages.</p>
+        </div>
+        <div class="facility-head-actions">
+          <button id="facility-sweep" class="sm" type="button" title="Release leases held by offline/stale agents">Sweep stale</button>
+          <button id="facility-compose-btn" class="primary sm" type="button" aria-expanded="false">Push chamber</button>
+        </div>
+      </div>
+
+      <div class="facility-kpis" id="facility-kpis" aria-live="polite"></div>
+
+      <div class="facility-composer" id="facility-composer" hidden>
+        <div class="wf-composer-head">
+          <h3>Push task chamber</h3>
+          <button id="facility-compose-close" class="sm" type="button" aria-label="Close chamber composer">Close</button>
+        </div>
+        <div class="facility-composer-grid">
+          <label class="wf-field"><span>Title</span>
+            <input id="facility-new-title" placeholder="e.g. Stabilize Containment Sector B" autocomplete="off">
+          </label>
+          <label class="wf-field"><span>Template</span>
+            <select id="facility-new-template">
+              <option value="">Custom</option>
+              <option value="implementation">Implementation</option>
+              <option value="audit">Audit</option>
+              <option value="review">Review</option>
+              <option value="playtest">Playtest</option>
+            </select>
+          </label>
+          <label class="wf-field"><span>Priority</span>
+            <select id="facility-new-priority">
+              <option value="normal">normal</option>
+              <option value="high">high</option>
+              <option value="critical">critical</option>
+              <option value="low">low</option>
+            </select>
+          </label>
+          <label class="wf-field"><span>Assign agent</span>
+            <select id="facility-new-agent"><option value="">Unassigned (queue)</option></select>
+          </label>
+        </div>
+        <div class="facility-composer-grid facility-composer-grid--2">
+          <label class="wf-field"><span>Detail</span>
+            <textarea id="facility-new-detail" rows="2" placeholder="Scope, acceptance checks, paths to inspect"></textarea>
+          </label>
+          <label class="wf-field"><span>Subtasks (optional, one per line for multi-agent leases)</span>
+            <textarea id="facility-new-subtasks" rows="2" placeholder="Audit server peer&#10;Verify HUD bounds&#10;Record console output"></textarea>
+          </label>
+        </div>
+        <div class="wf-row">
+          <label class="wf-field"><span>Initial directive (optional)</span>
+            <input id="facility-new-directive" placeholder="Optional instruction sent with this chamber">
+          </label>
+          <label class="wf-check"><input id="facility-new-pin" type="checkbox"> Pin directive</label>
+          <button id="facility-compose-submit" class="primary sm" type="button">Create chamber</button>
+        </div>
+      </div>
+
+      <div class="facility-controls">
+        <div class="facility-ctrl-group">
+          <button id="facility-pause" class="sm" type="button" aria-pressed="false">Pause animation</button>
+          <label class="facility-check"><input id="facility-reduced" type="checkbox"> Reduced motion</label>
+          <button id="facility-links-toggle" class="sm" type="button" aria-pressed="true" title="Toggle dependency and collaboration lines">Links</button>
+          <label class="facility-check"><input id="facility-show-done" type="checkbox" checked> Show done</label>
+        </div>
+        <div class="facility-ctrl-group">
+          <button id="facility-zoom-out" class="sm" type="button" aria-label="Zoom out">&#8722;</button>
+          <span class="facility-zoom-label" id="facility-zoom-label" aria-live="off">100%</span>
+          <button id="facility-zoom-in" class="sm" type="button" aria-label="Zoom in">+</button>
+          <button id="facility-reset-view" class="sm" type="button" title="Reset zoom and scroll">Reset</button>
+        </div>
+        <div class="facility-ctrl-group" role="group" aria-label="Pan facility map">
+          <button id="facility-pan-left" class="sm" type="button" aria-label="Pan map left">&#8592;</button>
+          <button id="facility-pan-right" class="sm" type="button" aria-label="Pan map right">&#8594;</button>
+          <button id="facility-pan-up" class="sm" type="button" aria-label="Pan map up">&#8593;</button>
+          <button id="facility-pan-down" class="sm" type="button" aria-label="Pan map down">&#8595;</button>
+        </div>
+        <div class="facility-ctrl-group facility-ctrl-search">
+          <input id="facility-search" type="search" placeholder="Search agents, chambers, subtasks" aria-label="Search agents and tasks" autocomplete="off">
+          <button id="facility-refresh" class="sm" type="button">Refresh</button>
+        </div>
+      </div>
+
+      <div class="facility-lane-bar" id="facility-lane-filters" role="group" aria-label="Filter sectors by lane">
+        <button class="sm facility-chip is-active" type="button" data-fac-lane="">All sectors</button>
+        <button class="sm facility-chip" type="button" data-fac-lane="active">Active</button>
+        <button class="sm facility-chip" type="button" data-fac-lane="review">Needs review</button>
+        <button class="sm facility-chip" type="button" data-fac-lane="blocked">Blocked</button>
+        <button class="sm facility-chip" type="button" data-fac-lane="queued">Queued</button>
+        <button class="sm facility-chip" type="button" data-fac-lane="done">Done</button>
+      </div>
+
+      <div class="facility-shell">
+        <div class="facility-map-wrap">
+          <div class="facility-map" id="facility-map" tabindex="0" aria-label="Facility schematic. Use tab to navigate chambers and agents, arrow keys to pan">
+            <div class="facility-world" id="facility-world">
+              <svg class="facility-links" id="facility-links" aria-hidden="true" focusable="false"></svg>
+              <div class="facility-corridor" aria-hidden="true"></div>
+              <div class="facility-rooms" id="facility-rooms"></div>
+            </div>
+          </div>
+          <div class="facility-map-footer">
+            <span class="facility-legend">
+              <span class="facility-dot is-active"></span> Active
+              <span class="facility-dot is-review"></span> Review
+              <span class="facility-dot is-blocked"></span> Blocked
+              <span class="facility-dot is-queued"></span> Queued
+              <span class="facility-dot is-done"></span> Done
+              <span class="facility-dot is-offline"></span> Offline
+            </span>
+            <span class="muted small">Drag empty space or use arrow keys to pan &middot; Ctrl+wheel to zoom &middot; Esc clears selection</span>
+          </div>
+        </div>
+
+        <aside class="card facility-panel" aria-label="Facility inspector and timeline">
+          <div class="facility-detail-head">
+            <div>
+              <span class="facility-kind-tag" id="facility-detail-kind" hidden></span>
+              <h3 id="facility-detail-title">Select an agent or chamber</h3>
+            </div>
+            <button id="facility-open-canvas" class="sm" type="button" hidden title="Jump to this node in Workflow Canvas">Canvas &#8599;</button>
+          </div>
+          <div id="facility-detail" class="facility-detail muted">Task state and agent status are read from the bridge. No synthetic updates are shown.</div>
+
+          <div class="facility-pins" id="facility-pins" hidden></div>
+
+          <div class="facility-timeline-section">
+            <div class="facility-timeline-head">
+              <h3>Intent &amp; directives</h3>
+              <button id="facility-timeline-scope" class="sm facility-scope-btn" type="button" aria-pressed="false" title="Toggle between selected context and full facility feed">Context</button>
+            </div>
+            <div class="muted small">Public updates are authored by agents; directives are clearly marked as operator-authored.</div>
+            <div class="facility-delivery-summary" id="facility-delivery-summary" aria-label="Operator directive delivery status"></div>
+            <div class="facility-tl-filters" id="facility-timeline-filters" role="group" aria-label="Filter timeline entries">
+              <button class="sm facility-chip is-active" type="button" data-tl-filter="all">All</button>
+              <button class="sm facility-chip" type="button" data-tl-filter="intent">Intent</button>
+              <button class="sm facility-chip" type="button" data-tl-filter="directive">Directives</button>
+              <button class="sm facility-chip" type="button" data-tl-filter="chat">Agent chat</button>
+              <button class="sm facility-chip" type="button" data-tl-filter="events">Bus events</button>
+            </div>
+            <div id="facility-timeline" class="facility-timeline" aria-live="polite"></div>
+          </div>
+
+          <div class="facility-directive-box">
+            <label class="wf-field"><span>Operator directive</span>
+              <textarea id="facility-directive" rows="3" placeholder="Tell the selected online agent what you want next"></textarea>
+            </label>
+            <div class="wf-row facility-dir-opts">
+              <label class="wf-field"><span>Priority</span>
+                <select id="facility-dir-priority">
+                  <option value="high">high</option>
+                  <option value="normal">normal</option>
+                  <option value="critical">critical</option>
+                  <option value="low">low</option>
+                </select>
+              </label>
+              <label class="wf-check"><input id="facility-dir-pin" type="checkbox"> Pin</label>
+            </div>
+            <button id="facility-send" class="primary sm" type="button" disabled>Send targeted directive</button>
+            <div id="facility-status" class="muted small" role="status" aria-live="polite"></div>
+          </div>
+        </aside>
+      </div>
     </div>
   </section>
 </main>

@@ -2771,8 +2771,8 @@ TOOL_SPECS = [
             "and export a markdown handoff brief. Use it when two or more AI agents (or a human and an agent) share "
             "one Studio session: `action='register'` first, then `task_claim` before working, `task_complete` with a "
             "result, and `post` to report progress. Read actions: stats, agents, inbox, tasks, thread, feed. "
-            "Writes: register, heartbeat, post, mark_read, task_create, task_claim, task_renew, task_release, "
-            "task_update, task_complete, task_delete, status."
+            "Writes: register, heartbeat, post, public_intent, mark_read, task_create, task_claim, task_renew, "
+            "task_release, task_update, task_subtask_complete, task_complete, task_delete, status."
         ),
         "inputSchema": {
             "type": "object",
@@ -2780,9 +2780,10 @@ TOOL_SPECS = [
                 "action": {
                     "type": "string",
                     "enum": [
-                        "register", "heartbeat", "status", "agents", "post", "inbox", "thread", "mark_read",
-                        "tasks", "task_create", "task_claim", "task_renew", "task_release", "task_update",
-                        "task_subtask_complete", "task_complete", "task_delete", "feed", "export", "stats",
+                        "register", "heartbeat", "status", "agents", "post", "public_intent", "inbox", "thread",
+                        "mark_read", "tasks", "task_create", "task_claim", "task_renew", "task_release",
+                        "task_update", "task_subtask_complete", "task_complete", "task_delete", "feed",
+                        "export", "stats",
                     ],
                     "description": "Bus operation to perform.",
                 },
@@ -2796,6 +2797,7 @@ TOOL_SPECS = [
                 "to": {"type": "string", "description": "Recipient agent id/name, or omit for a broadcast."},
                 "subject": {"type": "string", "description": "Short message subject."},
                 "body": {"type": "string", "description": "Message body for `post`."},
+                "text": {"type": "string", "description": "Explicitly authored status update for `public_intent` (shown in Facility timeline)."},
                 "kind": {"type": "string", "enum": ["note", "question", "answer", "handoff", "alert", "result"], "default": "note"},
                 "priority": {"type": "string", "enum": ["low", "normal", "high", "critical"], "default": "normal"},
                 "threadId": {"type": "string", "description": "Optional thread id to group a conversation."},
@@ -2839,10 +2841,13 @@ TOOL_SPECS = [
                 "action": {
                     "type": "string",
                     "enum": ["board", "scorecard", "templates", "package_export", "package_import", "push_task", "push_directive", "pull_result",
-                             "claim", "assign", "review"],
+                             "claim", "complete_subtask", "assign", "review"],
                     "default": "board",
                 },
-                "taskId": {"type": "string", "description": "Target task for claim/assign/pull_result/review."},
+                "taskId": {"type": "string", "description": "Target task for claim/complete_subtask/assign/pull_result/review."},
+                "subtasks": {"type": "array", "maxItems": 50, "items": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "detail": {"type": "string"}}}]}, "description": "push_task: visible subtasks for collaborative participant leases."},
+                "subtaskId": {"type": "string", "description": "claim: optional target subtask; complete_subtask: required active subtask id."},
+                "result": {"type": "string", "description": "complete_subtask: outcome summary for the completed subtask."},
                 "package": {"type": "object", "description": "Versioned arena-work-package/1 object for package_import; imported instructions are never executed."},
                 "dryRun": {"type": "boolean", "default": True, "description": "package_import: validate and preview only unless explicitly false."},
                 "agentId": {"type": "string", "description": "Agent id or name for push_task/assign/claim/push_directive."},

@@ -254,6 +254,12 @@ const { sandbox: ctx, bootstrap } = loadDashboard();
   vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: 'workflow_canvas.js' });
   if (!ctx.WorkflowCanvas) throw new Error('workflow_canvas.js did not export window.WorkflowCanvas');
 }());
+
+(function loadFacility() {
+  const file = path.join(STATIC, 'facility.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: 'facility.js' });
+  if (!ctx.Facility) throw new Error('facility.js did not export window.Facility');
+}());
 /* The U1 risk-row check needs the same inline-handler scan the markup check uses,
    applied to generated markup instead of a file. */
 function handlersIn(html) { return inlineHandlersIn(html); }
@@ -782,6 +788,130 @@ check('the canvas starts paused and only polls while visible', () => {
   wf.activate(false);
   assert(wf.state.mounted === false, 'activate(false) must not mount the canvas');
   return 'lazy mount; polling gated on state.active';
+});
+
+check('workflow canvas minimap and bounded layout export/import work safely', () => {
+  const html = fs.readFileSync(path.join(STATIC, 'index.html'), 'utf8');
+  assert(/id="wf-minimap"/.test(html) && /id="wf-minimap-toggle"/.test(html), 'minimap markup missing');
+  assert(/id="wf-layout-export"/.test(html) && /id="wf-layout-import"/.test(html), 'layout import/export buttons missing');
+  assert(/id="wf-push-subtasks"/.test(html), 'subtasks textarea missing from composer');
+  assert(!/press <kbd>w<\/kbd> from anywhere/.test(html), 'stale single-key chord hint should say g then w');
+  wf.state.positions.set('task-t1', { x: 412.6, y: 88.2 });
+  const exported = wf.exportLayoutData();
+  wf.state.positions.clear();
+  assert(exported.schema === 'arena-wf-layout/1', 'wrong layout export schema');
+  assert(exported.positions['task-t1'].x === 413 && exported.positions['task-t1'].y === 88, 'export did not round positions');
+  const parsed = wf.parseLayoutImport(JSON.stringify(exported));
+  assert(parsed.positions.get('task-t1').x === 413, 'round-trip import lost task-t1');
+  let badSchema = false;
+  try { wf.parseLayoutImport(JSON.stringify({ schema: 'bad/0', positions: {} })); } catch (_) { badSchema = true; }
+  assert(badSchema, 'parseLayoutImport accepted bad schema');
+  let badCoord = false;
+  try { wf.parseLayoutImport(JSON.stringify({ schema: 'arena-wf-layout/1', positions: { 'task-x': { x: 1e9, y: 0 } } })); } catch (_) { badCoord = true; }
+  assert(badCoord, 'parseLayoutImport accepted out-of-range coordinate');
+  let tooBig = false;
+  try { wf.parseLayoutImport('{"schema":"arena-wf-layout/1","positions":{},"pad":"' + 'a'.repeat(70000) + '"}'); } catch (_) { tooBig = true; }
+  assert(tooBig, 'parseLayoutImport accepted payload > 64 KiB');
+  const model = wf.layout(wfFixture());
+  wf.renderMinimap(model);
+  assert(el('wf-minimap').children.length >= 5, 'minimap did not render card rectangles');
+  return 'arena-wf-layout/1 round-trip, bounds/schema rejections, 5+ minimap rects';
+});
+
+const fac = ctx.Facility;
+
+check('Facility starts lazy and stops polling when deactivated via showTab', () => {
+  assert(fac && fac.VERSION === '6.5.0', 'window.Facility version missing');
+  assert(fac.state.active === false && fac.state.mounted === false, 'Facility polled or mounted before tab activation');
+  fac.activate(false);
+  assert(fac.state.mounted === false && fac.state.timer === null, 'activate(false) must leave Facility unmounted and stopped');
+  const dashSrc = fs.readFileSync(path.join(STATIC, 'dashboard.js'), 'utf8');
+  assert(/Facility\.activate\(name === 'facility'\)/.test(dashSrc), 'showTab does not call Facility.activate');
+  return 'lazy mount; showTab wired to Facility.activate';
+});
+
+check('Facility pure model handles sectors, reverse deps, subtask progress and delivery states', () => {
+  const tasks = [
+    { taskId: 't1', title: 'Core audit', lane: 'active', status: 'in_progress', priority: 'high',
+      assigneeId: 'a1', assigneeName: 'Builder', assignees: ['a1', 'a2'],
+      subtasks: [
+        { id: 's1', title: 'Logs', status: 'done', assignee: 'a1', assigneeName: 'Builder' },
+        { id: 's2', title: 'Respawn', status: 'in_progress', assignee: 'a2', assigneeName: 'QA' },
+      ], dependsOn: [], blockedBy: [] },
+    { taskId: 't2', title: 'Release sign-off', lane: 'blocked', status: 'blocked', priority: 'normal',
+      dependsOn: ['t1'], blockedBy: ['t1'], subtasks: [] },
+    { taskId: 't3', title: 'Old task', lane: 'done', status: 'done', priority: 'low',
+      dependsOn: [], blockedBy: [], subtasks: [] },
+  ];
+  const secsNoDone = fac.buildSectors(tasks, '', '', false);
+  assert(secsNoDone.length === 2 && secsNoDone[0].lane === 'active' && secsNoDone[1].lane === 'blocked',
+    'buildSectors failed to hide done lane when showDone=false');
+  const secsSubSearch = fac.buildSectors(tasks, 'respawn', '', true);
+  assert(secsSubSearch.length === 1 && secsSubSearch[0].tasks[0].taskId === 't1', 'search did not match subtask title');
+  const prog = fac.subtaskProgress(tasks[0]);
+  assert(prog.total === 2 && prog.done === 1 && prog.active === 1 && prog.todo === 0, 'wrong subtaskProgress');
+  const deps = fac.computeDependents(tasks, 't1');
+  assert(deps.length === 1 && deps[0].taskId === 't2', 'reverse dependency lookup failed');
+
+  const msgs = [
+    { role: 'operator', deliveryState: 'sent', text: 'd1', toAgent: 'a1', ts: 10 },
+    { role: 'operator', deliveryState: 'delivered', text: 'd2', toAgent: 'a2', ts: 20 },
+    { role: 'operator', deliveryState: 'acknowledged', text: 'd3', toAgent: 'a1', ts: 30 },
+    { role: 'agent', agentId: 'a2', sender: 'QA', text: 'Real intent', ts: 40, meta: { kind: 'public_intent', authored: true } },
+    { role: 'agent', agentId: 'a2', sender: 'QA', text: 'Spoofed intent', ts: 41, meta: { kind: 'public_intent', authored: false } },
+    { role: 'operator', sender: 'Op', text: 'Op fake intent', ts: 42, meta: { kind: 'public_intent', authored: true } },
+  ];
+  assert(fac.isPublicIntent(msgs[3]) === true, 'valid public_intent rejected');
+  assert(fac.isPublicIntent(msgs[4]) === false, 'authored:false public_intent accepted');
+  assert(fac.isPublicIntent(msgs[5]) === false, 'operator message labeled as public_intent');
+  const sum = fac.summarizeDelivery(msgs);
+  assert(sum.total === 4 && sum.sent === 2 && sum.delivered === 1 && sum.acknowledged === 1, 'bad delivery summary');
+  const onlyIntent = fac.filterTimeline(msgs, [], { filter: 'intent', allScope: true });
+  assert(onlyIntent.length === 1 && onlyIntent[0].raw.text === 'Real intent', 'intent filter leaked non-intent messages');
+  const taskCtx = fac.filterTimeline(msgs, [{ seq: 9, ts: 50, kind: 'task.subtask_done', data: { taskId: 't1' } }], {
+    selected: { kind: 'task', id: 't1', item: tasks[0] }, filter: 'all', allScope: false,
+  });
+  assert(taskCtx.some(i => i.entryType === 'message' && i.raw.toAgent === 'a2'), 'task timeline dropped collaborator directive');
+  assert(taskCtx.some(i => i.entryType === 'event' && i.raw.kind === 'task.subtask_done'), 'task timeline dropped bus event');
+  return 'sector grouping, subtask search, reverse deps, delivery counts, intent anti-spoofing, collaborator timeline';
+});
+
+check('Facility renders hostile payloads strictly via textContent with click-through actions', () => {
+  const payload = '<img src=x onerror="alert(1)">';
+  fac.state.agents = [{ agentId: 'a1', name: payload, role: 'builder', status: 'online', online: true, busy: true, openTasks: 1, inboxUnread: 0 }];
+  fac.state.tasks = [
+    { taskId: 't-up', title: 'Upstream ' + payload, lane: 'done', status: 'done', priority: 'normal',
+      assigneeId: 'a1', assigneeName: payload, assignees: ['a1'], assigneeNames: [payload],
+      dependsOn: [], blockedBy: [], subtasks: [], hasResult: true, resultPreview: 'res ' + payload,
+      artifacts: ['art/' + payload], needsReview: true },
+    { taskId: 't-down', title: 'Downstream', lane: 'queued', status: 'todo', priority: 'high',
+      dependsOn: ['t-up'], blockedBy: [], subtasks: [] },
+  ];
+  fac.state.messages = [
+    { id: 'm1', seq: 1, ts: 1700000000, role: 'agent', agentId: 'a1', sender: payload, text: payload,
+      meta: { kind: 'public_intent', authored: true, taskId: 't-up' } },
+    { id: 'm2', seq: 2, ts: 1700000010, role: 'operator', sender: 'Op', text: 'check ' + payload,
+      toAgent: 'a1', deliveryState: 'delivered', deliveredAt: 1700000015 },
+  ];
+  fac.selectTask(fac.state.tasks[0], false);
+  const walkNoInnerHtml = (node) => {
+    assert(node.innerHTML === '', `Facility wrote innerHTML on ${node.tagName}`);
+    (node.children || []).forEach(walkNoInnerHtml);
+  };
+  walkNoInnerHtml(el('facility-rooms'));
+  walkNoInnerHtml(el('facility-detail'));
+  walkNoInnerHtml(el('facility-timeline'));
+  const detailTxt = el('facility-detail').textContent;
+  assert(detailTxt.includes('res ' + payload), 'task detail did not include resultPreview');
+  assert(detailTxt.includes('unlocks: Downstream'), 'dependency click-through missing downstream task');
+  assert(detailTxt.includes('Approve') && detailTxt.includes('Request changes') && detailTxt.includes('Pull full result'),
+    'review/pull click-through actions missing for done chamber');
+  const tlTxt = el('facility-timeline').textContent;
+  assert(tlTxt.includes('PUBLIC INTENT') && tlTxt.includes('OPERATOR DIRECTIVE · delivered'),
+    'timeline missing PUBLIC INTENT or delivery-state label');
+  // Reset clean state
+  fac.state.agents = []; fac.state.tasks = []; fac.state.messages = []; fac.state.selected = null;
+  return 'zero innerHTML across rooms/detail/timeline; dependency, pull & review click-through verified';
 });
 
 // ---------------------------------------------------------------------------

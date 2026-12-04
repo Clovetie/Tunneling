@@ -8,11 +8,11 @@ release until every gating item is satisfied and recorded.
 
 ## 0. Pre-flight (must be green in CI, every time)
 
-These mirrors `make ci` and the `AGENTS.md` golden rules. Run them locally before
+These mirror `make ci` and the `AGENTS.md` golden rules. Run them locally before
 any release cut; CI runs them verbatim.
 
 - `python3 -B roblox-bridge/test_bridge_mcp.py` — full MCP/bridge regression
-  (277 test methods; `make test-fast` skips two nested self-test suite runs).
+  (282 test methods; `make test-fast` skips two nested self-test suite runs).
 - `bash tools/check_lint.sh` — ruff + the blind-except (BLE001) ratchet. Exit 2
   means ruff is not installed; that is an environment gap, not a pass.
 - `bash roblox-bridge/tools/check_globals.sh roblox-bridge` and

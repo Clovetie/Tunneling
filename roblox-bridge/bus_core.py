@@ -174,10 +174,22 @@ class AgentBus:
         agent["lastSeen"] = _now()
         agent["online"] = True
 
+    @staticmethod
+    def _prune_assignee_unlocked(task: dict, agent_id: str) -> None:
+        """Drop a former collaborator from `assignees` unless they still hold the task or a subtask."""
+        if not agent_id or task.get("assignee") == agent_id:
+            return
+        keeps = any(
+            s.get("assignee") == agent_id and s.get("status") in ("in_progress", "done")
+            for s in (task.get("subtasks") or [])
+        )
+        if not keeps and task.get("assignees"):
+            task["assignees"] = [aid for aid in task["assignees"] if aid != agent_id]
+
     def _expire_leases_unlocked(self):
         now = _now()
         for task in self.tasks.values():
-            for participant in task.get("participants", {}).values():
+            for aid, participant in list(task.get("participants", {}).items()):
                 lease = participant.get("lease") or {}
                 if lease.get("expiresAt") and lease["expiresAt"] <= now:
                     expired_subtask_id = participant.get("activeSubtaskId")
@@ -185,6 +197,10 @@ class AgentBus:
                     if subtask and subtask.get("status") == "in_progress" and subtask.get("assignee") == lease.get("owner"):
                         subtask.update({"status": "todo", "assignee": None, "lease": None, "updated": now})
                     participant.update({"status": "idle", "activeSubtaskId": None, "lease": None, "updated": now})
+                    self._prune_assignee_unlocked(task, aid)
+                    self._emit_unlocked("task.subtask_lease_expired", {
+                        "taskId": task["id"], "subtaskId": expired_subtask_id, "previousAssignee": aid,
+                    })
             lease = task.get("lease") or {}
             if task.get("status") == "in_progress" and lease.get("expiresAt") and lease["expiresAt"] <= now:
                 prev_owner = task.get("assignee")
@@ -193,6 +209,7 @@ class AgentBus:
                 task["lease"] = None
                 task["updated"] = now
                 task["leaseExpiries"] = int(task.get("leaseExpiries", 0)) + 1
+                self._prune_assignee_unlocked(task, prev_owner)
                 self._emit_unlocked("task.lease_expired", {"taskId": task["id"], "previousAssignee": prev_owner})
 
     # -- agents / presence ---------------------------------------------------
@@ -426,6 +443,7 @@ class AgentBus:
         meta: dict = None,
         to_agent: str = None,
         agent_id: str = None,
+        _verified_public_intent: bool = False,
     ) -> dict:
         text = _clean(text, 4000).strip()
         if not text:
@@ -434,6 +452,13 @@ class AgentBus:
         sender_clean = _clean(sender or ("Operator" if role_norm == "operator" else "Agent"), 80).strip()
         if priority not in PRIORITIES:
             priority = "high" if role_norm == "operator" else "normal"
+        safe_meta = dict(meta) if isinstance(meta, dict) else {}
+        if not _verified_public_intent:
+            # Only the verified `public_intent` action (registered agent identity)
+            # may stamp authored public-intent metadata shown in the Facility timeline.
+            if safe_meta.get("kind") == "public_intent":
+                safe_meta.pop("kind", None)
+            safe_meta.pop("authored", None)
         now = _now()
         with self.lock:
             target_agent = self._resolve_agent_unlocked(to_agent) if role_norm == "operator" and to_agent else None
@@ -453,7 +478,7 @@ class AgentBus:
                 "toAgent": target_agent,
                 "agentId": _clean(agent_id, 120).strip() if role_norm == "agent" and agent_id else None,
                 "deliveryState": "sent" if role_norm == "operator" else "delivered",
-                "meta": meta if isinstance(meta, dict) else {},
+                "meta": safe_meta,
             }
             self.direct_chat.append(entry)
             if pinned and role_norm == "operator":
@@ -821,6 +846,7 @@ class AgentBus:
                 if subtask and subtask.get("status") == "in_progress" and subtask.get("assignee") == resolved:
                     subtask.update({"status": "todo", "assignee": None, "lease": None, "updated": _now()})
                 participants.pop(resolved, None)
+                self._prune_assignee_unlocked(task, resolved)
                 task["updated"] = _now()
                 task.setdefault("history", []).append({"ts": task["updated"], "actor": resolved, "action": "subtask_released", "subtaskId": active_id, "note": note})
                 self._emit_unlocked("task.subtask_released", {"taskId": task_id, "agentId": resolved, "subtaskId": active_id})
@@ -834,6 +860,7 @@ class AgentBus:
                 if subtask and subtask.get("status") == "in_progress" and subtask.get("assignee") == agent_id:
                     subtask.update({"status": "todo", "assignee": None, "lease": None, "updated": _now()})
             task.update({"assignee": None, "status": "todo", "lease": None, "updated": _now()})
+            self._prune_assignee_unlocked(task, agent_id)
             task.setdefault("history", []).append({"ts": _now(), "actor": agent_id, "action": "released", "note": note})
             self._emit_unlocked("task.released", {"taskId": task_id, "agentId": agent_id})
             self._save()
@@ -1019,6 +1046,7 @@ class AgentBus:
         offline_seconds = float(offline_seconds or 900)
         now = float(now if now is not None else _now())
         released = []
+        subtasks_released = []
         stale_agents = []
         with self.lock:
             self._expire_leases_unlocked()
@@ -1030,10 +1058,36 @@ class AgentBus:
             if not stale_agents:
                 self.last_sweep_at = now
                 self._save()
-                return {"released": [], "agents": [], "agentsReaped": 0, "tasksReaped": 0,
-                        "alerted": False, "sweptAt": now}
+                return {"released": [], "subtasksReleased": [], "agents": [], "agentsReaped": 0,
+                        "tasksReaped": 0, "subtasksReaped": 0, "alerted": False, "sweptAt": now}
 
             for task in self.tasks.values():
+                if task.get("status") not in ("in_progress", "todo"):
+                    continue
+                participants = task.get("participants") or {}
+                for pid in list(participants.keys()):
+                    if pid not in stale_ids:
+                        continue
+                    part = participants[pid]
+                    if not part.get("lease"):
+                        continue
+                    sub_id = part.get("activeSubtaskId")
+                    sub = next((row for row in task.get("subtasks", []) if row.get("id") == sub_id), None)
+                    if sub and sub.get("status") == "in_progress" and sub.get("assignee") == pid:
+                        sub.update({"status": "todo", "assignee": None, "lease": None, "updated": now})
+                    participants.pop(pid, None)
+                    self._prune_assignee_unlocked(task, pid)
+                    task["updated"] = now
+                    task.setdefault("history", []).append(
+                        {"ts": now, "actor": "sweeper", "action": "subtask_reaped",
+                         "subtaskId": sub_id, "previousAssignee": pid}
+                    )
+                    self._emit_unlocked("task.subtask_reaped", {
+                        "taskId": task["id"], "subtaskId": sub_id, "previousAssignee": pid,
+                    })
+                    subtasks_released.append({
+                        "taskId": task["id"], "subtaskId": sub_id, "previousAssignee": pid,
+                    })
                 if task.get("status") != "in_progress":
                     continue
                 owner = (task.get("lease") or {}).get("owner") or task.get("assignee")
@@ -1041,6 +1095,7 @@ class AgentBus:
                     continue
                 task.update({"status": "todo", "assignee": None, "lease": None, "updated": now})
                 task["leaseExpiries"] = int(task.get("leaseExpiries", 0)) + 1
+                self._prune_assignee_unlocked(task, owner)
                 task.setdefault("history", []).append(
                     {"ts": now, "actor": "sweeper", "action": "reaped", "previousAssignee": owner}
                 )
@@ -1062,12 +1117,15 @@ class AgentBus:
                     priority="high",
                 )
             self._emit_unlocked("bus.sweep", {
-                "released": len(released), "agents": len(stale_ids), "offlineSeconds": offline_seconds,
+                "released": len(released), "subtasksReleased": len(subtasks_released),
+                "agents": len(stale_ids), "offlineSeconds": offline_seconds,
             })
             self._save()
 
-        return {"released": released, "agents": sorted(a["name"] for a in stale_agents),
+        return {"released": released, "subtasksReleased": subtasks_released,
+                "agents": sorted(a["name"] for a in stale_agents),
                 "agentsReaped": len(stale_ids), "tasksReaped": len(released),
+                "subtasksReaped": len(subtasks_released),
                 "alerted": bool(released), "sweptAt": now}
 
     def export_handoff(self, path: str = None, include_done: bool = True,
@@ -1315,12 +1373,19 @@ class AgentBus:
             agent_id = str(p.get("agentId") or p.get("agent") or "").strip()
             if not agent_id:
                 raise ValueError("public_intent requires a registered agentId")
+            task_id = str(p.get("taskId") or "").strip()
             with self.lock:
                 resolved = self._resolve_agent_unlocked(agent_id)
                 sender = self.agents[resolved].get("name") or resolved
+                if task_id and task_id not in self.tasks:
+                    raise KeyError(f"Unknown task id: {task_id!r}")
+            intent_meta = {"kind": "public_intent", "authored": True}
+            if task_id:
+                intent_meta["taskId"] = task_id
             return self.chat_send(
                 sender=sender, text=p.get("text") or "", role="agent", priority="normal",
-                ack_operator=False, meta={"kind": "public_intent", "authored": True}, agent_id=resolved,
+                ack_operator=False, meta=intent_meta, agent_id=resolved,
+                _verified_public_intent=True,
             )
         if action in ("chat_send", "direct_chat_send"):
             return self.chat_send(
@@ -1358,6 +1423,7 @@ class AgentBus:
             return self.stats()
         raise ValueError(
             "Unknown agent_bus action. Use one of: register, heartbeat, status, agents, post, inbox, "
-            "thread, mark_read, tasks, task_create, task_claim, task_renew, task_release, task_update, "
-            "task_complete, task_delete, feed, export, sweep, chat_send, chat_history, chat_poll, chat_ack, stats."
+            "thread, mark_read, tasks, task_create, task_claim, task_renew, task_release, task_pull, "
+            "task_review, task_update, task_subtask_complete, task_complete, task_delete, feed, export, "
+            "sweep, public_intent, chat_send, chat_history, chat_poll, chat_ack, stats."
         )

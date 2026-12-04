@@ -196,6 +196,9 @@ function refreshDashboard(){
   if(window.WorkflowCanvas && typeof window.WorkflowCanvas.refresh === 'function'){
     try { window.WorkflowCanvas.refresh(); } catch(_){}
   }
+  if(window.Facility && window.Facility.state && window.Facility.state.active && typeof window.Facility.refresh === 'function'){
+    try { window.Facility.refresh(true); } catch(_){}
+  }
   return true;
 }
 
@@ -353,6 +356,9 @@ function showTab(name, btn){
   // hidden tab stops hitting /api/workflow every few seconds.
   if(window.WorkflowCanvas && typeof window.WorkflowCanvas.activate === 'function'){
     try { window.WorkflowCanvas.activate(name === 'workflow'); } catch(_){}
+  }
+  if(window.Facility && typeof window.Facility.activate === 'function'){
+    try { window.Facility.activate(name === 'facility'); } catch(_){}
   }
 }
 

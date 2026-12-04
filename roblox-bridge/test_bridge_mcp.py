@@ -6362,9 +6362,10 @@ class TestV61SecurityHardening(unittest.TestCase):
             (neg / "static" / "dashboard.js").write_text(vulnerable, encoding="utf-8")
             shutil.copy(HERE / "static" / "index.html", neg / "static" / "index.html")
             shutil.copy(HERE / "static" / "dashboard.css", neg / "static" / "dashboard.css")
-            # v6.5: the canvas is a second script on the page; the harness refuses to
-            # load without it, so the negative control has to carry it too.
+            # v6.5: the canvas and facility scripts are loaded into the harness VM
+            # alongside dashboard.js, so the negative control carries them too.
             shutil.copy(HERE / "static" / "workflow_canvas.js", neg / "static" / "workflow_canvas.js")
+            shutil.copy(HERE / "static" / "facility.js", neg / "static" / "facility.js")
             shutil.copy(HERE / "tools" / "dashboard_harness.js", neg / "tools" / "dashboard_harness.js")
             bad = subprocess.run([node, str(neg / "tools" / "dashboard_harness.js"), "--json"],
                                  capture_output=True, text=True, timeout=120, cwd=str(neg))

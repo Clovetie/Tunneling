@@ -27,6 +27,13 @@
   const POLL_MS = 2500;
   const POS_KEY = 'arena_wf_positions';
   const VIEW_KEY = 'arena_wf_view';
+  const LAYOUT_SCHEMA = 'arena-wf-layout/1';
+  const MAX_LAYOUT_BYTES = 64 * 1024;
+  const MINIMAP_W = 180;
+  const MINIMAP_H = 110;
+  const LANE_COLOR = {
+    agents: '#45e0a0', queued: '#a78bfa', active: '#5cc8ff', blocked: '#ff6b6b', review: '#ffc857', done: '#3abf88',
+  };
 
   // Geometry. Kept in one place so layout() stays deterministic for tests.
   const G = {
@@ -55,6 +62,8 @@
     tray: [],
     drag: null,
     pan: null,
+    lastModel: null,
+    showMinimap: true,
     lastError: '',
   };
 
@@ -292,6 +301,13 @@
     const foot = el('div', 'wf-card-foot');
     if (node.needsReview) foot.appendChild(el('span', 'wf-badge wf-badge--review', 'review'));
     if (node.pulledAt) foot.appendChild(el('span', 'wf-badge wf-badge--pulled', 'pulled'));
+    const subs = node.subtasks || [];
+    if (subs.length) {
+      const done = (node.subtaskProgress && typeof node.subtaskProgress.done === 'number')
+        ? node.subtaskProgress.done
+        : subs.filter((s) => s.status === 'done').length;
+      foot.appendChild(el('span', 'wf-badge wf-badge--subtasks', done + '/' + subs.length + ' sub'));
+    }
     (node.tags || []).slice(0, 2).forEach((tag) => foot.appendChild(el('span', 'wf-tag', tag)));
     if (node.artifacts && node.artifacts.length) {
       foot.appendChild(el('span', 'wf-badge', node.artifacts.length + ' file' + (node.artifacts.length === 1 ? '' : 's')));
@@ -399,15 +415,144 @@
     host.appendChild(agents);
   }
 
+  function renderMinimap(model) {
+    const box = document.getElementById('wf-minimap-box');
+    const svg = document.getElementById('wf-minimap');
+    if (!box || !svg) return;
+    box.hidden = !state.showMinimap || !model || !model.cards.length;
+    if (box.hidden) return;
+    svg.replaceChildren();
+    const mw = Math.max(1, model.width);
+    const mh = Math.max(1, model.height);
+    const k = Math.min((MINIMAP_W - 8) / mw, (MINIMAP_H - 8) / mh);
+    const ox = (MINIMAP_W - mw * k) / 2;
+    const oy = (MINIMAP_H - mh * k) / 2;
+    model.cards.forEach((c) => {
+      const fill = LANE_COLOR[c.node.kind === 'agent' ? 'agents' : (c.node.lane || 'queued')] || '#5cc8ff';
+      svg.appendChild(svgEl('rect', {
+        x: (ox + c.x * k).toFixed(1),
+        y: (oy + c.y * k).toFixed(1),
+        width: Math.max(3, c.w * k).toFixed(1),
+        height: Math.max(2, c.h * k).toFixed(1),
+        rx: '1.5',
+        fill: fill,
+        opacity: state.selected === c.id ? '1' : '0.68',
+      }));
+    });
+    const canvas = document.getElementById('wf-canvas');
+    if (canvas && canvas.clientWidth && canvas.clientHeight && state.scale > 0) {
+      const vx = (-state.tx) / state.scale;
+      const vy = (-state.ty) / state.scale;
+      const vw = canvas.clientWidth / state.scale;
+      const vh = canvas.clientHeight / state.scale;
+      svg.appendChild(svgEl('rect', {
+        x: (ox + vx * k).toFixed(1),
+        y: (oy + vy * k).toFixed(1),
+        width: Math.max(8, vw * k).toFixed(1),
+        height: Math.max(6, vh * k).toFixed(1),
+        rx: '2',
+        class: 'wf-minimap-vp',
+      }));
+    }
+  }
+
+  function panFromMinimap(event) {
+    const svg = document.getElementById('wf-minimap');
+    const canvas = document.getElementById('wf-canvas');
+    const model = state.lastModel;
+    if (!svg || !canvas || !model) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const mx = ((event.clientX - rect.left) / rect.width) * MINIMAP_W;
+    const my = ((event.clientY - rect.top) / rect.height) * MINIMAP_H;
+    const mw = Math.max(1, model.width);
+    const mh = Math.max(1, model.height);
+    const k = Math.min((MINIMAP_W - 8) / mw, (MINIMAP_H - 8) / mh);
+    const ox = (MINIMAP_W - mw * k) / 2;
+    const oy = (MINIMAP_H - mh * k) / 2;
+    const wx = (mx - ox) / k;
+    const wy = (my - oy) / k;
+    state.tx = canvas.clientWidth / 2 - wx * state.scale;
+    state.ty = canvas.clientHeight / 2 - wy * state.scale;
+    applyTransform();
+    saveView();
+  }
+
+  function exportLayoutData() {
+    const positions = {};
+    state.positions.forEach((pos, id) => {
+      if (pos && isFinite(pos.x) && isFinite(pos.y)) {
+        positions[String(id).slice(0, 120)] = { x: Math.round(pos.x), y: Math.round(pos.y) };
+      }
+    });
+    return {
+      schema: LAYOUT_SCHEMA,
+      version: VERSION,
+      positions: positions,
+      view: {
+        scale: Number(state.scale.toFixed(3)),
+        tx: Math.round(state.tx),
+        ty: Math.round(state.ty),
+      },
+    };
+  }
+
+  function parseLayoutImport(rawText) {
+    const text = String(rawText == null ? '' : rawText);
+    if (text.length > MAX_LAYOUT_BYTES) throw new Error('Layout JSON exceeds 64 KiB.');
+    let data;
+    try { data = JSON.parse(text); } catch (_) { throw new Error('Layout must be valid JSON.'); }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Layout must be an object.');
+    if (data.schema !== LAYOUT_SCHEMA) throw new Error('Unsupported layout schema; expected ' + LAYOUT_SCHEMA);
+    const rawPos = data.positions;
+    if (!rawPos || typeof rawPos !== 'object' || Array.isArray(rawPos)) throw new Error('Layout positions must be an object.');
+    const keys = Object.keys(rawPos);
+    if (keys.length > 600) throw new Error('Layout contains too many card positions (max 600).');
+    const clean = new Map();
+    keys.forEach((id) => {
+      if (!/^(agent|task)-[A-Za-z0-9._:-]{1,100}$/.test(id)) return;
+      const p = rawPos[id];
+      if (!p || typeof p !== 'object') throw new Error('Invalid coordinates for ' + id);
+      const x = Number(p.x);
+      const y = Number(p.y);
+      if (!isFinite(x) || !isFinite(y) || Math.abs(x) > 50000 || Math.abs(y) > 50000) {
+        throw new Error('Non-finite or out-of-range coordinates for ' + id);
+      }
+      clean.set(id, { x: Math.round(x), y: Math.round(y) });
+    });
+    let view = null;
+    if (data.view && typeof data.view === 'object') {
+      const s = Number(data.view.scale);
+      const tx = Number(data.view.tx);
+      const ty = Number(data.view.ty);
+      if (isFinite(s) && s >= 0.2 && s <= 3 && isFinite(tx) && isFinite(ty)) {
+        view = { scale: s, tx: tx, ty: ty };
+      }
+    }
+    return { positions: clean, view: view };
+  }
+
+  function openInFacility(nodeId) {
+    if (typeof window.showTab === 'function') {
+      const btn = document.querySelector && document.querySelector('[data-act="showTab"][data-args*="facility"]');
+      window.showTab('facility', btn || null);
+    }
+    if (window.Facility && typeof window.Facility.focusNode === 'function') {
+      window.Facility.focusNode(nodeId);
+    }
+  }
+
   function applyTransform() {
     const world = document.getElementById('wf-world');
     if (!world) return;
     world.style.transform = 'translate(' + state.tx + 'px,' + state.ty + 'px) scale(' + state.scale + ')';
+    if (state.lastModel) renderMinimap(state.lastModel);
   }
 
   function render() {
     if (!state.board) return;
     const model = layout(state.board, state.positions);
+    state.lastModel = model;
     renderKpis(state.board);
     renderLaneHeads(model);
     renderEdges(model);
@@ -482,11 +627,17 @@
 
   function taskInspector(host, node) {
     host.appendChild(el('h3', 'wf-inspect-title', node.title || node.taskId));
+    const jumpBar = el('div', 'wf-actions');
+    jumpBar.appendChild(actionButton('Open in Facility ↗', false, () => openInFacility(node.id)));
+    host.appendChild(jumpBar);
+    const assigneesLabel = (node.assigneeNames && node.assigneeNames.length > 1)
+      ? node.assigneeNames.join(', ')
+      : (node.assigneeName || 'unassigned');
     kv(host, [
       ['Lane', LANE_LABEL[node.lane] || node.lane],
       ['Status', node.status],
       ['Priority', node.priority],
-      ['Assignee', node.assigneeName || 'unassigned'],
+      ['Assignee', assigneesLabel],
       ['Created by', node.createdBy || '—'],
       ['Age', ageLabel(node.ageSeconds)],
       ['Lease', node.leaseRemainingSeconds != null ? minutesLabel(node.leaseRemainingSeconds) + ' left' : '—'],
@@ -495,6 +646,18 @@
       ['Pulled', node.pulledAt ? (node.pulledBy || 'operator') + ' · ' + ageLabel((Date.now() / 1000) - node.pulledAt) + ' ago' : '—'],
       ['Review', node.review ? node.review.state + (node.review.note ? ' — ' + node.review.note : '') : '—'],
     ]);
+
+    if (node.subtasks && node.subtasks.length) {
+      const done = node.subtasks.filter((s) => s.status === 'done').length;
+      const subs = section(host, 'Subtasks (' + done + '/' + node.subtasks.length + ')');
+      node.subtasks.forEach((s) => {
+        const row = el('div', 'wf-sub-row' + (s.status === 'done' ? ' is-done' : ''));
+        const mark = s.status === 'done' ? '✓' : (s.status === 'in_progress' ? '▶' : '•');
+        row.appendChild(el('span', null, mark + ' ' + (s.title || s.id)));
+        row.appendChild(el('span', 'wf-sub-who', s.assigneeName || s.status || 'todo'));
+        subs.appendChild(row);
+      });
+    }
 
     if (node.resultPreview) {
       const result = section(host, 'Result');
@@ -585,6 +748,9 @@
 
   function agentInspector(host, node) {
     host.appendChild(el('h3', 'wf-inspect-title', node.name));
+    const jumpBar = el('div', 'wf-actions');
+    jumpBar.appendChild(actionButton('Open in Facility ↗', false, () => openInFacility(node.id)));
+    host.appendChild(jumpBar);
     kv(host, [
       ['Role', node.role],
       ['Status', node.status + (node.online ? '' : ' (offline)')],
@@ -595,7 +761,11 @@
     ]);
 
     const owned = ((state.board && state.board.nodes) || []).filter(
-      (n) => n.kind === 'task' && n.assigneeId === node.agentId);
+      (n) => n.kind === 'task' && (
+        n.assigneeId === node.agentId ||
+        (n.assignees || []).indexOf(node.agentId) !== -1 ||
+        Boolean((n.participants || {})[node.agentId])
+      ));
     const list = section(host, 'Tasks on this agent');
     if (!owned.length) {
       list.appendChild(el('div', 'muted small', 'Nothing assigned yet.'));
@@ -837,6 +1007,8 @@
   async function submitPush() {
     const title = (document.getElementById('wf-push-title') || {}).value || '';
     if (!title.trim()) return notify('Give the task a title first.');
+    const subRaw = (document.getElementById('wf-push-subtasks') || {}).value || '';
+    const subtasks = subRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const payload = {
       action: 'push_task',
       template: (document.getElementById('wf-push-template') || {}).value || '',
@@ -848,14 +1020,17 @@
       pinDirective: !!(document.getElementById('wf-push-pin') || {}).checked,
       actor: actorName(),
     };
+    if (subtasks.length) payload.subtasks = subtasks;
     const result = await mutate(payload, 'Task pushed');
     if (result) {
       closeComposer();
       const titleInput = document.getElementById('wf-push-title');
       const detailInput = document.getElementById('wf-push-detail');
+      const subInput = document.getElementById('wf-push-subtasks');
       const directiveInput = document.getElementById('wf-push-directive');
       if (titleInput) titleInput.value = '';
       if (detailInput) detailInput.value = '';
+      if (subInput) subInput.value = '';
       if (directiveInput) directiveInput.value = '';
       if (result.task) select('task-' + result.task.id);
     }
@@ -1098,6 +1273,64 @@
       fit();
       notify('Cards back on the automatic grid.');
     });
+    bind('wf-minimap-toggle', 'click', () => {
+      state.showMinimap = !state.showMinimap;
+      const btn = document.getElementById('wf-minimap-toggle');
+      if (btn) btn.setAttribute('aria-pressed', String(state.showMinimap));
+      if (state.lastModel) renderMinimap(state.lastModel);
+    });
+    const mm = document.getElementById('wf-minimap');
+    if (mm) {
+      let draggingMm = false;
+      mm.addEventListener('pointerdown', (ev) => { ev.stopPropagation(); draggingMm = true; panFromMinimap(ev); });
+      mm.addEventListener('pointermove', (ev) => { if (draggingMm) { ev.stopPropagation(); panFromMinimap(ev); } });
+      const stopMm = () => { draggingMm = false; };
+      mm.addEventListener('pointerup', stopMm);
+      mm.addEventListener('pointercancel', stopMm);
+    }
+    bind('wf-layout-export', 'click', async () => {
+      const json = JSON.stringify(exportLayoutData(), null, 2);
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(json);
+          notify('Layout JSON copied (' + state.positions.size + ' placed cards).');
+          return;
+        }
+      } catch (_) { /* fall back to download */ }
+      try {
+        const blob = new Blob([json], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'workflow-layout.json';
+        a.click();
+        URL.revokeObjectURL(a.href);
+        notify('Layout JSON downloaded.');
+      } catch (err) { notify('Export failed: ' + err.message); }
+    });
+    bind('wf-layout-import', 'click', () => {
+      const picker = document.createElement('input');
+      picker.type = 'file';
+      picker.accept = 'application/json,.json';
+      picker.addEventListener('change', async () => {
+        const file = picker.files && picker.files[0];
+        if (!file) return;
+        try {
+          if (file.size > MAX_LAYOUT_BYTES) throw new Error('Layout JSON exceeds 64 KiB.');
+          const parsed = parseLayoutImport(await file.text());
+          state.positions = parsed.positions;
+          if (parsed.view) {
+            state.scale = parsed.view.scale;
+            state.tx = parsed.view.tx;
+            state.ty = parsed.view.ty;
+            saveView();
+          }
+          savePositions();
+          render();
+          notify('Imported layout (' + state.positions.size + ' card positions).');
+        } catch (err) { notify('Import failed: ' + err.message); }
+      });
+      picker.click();
+    });
     bind('wf-brief', 'click', copyBrief);
     bind('wf-pause', 'click', togglePause);
     bind('wf-compose', 'click', () => openComposer(null));
@@ -1158,6 +1391,9 @@
     initials: initials,
     laneOf: laneOf,
     layout: layout,
+    exportLayoutData: exportLayoutData,
+    parseLayoutImport: parseLayoutImport,
+    renderMinimap: renderMinimap,
     mount: mount,
     activate: activate,
     refresh: refresh,
