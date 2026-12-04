@@ -569,6 +569,56 @@ class TestActionSafety(unittest.TestCase):
             state.tunnel.stop()
 
 
+class TestServerJobLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-server-jobs-")
+        self.state = BridgeState(state_dir=self.tmp)
+
+    def tearDown(self):
+        self.state._reaper_stop.set()
+        self.state.tunnel.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_busy_server_peer_stays_online_and_is_not_evicted(self):
+        peer = self.state.record_poll({"peer": ["server-long"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+        job, _ = self.state.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=30)
+        with self.state.lock:
+            self.state.jobs[job["id"]].update({"status": "running", "claimedBy": peer["peerId"], "claimed": time.time() - 8})
+            self.state.peers[peer["peerId"]]["lastPoll"] = time.time() - 8
+        with self.state.lock:
+            rows = self.state._active_peers_unlocked()
+        row = next(p for p in rows if p["peerId"] == peer["peerId"])
+        self.assertTrue(row["online"])
+        self.assertTrue(row["busy"])
+        self.assertEqual(row["currentJobId"], job["id"])
+        outcome = self.state.evict_playtest_peers("playtest_job_completed")
+        self.assertEqual(outcome["evictedPeers"], 0)
+        with self.state.lock:
+            row = next(p for p in self.state._active_peers_unlocked() if p["peerId"] == peer["peerId"])
+        self.assertTrue(row["online"])
+
+    def test_job_error_and_wait_timeout_surface_diagnostics(self):
+        import mcp_core
+        with self.assertRaisesRegex(RuntimeError, "probe_timeout.*auditSeq=41.*claimedBy=server-worker"):
+            mcp_core._unwrap_job({"id": "job-1", "status": "error", "error": "probe_timeout: timed out",
+                                 "auditSeq": 41, "claimedBy": "server-worker"})
+        with self.assertRaisesRegex(RuntimeError, "claimed and running on peer=server-worker"):
+            mcp_core._unwrap_job({"id": "job-2", "status": "running", "claimedBy": "server-worker", "attempts": 1})
+
+    def test_probe_error_response_waits_for_audit_sequence(self):
+        peer = self.state.record_poll({"peer": ["server-error"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+        job, done = self.state.enqueue_job("run_luau", {"code": "task.wait(40)"}, dm="server", timeout=45)
+        claimed = self.state.poll_for_job(peer, wait_seconds=0.01)
+        self.assertEqual(claimed["id"], job["id"])
+        self.assertTrue(self.state.complete_job({"id": job["id"], "ok": False,
+                                                "error": "probe_timeout: timed out waiting for runtime result",
+                                                "peerId": peer["peerId"], "dm": "server"}))
+        self.assertTrue(done.is_set())
+        final = self.state.direct_dispatch("get_job", {"id": job["id"]})
+        self.assertEqual(final["error"].split(":", 1)[0], "probe_timeout")
+        self.assertIsInstance(final.get("auditSeq"), int)
+
+
 class TestLuauOfflineSafety(unittest.TestCase):
     def test_unavailable_toolchain_does_not_dispatch_to_studio(self):
         from mcp_core import MCPDispatcher

@@ -75,6 +75,10 @@ TASK_DEFAULT_TTL_MS = 3_600_000
 # Keep these calls off an ordinary HTTP response: hosted edges commonly impose
 # ~100s limits, while the bridge work can legitimately take several minutes.
 SAFE_HTTP_CALL_WINDOW_MS = 90_000
+try:
+    PROBE_TIMEOUT_DEFAULT_S = max(30, min(int(float(os.environ.get("ARENA_PROBE_TIMEOUT_S", "60"))), 120))
+except (TypeError, ValueError):
+    PROBE_TIMEOUT_DEFAULT_S = 60
 LONG_RUNNING_TOOL_ESTIMATES_MS = {
     "self_test": 360_000,
     "run_testez_suite": 180_000,
@@ -1232,28 +1236,38 @@ class BridgeClient:
         payload = dict(payload or {})
         effective_place = place_id if place_id is not None else self.default_place_id
         requested_dm = dm or "auto"
+        if job_type == "run_luau" and requested_dm in ("server", "client"):
+            payload.setdefault("_timeout", PROBE_TIMEOUT_DEFAULT_S)
         if job_type != "playtest" or payload.get("action") != "stop":
+            peer_rows = []
+            def is_target(p):
+                if requested_dm in ("auto", ""):
+                    return True
+                if p.get("dm") == requested_dm:
+                    return True
+                return requested_dm == "client" and p.get("dm") == "server" and (p.get("hasClient") or int(p.get("playerCount", 0)) > 0)
             try:
                 peer_rows = self.peers().get("peers", [])
-                def is_target(p):
-                    if requested_dm in ("auto", ""):
-                        return True
-                    if p.get("dm") == requested_dm:
-                        return True
-                    return requested_dm == "client" and p.get("dm") == "server" and (p.get("hasClient") or int(p.get("playerCount", 0)) > 0)
-                live = [p for p in peer_rows if is_target(p) and p.get("online") is True
+                live = [p for p in peer_rows if is_target(p) and p.get("online") is True and not p.get("busy")
                         and float(p.get("ageSeconds", 0.0)) <= 5.0 and (not peer_id or p.get("peerId") == peer_id)]
             except Exception:
                 live = []
             if not live:
-                return {"status": "error", "reason": "no_client_peer" if requested_dm == "client" else "no_peer", "dm": requested_dm,
-                        "error": f"No live {requested_dm} DataModel peer is connected."}
+                busy_target = any(is_target(p) and p.get("online") is True and p.get("busy")
+                                  and (not peer_id or p.get("peerId") == peer_id) for p in peer_rows)
+                reason = "peer_busy" if busy_target else ("no_client_peer" if requested_dm == "client" else "no_peer")
+                detail = "A matching DataModel peer is executing another job." if busy_target else f"No live {requested_dm} DataModel peer is connected."
+                return {"status": "error", "reason": reason, "dm": requested_dm, "error": detail}
         body = {
             "type": job_type,
             "payload": payload,
             "note": note or f"mcp:{job_type}",
             "wait": wait,
         }
+        if job_type == "run_luau" and requested_dm in ("server", "client") and wait > 0:
+            # Let the plugin's bounded probe timeout fire and report its actual
+            # error before the server-side orphan/watchdog timeout wins the race.
+            body["timeout"] = min(120.0, max(30.0, float(wait) + 5.0))
         # v5.4.0: tag the job with the MCP request that caused it, so a queued
         # job can be traced back to the caller and (when the client forwarded
         # OpenTelemetry context) into that caller's own spans.
@@ -1699,7 +1713,7 @@ TOOL_SPECS = [
                 "code": {"type": "string", "description": "Luau source code to execute."},
                 "dm": DM_PROP,
                 "playerName": {"type": "string", "description": "Optional player name when dm='client' in multi-client tests."},
-                "timeout": {"type": "number", "default": 60, "minimum": 1, "maximum": 120},
+                "timeout": {"type": "number", "default": PROBE_TIMEOUT_DEFAULT_S, "minimum": 1, "maximum": 120},
                 "validateSyntax": {"type": "boolean", "default": True, "description": "Run local syntax check before executing."},
                 "peerId": PEER_PROP,
             },
@@ -1761,7 +1775,7 @@ TOOL_SPECS = [
                         "restore it afterwards), which is how you catch mobile-orientation layout regressions."
                     ),
                 },
-                "timeout": {"type": "number", "default": 45, "minimum": 5, "maximum": 120},
+                "timeout": {"type": "number", "default": PROBE_TIMEOUT_DEFAULT_S, "minimum": 5, "maximum": 120},
                 "keepAlive": {"type": "boolean", "default": True, "description": "Keep the play session running after the scenario; call start_stop_play(stop) explicitly to end it."},
                 "autoRestart": {"type": "boolean", "default": False, "description": "Restart the session once if the server peer disappears before probes complete."},
                 "consoleLimit": {"type": "integer", "default": 200, "minimum": 1, "maximum": 2000, "description": "Maximum game log entries included in the scenario console slice."},
@@ -2768,7 +2782,7 @@ TOOL_SPECS = [
                     "enum": [
                         "register", "heartbeat", "status", "agents", "post", "inbox", "thread", "mark_read",
                         "tasks", "task_create", "task_claim", "task_renew", "task_release", "task_update",
-                        "task_complete", "task_delete", "feed", "export", "stats",
+                        "task_subtask_complete", "task_complete", "task_delete", "feed", "export", "stats",
                     ],
                     "description": "Bus operation to perform.",
                 },
@@ -2792,6 +2806,8 @@ TOOL_SPECS = [
                 "all": {"type": "boolean", "description": "Mark every message read."},
                 "taskId": {"type": "string", "description": "Task id for claim/renew/release/update/complete/delete."},
                 "title": {"type": "string", "description": "Task title for `task_create`."},
+                "subtasks": {"type": "array", "maxItems": 50, "items": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "detail": {"type": "string"}}}]}, "description": "Visible subtask titles/details on `task_create`; collaborators claim distinct unfinished subtasks."},
+                "subtaskId": {"type": "string", "description": "Optional target for `task_claim`; assigned automatically if omitted. Required for `task_subtask_complete`, which only the active lease owner may perform."},
                 "detail": {"type": "string", "description": "Task detail / acceptance criteria."},
                 "assignee": {"type": "string", "description": "Optional pre-assigned agent id for `task_create`/`task_update`."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Task tags."},
@@ -4105,11 +4121,25 @@ def _unwrap_job(job: dict) -> dict:
     if status == "error":
         if job.get("reason") in ("no_peer", "no_client_peer"):
             raise NoPeerError(job.get("dm") or "server")
-        raise RuntimeError(job.get("error") or "Studio job failed")
-    raise RuntimeError(
-        f"Studio did not complete job {job.get('id')} in time (status={status}). "
-        "Verify Roblox Studio is open and connected."
-    )
+        reason = job.get("reason") or job.get("error") or "Studio job failed"
+        details = [str(reason)]
+        if job.get("id"):
+            details.append("job=" + str(job["id"]))
+        if job.get("auditSeq") is not None:
+            details.append("auditSeq=" + str(job["auditSeq"]))
+        if job.get("claimedBy"):
+            details.append("claimedBy=" + str(job["claimedBy"]))
+        raise RuntimeError("; ".join(details))
+    details = [f"Studio job {job.get('id')} did not finish within its {status} wait window"]
+    if job.get("claimedBy"):
+        details.append("claimed and running on peer=" + str(job["claimedBy"]))
+    if job.get("attempts") is not None:
+        details.append("attempts=" + str(job.get("attempts")))
+    if job.get("error"):
+        details.append("error=" + str(job["error"]))
+    if job.get("auditSeq") is not None:
+        details.append("auditSeq=" + str(job["auditSeq"]))
+    raise RuntimeError("; ".join(details))
 
 
 def _preview_multi_edit(source: str, edits: list) -> str:
@@ -4745,13 +4775,17 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
             if not chk.get("ok"):
                 validation_warning = "Syntax validation unavailable; execution proceeded without validation."
 
-        payload = {"code": args["code"], "_timeout": float(args.get("timeout", 60.0))}
+        probe_timeout = max(1.0, min(float(args.get("timeout", PROBE_TIMEOUT_DEFAULT_S)), 120.0))
+        dispatch_wait = min(120.0, probe_timeout + 5.0)
+        payload = {"code": args["code"], "_timeout": probe_timeout}
         if args.get("playerName"):
             payload["_playerName"] = args["playerName"]
         res = _unwrap_job(client.submit_job(
             "run_luau",
             payload,
-            wait=float(args.get("timeout", 60.0)),
+            wait=dispatch_wait,
+            # Give the plugin a short result-post margin after its bounded probe
+            # deadline; BridgeClient adds the separate job watchdog margin.
             dm=dm,
             peer_id=peer_id,
         ))
@@ -4812,7 +4846,7 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     if name == "run_playtest_scenario":
         mode = args.get("mode", "run")
         start_act = "start_play" if mode == "play" else "start_run"
-        timeout = float(args.get("timeout", 45.0))
+        timeout = float(args.get("timeout", PROBE_TIMEOUT_DEFAULT_S))
         t_start = time.monotonic()
         phase_timings = {}
         _unwrap_job(client.submit_job("playtest", {"action": start_act}, wait=20.0, dm="edit", peer_id=peer_id))
@@ -4950,12 +4984,12 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
         phase_start = time.monotonic()
         if args.get("serverCode"):
-            sj = client.submit_job("run_luau", {"code": args["serverCode"], "_timeout": timeout}, wait=timeout, dm="server", peer_id=peer_id)
+            sj = client.submit_job("run_luau", {"code": args["serverCode"], "_timeout": timeout}, wait=min(120.0, timeout + 5.0), dm="server", peer_id=peer_id)
             server_out = _unwrap_job(sj)
         phase_timings["serverProbeSec"] = round(time.monotonic() - phase_start, 3)
         phase_start = time.monotonic()
         if args.get("clientCode"):
-            cj = client.submit_job("run_luau", {"code": args["clientCode"], "_timeout": timeout, "_playerName": args.get("playerName")}, wait=timeout, dm="client", peer_id=peer_id)
+            cj = client.submit_job("run_luau", {"code": args["clientCode"], "_timeout": timeout, "_playerName": args.get("playerName")}, wait=min(120.0, timeout + 5.0), dm="client", peer_id=peer_id)
             client_out = _unwrap_job(cj)
         phase_timings["clientProbeSec"] = round(time.monotonic() - phase_start, 3)
         phase_start = time.monotonic()

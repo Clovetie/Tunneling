@@ -40,6 +40,31 @@ def _now() -> float:
     return time.time()
 
 
+def _normalize_subtasks(rows):
+    if rows is None:
+        return []
+    if not isinstance(rows, list) or len(rows) > 50:
+        raise ValueError("subtasks must be a list of at most 50 entries")
+    out = []
+    seen = set()
+    for row in rows:
+        if isinstance(row, str):
+            row = {"title": row}
+        if not isinstance(row, dict):
+            raise ValueError("each subtask must be a title string or object")
+        title = _clean(row.get("title"), 250).strip()
+        if not title:
+            raise ValueError("each subtask needs a non-empty title")
+        sid = _clean(row.get("id"), 80).strip() or "subtask-" + uuid.uuid4().hex[:8]
+        if sid in seen:
+            raise ValueError("subtask ids must be unique")
+        seen.add(sid)
+        out.append({"id": sid, "title": title, "detail": _clean(row.get("detail"), 2000).strip(),
+                    "status": "todo", "assignee": None, "lease": None, "result": None,
+                    "created": _now(), "updated": _now()})
+    return out
+
+
 def _clean(text, limit: int = 8000) -> str:
     if text is None:
         return ""
@@ -152,6 +177,14 @@ class AgentBus:
     def _expire_leases_unlocked(self):
         now = _now()
         for task in self.tasks.values():
+            for participant in task.get("participants", {}).values():
+                lease = participant.get("lease") or {}
+                if lease.get("expiresAt") and lease["expiresAt"] <= now:
+                    expired_subtask_id = participant.get("activeSubtaskId")
+                    subtask = next((row for row in task.get("subtasks", []) if row.get("id") == expired_subtask_id), None)
+                    if subtask and subtask.get("status") == "in_progress" and subtask.get("assignee") == lease.get("owner"):
+                        subtask.update({"status": "todo", "assignee": None, "lease": None, "updated": now})
+                    participant.update({"status": "idle", "activeSubtaskId": None, "lease": None, "updated": now})
             lease = task.get("lease") or {}
             if task.get("status") == "in_progress" and lease.get("expiresAt") and lease["expiresAt"] <= now:
                 prev_owner = task.get("assignee")
@@ -562,6 +595,7 @@ class AgentBus:
         depends_on=None,
         estimate_minutes: int = None,
         acceptance_criteria=None,
+        subtasks=None,
     ) -> dict:
         title = (title or "").strip()
         if not title:
@@ -573,6 +607,7 @@ class AgentBus:
             missing = [d for d in dependencies if d not in self.tasks]
             if missing:
                 raise ValueError("unknown dependencies: " + ", ".join(missing))
+            normalized_subtasks = _normalize_subtasks(subtasks)
             now = _now()
             task = {
                 "id": "task-" + uuid.uuid4().hex[:8],
@@ -580,6 +615,8 @@ class AgentBus:
                 "detail": _clean(detail),
                 "createdBy": created_by or "unknown",
                 "assignee": assignee,
+                "assignees": ([assignee] if assignee else []),
+                "subtasks": normalized_subtasks,
                 "status": "todo",
                 "priority": priority,
                 "tags": [str(t)[:40] for t in (tags or [])][:20],
@@ -644,7 +681,7 @@ class AgentBus:
             raise KeyError(f"Unknown agent: {agent_id!r} — register first via action=register")
         return match
 
-    def claim_task(self, task_id: str, agent_id: str, lease_seconds: int = None) -> dict:
+    def claim_task(self, task_id: str, agent_id: str, lease_seconds: int = None, subtask_id: str = None) -> dict:
         with self.lock:
             self._expire_leases_unlocked()
             task = self.tasks.get(task_id)
@@ -656,19 +693,78 @@ class AgentBus:
             blocked = [d for d in (task.get("dependsOn") or []) if self.tasks.get(d, {}).get("status") != "done"]
             if blocked:
                 raise ValueError(f"Task {task_id} is blocked by incomplete dependencies: {', '.join(blocked)}")
+            participants = task.get("participants") or {}
+            own_participation = participants.get(agent_id) or {}
+            if own_participation.get("lease"):
+                raise ValueError("Agent already has an active participant lease; renew or release it instead")
             current = task.get("assignee")
             if current and current != agent_id and task.get("lease"):
-                raise ValueError(f"Task {task_id} is already claimed by {current} until the lease expires")
+                # Legacy task lease remains exclusive to its owner; collaborators receive
+                # independent leases and must select a distinct active subtask.
+                if not task.get("subtasks"):
+                    raise ValueError(f"Task {task_id} is already claimed by {current} until the lease expires")
+                active_ids = {p.get("activeSubtaskId") for aid, p in participants.items() if aid != agent_id and p.get("lease")}
+                available = next((s for s in task["subtasks"] if s.get("id") == subtask_id), None) if subtask_id else next((s for s in task["subtasks"] if s.get("id") not in active_ids and s.get("status") != "done"), None)
+                if not available or available.get("status") == "done" or available.get("id") in active_ids:
+                    raise ValueError("Requested subtask is unavailable or already assigned")
+                now = _now()
+                lease_s = max(1, min(int(lease_seconds or self.default_lease_seconds), 3600))
+                participants[agent_id] = {"status": "in_progress", "activeSubtaskId": available["id"], "lease": {"owner": agent_id, "claimedAt": now, "expiresAt": now + lease_s, "seconds": lease_s}, "updated": now}
+                available["status"] = "in_progress"
+                available["assignee"] = agent_id
+                available["lease"] = dict(participants[agent_id]["lease"])
+                available["updated"] = now
+                task["assignees"] = list(dict.fromkeys((task.get("assignees") or []) + [agent_id]))
+                task["updated"] = now
+                self._emit_unlocked("task.collaborator_claimed", {"taskId": task_id, "agentId": agent_id, "subtaskId": available["id"]})
+                self._save()
+                return dict(task)
+            first = None
+            if task.get("subtasks"):
+                active_ids = {p.get("activeSubtaskId") for aid, p in participants.items() if aid != agent_id and p.get("lease")}
+                first = next((s for s in task["subtasks"] if s.get("id") == subtask_id), None) if subtask_id else next((s for s in task["subtasks"] if s.get("id") not in active_ids and s.get("status") != "done"), None)
+                if subtask_id and (not first or first.get("status") == "done" or first.get("id") in active_ids):
+                    raise ValueError("Requested subtask is unavailable or already assigned")
             now = _now()
             lease_s = max(1, min(int(lease_seconds or self.default_lease_seconds), 3600))
             task.update({
                 "assignee": agent_id,
+                "assignees": list(dict.fromkeys((task.get("assignees") or []) + [agent_id])),
                 "status": "in_progress",
                 "updated": now,
                 "lease": {"owner": agent_id, "claimedAt": now, "expiresAt": now + lease_s, "seconds": lease_s},
             })
+            if first:
+                first.update({"status": "in_progress", "assignee": agent_id, "lease": dict(task["lease"]), "updated": now})
+                task.setdefault("participants", {})[agent_id] = {"status": "in_progress", "activeSubtaskId": first["id"], "lease": dict(task["lease"]), "updated": now}
             task.setdefault("history", []).append({"ts": now, "actor": agent_id, "action": "claimed"})
             self._emit_unlocked("task.claimed", {"taskId": task_id, "agentId": agent_id, "leaseSeconds": lease_s})
+            self._save()
+            return dict(task)
+
+    def complete_subtask(self, task_id: str, subtask_id: str, agent_id: str, result: str = "") -> dict:
+        """Record completion only for the participant holding the active subtask lease."""
+        with self.lock:
+            self._expire_leases_unlocked()
+            task = self.tasks.get(task_id)
+            if not task:
+                raise KeyError(f"Unknown task id: {task_id!r}")
+            agent_id = self._resolve_agent_unlocked(agent_id)
+            participant = (task.get("participants") or {}).get(agent_id)
+            if not participant or not participant.get("lease") or participant.get("activeSubtaskId") != subtask_id:
+                raise ValueError("Agent has no active lease for this subtask")
+            lease = participant["lease"]
+            if lease.get("owner") != agent_id or float(lease.get("expiresAt") or 0) <= _now():
+                raise ValueError("Subtask lease is expired or not owned by this agent")
+            subtask = next((row for row in task.get("subtasks", []) if row.get("id") == subtask_id), None)
+            if not subtask:
+                raise KeyError(f"Unknown subtask id: {subtask_id!r}")
+            now = _now()
+            subtask.update({"status": "done", "result": _clean(result), "updated": now})
+            participant.update({"status": "done", "activeSubtaskId": None, "lease": None, "updated": now})
+            task["updated"] = now
+            task.setdefault("history", []).append({"ts": now, "actor": agent_id, "action": "subtask_done", "subtaskId": subtask_id})
+            self._emit_unlocked("task.subtask_done", {"taskId": task_id, "subtaskId": subtask_id, "agentId": agent_id})
             self._save()
             return dict(task)
 
@@ -680,7 +776,24 @@ class AgentBus:
                 raise KeyError(f"Unknown task id: {task_id!r}")
             lease = task.get("lease") or {}
             if lease.get("owner") != agent_id:
-                raise ValueError("Only the current lease owner can renew this task")
+                resolved = self._resolve_agent_unlocked(agent_id)
+                participant = (task.get("participants") or {}).get(resolved)
+                participant_lease = (participant or {}).get("lease") or {}
+                if participant_lease.get("owner") != resolved:
+                    raise ValueError("Only a current task or participant lease owner can renew")
+                lease_s = max(1, min(int(lease_seconds or participant_lease.get("seconds") or self.default_lease_seconds), 3600))
+                participant_lease["seconds"] = lease_s
+                participant_lease["expiresAt"] = _now() + lease_s
+                participant["lease"] = participant_lease
+                participant["updated"] = _now()
+                active_id = participant.get("activeSubtaskId")
+                subtask = next((row for row in task.get("subtasks", []) if row.get("id") == active_id), None)
+                if subtask:
+                    subtask["lease"] = dict(participant_lease)
+                    subtask["updated"] = participant["updated"]
+                task["updated"] = participant["updated"]
+                self._save()
+                return dict(task)
             lease_s = max(1, min(int(lease_seconds or lease.get("seconds") or self.default_lease_seconds), 3600))
             lease["seconds"] = lease_s
             lease["expiresAt"] = _now() + lease_s
@@ -696,8 +809,30 @@ class AgentBus:
                 raise KeyError(f"Unknown task id: {task_id!r}")
             lease = dict(task.get("lease") or {})
             self._expire_leases_unlocked()
-            if lease and (lease.get("owner") != agent_id or float(lease.get("expiresAt") or 0) <= _now()):
+            if lease.get("owner") != agent_id:
+                resolved = self._resolve_agent_unlocked(agent_id)
+                participants = task.get("participants") or {}
+                participant = participants.get(resolved)
+                participant_lease = (participant or {}).get("lease") or {}
+                if participant_lease.get("owner") != resolved or float(participant_lease.get("expiresAt") or 0) <= _now():
+                    raise ValueError("Only the current unexpired lease owner can release this task/subtask")
+                active_id = participant.get("activeSubtaskId")
+                subtask = next((row for row in task.get("subtasks", []) if row.get("id") == active_id), None)
+                if subtask and subtask.get("status") == "in_progress" and subtask.get("assignee") == resolved:
+                    subtask.update({"status": "todo", "assignee": None, "lease": None, "updated": _now()})
+                participants.pop(resolved, None)
+                task["updated"] = _now()
+                task.setdefault("history", []).append({"ts": task["updated"], "actor": resolved, "action": "subtask_released", "subtaskId": active_id, "note": note})
+                self._emit_unlocked("task.subtask_released", {"taskId": task_id, "agentId": resolved, "subtaskId": active_id})
+                self._save()
+                return dict(task)
+            if lease and float(lease.get("expiresAt") or 0) <= _now():
                 raise ValueError("Only the current unexpired lease owner can release this task")
+            participant = (task.get("participants") or {}).pop(agent_id, None)
+            if participant and participant.get("activeSubtaskId"):
+                subtask = next((row for row in task.get("subtasks", []) if row.get("id") == participant["activeSubtaskId"]), None)
+                if subtask and subtask.get("status") == "in_progress" and subtask.get("assignee") == agent_id:
+                    subtask.update({"status": "todo", "assignee": None, "lease": None, "updated": _now()})
             task.update({"assignee": None, "status": "todo", "lease": None, "updated": _now()})
             task.setdefault("history", []).append({"ts": _now(), "actor": agent_id, "action": "released", "note": note})
             self._emit_unlocked("task.released", {"taskId": task_id, "agentId": agent_id})
@@ -765,6 +900,9 @@ class AgentBus:
                 raise ValueError(f"Task {task_id} is assigned to {task.get('assignee')}")
             if not prior_lease and int(task.get("leaseExpiries") or 0) > 0 and task.get("status") != "in_progress":
                 raise ValueError(f"Task {task_id} lease expired; claim it again before completion")
+            unfinished = [row.get("id") for row in (task.get("subtasks") or []) if row.get("status") != "done"]
+            if status == "done" and unfinished:
+                raise ValueError("Cannot complete major task while subtasks remain unfinished: " + ", ".join(unfinished))
             now = _now()
             task.update({
                 "status": status,
@@ -1126,9 +1264,10 @@ class AgentBus:
                 depends_on=p.get("dependsOn"),
                 estimate_minutes=p.get("estimateMinutes"),
                 acceptance_criteria=p.get("acceptanceCriteria"),
+                subtasks=p.get("subtasks"),
             )
         if action == "task_claim":
-            return self.claim_task(p.get("taskId") or p.get("id"), p.get("agentId") or p.get("agent"), p.get("leaseSeconds"))
+            return self.claim_task(p.get("taskId") or p.get("id"), p.get("agentId") or p.get("agent"), p.get("leaseSeconds"), p.get("subtaskId"))
         if action == "task_renew":
             return self.renew_task(p.get("taskId") or p.get("id"), p.get("agentId") or p.get("agent"), p.get("leaseSeconds"))
         if action == "task_release":
@@ -1147,6 +1286,10 @@ class AgentBus:
                 actor=p.get("agentId") or p.get("actor") or "unknown",
                 **{k: p.get(k) for k in ("status", "priority", "assignee", "detail", "tags", "dependsOn", "title", "acceptanceCriteria") if k in p},
             )
+        if action == "task_subtask_complete":
+            return self.complete_subtask(
+                p.get("taskId") or p.get("id"), p.get("subtaskId"),
+                p.get("agentId") or p.get("agent"), result=p.get("result") or "")
         if action == "task_complete":
             return self.complete_task(
                 p.get("taskId") or p.get("id"),

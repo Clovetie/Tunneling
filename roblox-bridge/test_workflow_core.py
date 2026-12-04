@@ -54,6 +54,38 @@ class WorkflowBusFixture(unittest.TestCase):
         return wf.handle(self.bus, payload)
 
 
+class TestFacilitySubtasks(WorkflowBusFixture):
+    def test_multiple_agents_claim_distinct_subtasks_and_completion_is_persisted(self):
+        task = self.bus.create_task("Containment review", subtasks=["Inspect logs", {"title": "Check chamber", "detail": "Visual inspection"}])
+        self.bus.claim_task(task["id"], self.builder["id"], lease_seconds=60)
+        self.bus.claim_task(task["id"], self.qa["id"], lease_seconds=60)
+        live = self.bus.tasks[task["id"]]
+        self.assertEqual(len({p["activeSubtaskId"] for p in live["participants"].values()}), 2)
+        self.assertEqual(len(live["assignees"]), 2)
+        qa_subtask = live["participants"][self.qa["id"]]["activeSubtaskId"]
+        primary_lease = dict(live["lease"])
+        qa_lease = dict(live["participants"][self.qa["id"]]["lease"])
+        renewed = self.bus.renew_task(task["id"], self.qa["id"], lease_seconds=120)
+        self.assertEqual(renewed["lease"], primary_lease, "participant renewal must not alter primary lease")
+        self.assertGreater(renewed["participants"][self.qa["id"]]["lease"]["expiresAt"], qa_lease["expiresAt"])
+        self.bus.release_task(task["id"], self.qa["id"], note="handoff")
+        released = self.bus.tasks[task["id"]]
+        self.assertEqual(released["lease"], primary_lease, "participant release must not release the major task")
+        self.assertNotIn(self.qa["id"], released["participants"])
+        self.bus.claim_task(task["id"], self.qa["id"], lease_seconds=60, subtask_id=qa_subtask)
+        self.bus.complete_subtask(task["id"], qa_subtask, self.qa["id"], "Inspection recorded")
+        board_node = next(n for n in wf.build_board(self.bus)["nodes"] if n.get("taskId") == task["id"])
+        self.assertEqual(board_node["subtasks"][1]["status"], "done")
+        self.assertEqual(board_node["subtasks"][1]["result"], "Inspection recorded")
+        self.assertEqual(set(board_node["assigneeNames"]), {"Builder", "QA"})
+        with self.assertRaisesRegex(ValueError, "subtasks remain unfinished"):
+            self.bus.complete_task(task["id"], self.builder["id"])
+        reloaded = AgentBus(Path(self.tmp) / "bus.json")
+        self.assertEqual(reloaded.tasks[task["id"]]["subtasks"][1]["status"], "done")
+        with self.assertRaises(ValueError):
+            self.bus.complete_subtask(task["id"], qa_subtask, self.builder["id"])
+
+
 class TestBoardModel(WorkflowBusFixture):
     def test_board_has_lanes_edges_and_kpis(self):
         first = self.push(title="Build the HUD", agentId="Builder", priority="high",
