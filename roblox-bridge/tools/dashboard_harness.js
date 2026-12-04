@@ -743,6 +743,7 @@ check('Facility is separate, bus-backed, accessible, and explicitly decorative',
   const src = stripComments(fs.readFileSync(path.join(STATIC, 'facility.js'), 'utf8'));
   assert(/data-args='\["facility"\]'/.test(html) && /id="tab-facility"/.test(html), 'Facility must be a separate tab/pane');
   assert(/Intent &amp; directives/.test(html) && /id="facility-directive"/.test(html), 'public intent/directive panel is absent');
+  for (const dir of ['left','right','up','down']) assert(new RegExp('id="facility-pan-'+dir+'"').test(html) && new RegExp("facility-pan-'\\+dir").test(src), 'pan control missing or unwired: '+dir);
   assert(/prefers-reduced-motion/.test(css) && /facility-paused/.test(css), 'reduced-motion/pause styling missing');
   assert(/toAgent:\(state\.selected\.item\.agentId\|\|state\.selected\.item\.id\)/.test(src), 'directive target is not the registered agent id');
   assert(/decorative/i.test(src) && /simulated only/i.test(src), 'visual movement must be explicitly labeled simulated');
