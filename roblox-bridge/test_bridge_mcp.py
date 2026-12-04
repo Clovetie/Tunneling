@@ -751,6 +751,33 @@ class TestServerDmJobHardening(unittest.TestCase):
         self.assertEqual(pos[1]["_timeout"], 120.0)
         self.assertEqual(kw["wait"], 120.0)  # min(120, 120 + 5)
 
+    # -- MCP-side: playtest (death/respawn) probes share the same margin --
+
+    def test_playtest_probes_use_probe_timeout_and_dispatch_margin(self):
+        # The death/respawn / clock-progression probes the user reported failing are
+        # submitted through run_playtest_scenario as server/client run_luau jobs. They
+        # must inherit the same bounded _timeout and +5s dispatch margin (PR #8).
+        captured = []
+        def fake_submit(*a, **k):
+            captured.append((a, k))
+            return {"status": "done", "id": "j", "result": {"returned": "{}", "stdout": "", "stderr": ""}}
+        client = BridgeClient()
+        client.peers = lambda: {"peers": [
+            {"peerId": "srv", "dm": "server", "online": True, "busy": False, "ageSeconds": 1.0,
+             "playerCount": 1, "hasClient": True},
+            {"peerId": "cli", "dm": "client", "online": True, "busy": False, "ageSeconds": 1.0},
+        ]}
+        with mock.patch.object(client, "submit_job", side_effect=fake_submit):
+            execute_tool(client, "run_playtest_scenario",
+                         {"mode": "play", "serverCode": "task.wait(2)", "clientCode": "task.wait(2)",
+                          "timeout": 30, "warmupSeconds": 0})
+        probes = [(a, k) for (a, k) in captured if a and a[0] == "run_luau"]
+        self.assertEqual(len(probes), 2, msg=[(a, k) for (a, k) in captured])
+        for (a, k) in probes:
+            self.assertEqual(a[1]["_timeout"], 30.0)
+            self.assertEqual(k["wait"], 35.0)  # min(120, 30 + 5)
+            self.assertIn(k["dm"], ("server", "client"))
+
     # -- Server-side: a long (>=10s) job on a stale, busy peer must survive --
 
     def _new_state(self):
