@@ -748,7 +748,10 @@ check('Facility is separate, bus-backed, accessible, and explicitly decorative',
   assert(/decorative/i.test(src) && /simulated only/i.test(src), 'visual movement must be explicitly labeled simulated');
   assert(!/\.innerHTML\s*=|insertAdjacentHTML|document\.write|eval\(/.test(src), 'Facility must not render untrusted text through HTML/eval sinks');
   assert(/aria-pressed/.test(src) && /textContent/.test(src), 'accessible pause state or safe text rendering missing');
-  return 'distinct tab; reduced-motion/pause controls; actual target id; decorative note; safe DOM text';
+  assert(/PUBLIC INTENT/.test(src) && /m\.meta\.kind==='public_intent'/.test(src), 'only explicitly authored public intent may receive that timeline label');
+  assert(/toLocaleString\(\)/.test(src) && /dateTime/.test(src), 'timeline entries need human-readable and machine-readable timestamps');
+  assert(/task\.resultPreview/.test(src), 'task details should show the actual board result preview');
+  return 'distinct tab; reduced-motion/pause controls; actual target id; explicit intent label; timestamped timeline; result preview; safe DOM text';
 });
 
 check('workflow canvas surfaces truncation and requests bounded pages', () => {
