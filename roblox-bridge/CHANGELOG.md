@@ -5,6 +5,8 @@ All notable changes for the Roblox Studio bridge are documented here.
 ## Unreleased
 
 ### Added
+- **QA task-551d87e8 follow-up note** — records local suite/task-path evidence and explicitly lists what still needs the operator's Place1/tunnel session; the referenced QA report itself was not present in this checkout.
+- **Self-test timeout and truthful per-tool coverage** — the internal regression-suite timeout defaults to 600 seconds (maximum 900); tools without executed end-to-end fixtures report `not_measured` rather than false `fail`. Long-running modern MCP tools (`self_test`, test runners, and playtest scenarios) return a task handle immediately when their estimate exceeds the 90-second HTTP safety window; poll via `tasks/get`. Legacy clients retain the existing inline behavior.
 - **V7 work-in-progress workflow metadata** — board responses now report page-scoped counts and explicit bounded truncation metadata after lane filtering; board schema and existing node/count fields remain intact.
 - **Targeted operator directives (partial)** — direct chat accepts a recipient agent id, and targeted directives are isolated during poll/ack with persisted sent/delivered/acknowledged state. Legacy untargeted messages remain broadcasts.
 - **Facility dashboard (early preview)** — added a separate bus-backed visualization tab with explicit simulated-motion disclaimer, reduced-motion and pause controls, search, and operator directive composer. Not a completed Facility acceptance implementation.

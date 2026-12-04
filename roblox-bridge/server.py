@@ -2949,7 +2949,7 @@ def make_http_handler(state: BridgeState):
                     return
                 # A read token or Inspector must never initiate the live write/delete cycle.
                 smoke_allowed = not state.read_only and ctx.get("role") in ("write", "admin")
-                return self._send(200, run_bridge_self_test(state.mcp_client, include_studio_smoke=smoke_allowed, timeout=180))
+                return self._send(200, run_bridge_self_test(state.mcp_client, include_studio_smoke=smoke_allowed, timeout=600))
 
             if path == "/api/agent-guide":
                 if not self._require(qs, "read", allow_loopback=True):

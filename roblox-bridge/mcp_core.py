@@ -71,6 +71,15 @@ LEGACY_PROTOCOL_VERSIONS = tuple(v for v in SUPPORTED_PROTOCOL_VERSIONS if v != 
 # Beyond this many tracked tasks the oldest finished ones are pruned.
 TASK_HISTORY_LIMIT = 200
 TASK_DEFAULT_TTL_MS = 3_600_000
+# Keep these calls off an ordinary HTTP response: hosted edges commonly impose
+# ~100s limits, while the bridge work can legitimately take several minutes.
+SAFE_HTTP_CALL_WINDOW_MS = 90_000
+LONG_RUNNING_TOOL_ESTIMATES_MS = {
+    "self_test": 360_000,
+    "run_testez_suite": 180_000,
+    "run_studio_tests": 180_000,
+    "run_playtest_scenario": 120_000,
+}
 TASK_POLL_INTERVAL_MS = 1000
 
 # --- 2026-07-28 era plumbing -------------------------------------------------
@@ -2667,8 +2676,8 @@ TOOL_SPECS = [
     },
     {
         "name": "self_test",
-        "description": "Run the local test suite, syntax/toolchain checks, kit/asset integrity checks, and a Studio scratch write-read-delete smoke test when a live edit peer is available. Returns a per-tool pass/fail/call-count/timing matrix plus a human-readable summary.",
-        "inputSchema": {"type": "object", "properties": {"includeStudioSmoke": {"type": "boolean", "default": True}, "timeout": {"type": "integer", "default": 180, "minimum": 10, "maximum": 600}}},
+        "description": "Run the local test suite, syntax/toolchain checks, kit/asset integrity checks, and a Studio scratch write-read-delete smoke test when a live edit peer is available. This long-running tool automatically returns an MCP task handle; poll with tasks/get and collect the result when complete. Returns per-tool pass/fail/not_measured, call-count/timing, and a human-readable summary.",
+        "inputSchema": {"type": "object", "properties": {"includeStudioSmoke": {"type": "boolean", "default": True}, "timeout": {"type": "integer", "default": 600, "minimum": 10, "maximum": 900}}},
         "annotations": _ann("Run Bridge Self Test", read_only=False, destructive=False, idempotent=True),
     },
     {
@@ -4295,7 +4304,7 @@ SELF_TEST_DELEGATE_SUITES = {
 }
 
 
-def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 180) -> dict:
+def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 600) -> dict:
     """Run isolated full regression suite plus a tightly-scoped optional Studio smoke test."""
     import sys
     test_file = Path(__file__).resolve().parent / "test_bridge_mcp.py"
@@ -4303,13 +4312,21 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
     try:
         child_env = os.environ.copy()
         child_env["ARENA_SELF_TEST_CHILD"] = "1"
-        proc = subprocess.run([sys.executable, "-B", str(test_file)], cwd=str(test_file.parent), env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=max(10, min(int(timeout), 600)))
+        proc = subprocess.run([sys.executable, "-B", str(test_file)], cwd=str(test_file.parent), env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=max(10, min(int(timeout), 900)))
         suite_ok = proc.returncode == 0
         summary_line = next((ln.strip() for ln in reversed(proc.stdout.splitlines()) if "Ran " in ln or "FAILED" in ln or ln.strip() == "OK"), "no unittest summary found")
         suite = {"status": "pass" if suite_ok else "fail", "returnCode": proc.returncode, "summary": summary_line, "outputTail": proc.stdout[-12000:]}
+    except subprocess.TimeoutExpired as exc:
+        suite_ok = False
+        partial = exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", errors="replace")
+        suite = {"status": "timeout", "timeoutSeconds": max(10, min(int(timeout), 900)),
+                 "error": "local regression suite exceeded its configured timeout",
+                 "outputTail": str(partial)[-12000:]}
     except Exception as exc:
         suite_ok = False
-        suite = {"status": "fail", "error": str(exc)}
+        suite = {"status": "fail", "error": str(exc), "outputTail": ""}
     smoke = {"status": "skipped", "reason": "disabled" if not include_studio_smoke else "no_peer"}
     if include_studio_smoke:
         try:
@@ -4329,9 +4346,6 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
         except Exception as exc:
             smoke = {"status": "fail", "error": str(exc)}
 
-    tested_sources = set(re.findall(r'call_tool\("([^"]+)"', test_file.read_text(encoding="utf-8")))
-    test_text = test_file.read_text(encoding="utf-8")
-    tested_sources.update(name for name in ("open_cloud_action", "self_test") if name in test_text)
     tool_metrics = {}
     for line in (suite.get("outputTail") or "").splitlines():
         if line.startswith("ARENA_TOOL_METRICS="):
@@ -4343,11 +4357,16 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
     for spec in TOOL_SPECS:
         tool_name = spec["name"]
         metric = tool_metrics.get(tool_name, {})
-        if tool_name == "self_test" and tool_name in tested_sources:
-            metric = {"status": "pass" if suite_ok else "fail", "calls": 1, "durationSec": round(time.monotonic() - started, 4)}
-        covered = tool_name in tested_sources and metric.get("calls", 0) > 0
-        status = "pass" if suite_ok and covered and metric.get("status") == "pass" else "fail"
-        tool_matrix.append({"tool": tool_name, "status": status, "calls": metric.get("calls", 0), "durationSec": metric.get("durationSec", 0.0), "testedBy": "isolated_mock_regression_suite" if covered else "missing_or_unmeasured_end_to_end_fixture"})
+        if tool_name == "self_test":
+            metric = {"status": "pass" if suite_ok else "fail", "calls": 1,
+                      "durationSec": round(time.monotonic() - started, 4)}
+        calls = int(metric.get("calls", 0) or 0)
+        measured = calls > 0 and metric.get("status") in ("pass", "fail")
+        status = metric.get("status") if measured else "not_measured"
+        tool_matrix.append({"tool": tool_name, "status": status, "calls": calls,
+                            "durationSec": metric.get("durationSec", 0.0),
+                            "testedBy": ("isolated_mock_regression_suite" if measured else
+                                         "no_end_to_end_fixture_executed")})
     missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
 
     delegate_runs = {}
@@ -4366,7 +4385,7 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
                 delegate = subprocess.run(
                     [sys.executable, "-B", "-m", "unittest", suite_path.stem],
                     cwd=str(suite_path.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, timeout=max(30, min(int(timeout), 600)))
+                    text=True, timeout=max(30, min(int(timeout), 900)))
                 delegate_runs[suite_name] = delegate.returncode == 0
             except Exception:  # noqa: BLE001 - a broken delegate is a failed check, not a crash
                 delegate_runs[suite_name] = False
@@ -4381,9 +4400,18 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
                 # process made the call.
                 row["calls"] = 1
     missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
-    passed = suite_ok and not missing and smoke["status"] != "fail"
-    table = ["CHECK | STATUS | DETAIL", f"mock regression suite | {suite['status']} | {suite.get('summary', suite.get('error',''))}", f"Studio scratch cycle | {smoke['status']} | {smoke.get('reason', smoke.get('path', smoke.get('error','')))}", f"registered MCP tools | {'pass' if not missing else 'fail'} | {len(TOOL_SPECS)} tested; missing: {', '.join(missing) or 'none'}"]
-    return {"ok": passed, "warnings": [] if smoke["status"] == "pass" else [f"Studio smoke {smoke['status']}: {smoke.get('reason', '')}"], "durationSec": round(time.monotonic() - started, 2), "suite": suite, "studioSmoke": smoke, "toolMatrix": tool_matrix, "humanTable": chr(10).join(table)}
+    failed_tools = [row["tool"] for row in tool_matrix if row["status"] == "fail"]
+    unmeasured_tools = [row["tool"] for row in tool_matrix if row["status"] == "not_measured"]
+    passed = suite_ok and not failed_tools and smoke["status"] != "fail"
+    coverage_complete = not failed_tools and not unmeasured_tools
+    coverage_status = "pass" if coverage_complete else "incomplete" if not failed_tools else "fail"
+    table = ["CHECK | STATUS | DETAIL", f"mock regression suite | {suite['status']} | {suite.get('summary', suite.get('error',''))}", f"Studio scratch cycle | {smoke['status']} | {smoke.get('reason', smoke.get('path', smoke.get('error','')))}", f"registered MCP tools | {coverage_status} | {len(TOOL_SPECS) - len(unmeasured_tools)} measured; {len(unmeasured_tools)} not measured; failures: {', '.join(failed_tools) or 'none'}"]
+    warnings = []
+    if smoke["status"] != "pass":
+        warnings.append(f"Studio smoke {smoke['status']}: {smoke.get('reason', '')}")
+    if unmeasured_tools:
+        warnings.append(f"{len(unmeasured_tools)} registered tools were not measured by an end-to-end fixture")
+    return {"ok": passed, "coverageComplete": coverage_complete, "warnings": warnings, "durationSec": round(time.monotonic() - started, 2), "suite": suite, "studioSmoke": smoke, "toolMatrix": tool_matrix, "humanTable": chr(10).join(table)}
 
 
 def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
@@ -4403,7 +4431,7 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         return client.ops_action(args)
 
     if name == "self_test":
-        return run_bridge_self_test(client, include_studio_smoke=args.get("includeStudioSmoke", True), timeout=args.get("timeout", 180))
+        return run_bridge_self_test(client, include_studio_smoke=args.get("includeStudioSmoke", True), timeout=args.get("timeout", 600))
 
     if name == "luau_check":
         # This tool is advertised as offline/read-only. Never submit a
@@ -13091,7 +13119,7 @@ class MCPDispatcher:
         return handle
 
     def _start_task(self, name: str, args: dict, ttl_ms: int, ctx: dict = None, inline: bool = False,
-                    start: bool = True) -> dict:
+                    start: bool = True, preapproved: bool = False) -> dict:
         """Register a background execution and start the worker immediately."""
         task_id = "task-" + uuid.uuid4().hex[:20]
         now = time.time()
@@ -13113,6 +13141,7 @@ class MCPDispatcher:
             "modern": bool(ctx.get("modern")),
             "elicitation": bool(ctx.get("elicitation_capable")),
             "inline": inline,
+            "preapproved": bool(preapproved),
             "requestId": None,
             "inputRequests": None,
             "requestState": None,
@@ -13145,7 +13174,7 @@ class MCPDispatcher:
                 "logLevel": None, "_logCursor": 0,
             })
             try:
-                gate = self._gate_for_task(name, args, task, publish_waiting)
+                gate = None if task.get("preapproved") else self._gate_for_task(name, args, task, publish_waiting)
                 if gate is not None and gate.get("verdict") != "run":
                     payload = gate.get("result") or {
                         "isError": True,
@@ -13925,7 +13954,8 @@ class MCPDispatcher:
                 # out, so the task itself goes to `input_required` and `tasks/update`
                 # answers it. A retry that carries `requestState` is answered
                 # in-band and runs inline instead.
-                if isinstance(params.get("task"), dict) and not params.get("requestState"):
+                explicit_task = isinstance(params.get("task"), dict) and not params.get("requestState")
+                if explicit_task:
                     if ctx.get("modern") and not ctx.get("tasks_capable"):
                         return self._err(msg_id, -32021,
                                          "Task handles need the io.modelcontextprotocol/tasks extension "
@@ -13937,6 +13967,18 @@ class MCPDispatcher:
                 gated = self._gate_pre(tname, targs, params, ctx)
                 if gated is not None:
                     return self._ok(msg_id, gated)
+
+                estimated_ms = LONG_RUNNING_TOOL_ESTIMATES_MS.get(tname, 0)
+                if (estimated_ms > SAFE_HTTP_CALL_WINDOW_MS and ctx.get("modern")
+                        and not params.get("requestState")):
+                    # Some edge proxies terminate ordinary POST responses around
+                    # 100 seconds. Modern clients receive a task handle immediately;
+                    # even clients that omitted task capabilities can use tasks/get
+                    # from the returned handle. Legacy clients retain their inline
+                    # response contract for compatibility.
+                    task = self._start_task(tname, targs, TASK_DEFAULT_TTL_MS, ctx=ctx,
+                                            preapproved=bool(params.get("requestState")))
+                    return self._ok(msg_id, self._task_handle(task["taskId"]))
 
                 if self.auto_task_ms > 0 and ctx.get("tasks_capable"):
                     task = self._start_task(tname, targs, TASK_DEFAULT_TTL_MS, ctx=ctx, inline=True)

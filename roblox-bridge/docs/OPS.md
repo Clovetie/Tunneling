@@ -537,7 +537,7 @@ Override with `--state-dir` or `BRIDGE_STATE_DIR`.
 ## 9. Tests
 
 ```bash
-python3 -B roblox-bridge/test_bridge_mcp.py          # 258 tests, ~250 s
+python3 -B roblox-bridge/test_bridge_mcp.py          # 260 tests, ~300 s
 bash roblox-bridge/tools/check_globals.sh roblox-bridge   # undefined Luau globals
 python3 -B tools/verify_licences.py                  # kit asset licence manifest
 python3 roblox-bridge/image_pipeline.py --check      # committed asset manifest
@@ -627,6 +627,8 @@ same version, `bridge_ops.status` through `/mcp` reports `studio_connected=true`
 `get_studio_state` works through the tunnel, the optional full `self_test`, and the
 audit chain still verifies. It prints PASS/FAIL per step and exits non-zero on any
 failure, so it can gate a release.
+
+For a long modern MCP `tools/call` (including `self_test`), the bridge returns a task handle before doing the work when its estimate exceeds the 90-second HTTP window. Poll `tasks/get` using that `taskId`; collect the result after its status is terminal. Clients without task capability metadata still receive the task handle on modern protocol requests. Legacy protocol calls retain their inline contract and may still be unsuitable for an HTTP edge with a short response timeout; prefer a modern MCP session for long work.
 
 Paste the emitted JSON under **Live acceptance**:
 

@@ -2042,6 +2042,47 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertEqual(exc.code, 400)
             self.assertEqual(body["error"]["code"], -32020)
 
+    def test_long_tools_are_auto_tasked_without_waiting_for_the_http_response(self):
+        from mcp_core import MCPDispatcher
+        dispatcher = self.state.mcp_dispatcher
+        started = threading.Event()
+        release = threading.Event()
+        def slow_tool(name, args):
+            started.set()
+            release.wait(2)
+            return {"isError": False, "structuredContent": {"ok": True}, "content": []}
+        dispatcher._invoke_tool = slow_tool
+        begin = time.monotonic()
+        _, response = self._req("/mcp", method="POST", body={"jsonrpc": "2.0", "id": 10,
+            "method": "tools/call", "params": {"name": "self_test", "arguments": {"includeStudioSmoke": False},
+            "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}}, token=self.admin_token)
+        elapsed = time.monotonic() - begin
+        self.assertLess(elapsed, 0.5, "self_test must return a task handle instead of holding HTTP open")
+        self.assertIn("result", response, msg=json.dumps(response))
+        handle = response["result"]
+        self.assertEqual(handle["resultType"], "task")
+        self.assertTrue(handle["taskId"].startswith("task-"))
+        print(f"AUTO_TASK_HTTP status=200 elapsed={elapsed:.3f}s taskId={handle['taskId']} poll=tasks/get")
+        self.assertTrue(started.wait(1))
+        _, polled = self._req("/mcp", method="POST", body={"jsonrpc": "2.0", "id": 11,
+            "method": "tasks/get", "params": {"taskId": handle["taskId"]}}, token=self.admin_token)
+        self.assertIn(polled["result"]["status"], ("working", "completed"))
+        release.set()
+
+    def test_self_test_marks_unexecuted_fixtures_not_measured(self):
+        from mcp_core import run_bridge_self_test
+        output = ('ARENA_TOOL_METRICS={"diagnose_connection":{"calls":1,"durationSec":0.01,"status":"pass"},"generate_mesh":{"calls":1,"durationSec":0.02,"status":"pass"}}\n'
+                  'Ran 1 test\nFAILED')
+        fake = mock.Mock(returncode=1, stdout=output)
+        with mock.patch("subprocess.run", return_value=fake):
+            result = run_bridge_self_test(self.state.mcp_client, include_studio_smoke=False, timeout=600)
+        by_name = {row["tool"]: row for row in result["toolMatrix"]}
+        self.assertEqual(by_name["diagnose_connection"]["status"], "pass")
+        self.assertEqual(by_name["generate_mesh"]["status"], "pass")
+        self.assertEqual(by_name["capture_viewport"]["status"], "not_measured")
+        self.assertEqual(by_name["capture_viewport"]["testedBy"], "no_end_to_end_fixture_executed")
+        self.assertNotIn("capture_viewport", [row["tool"] for row in result["toolMatrix"] if row["status"] == "fail"])
+
     def test_mcp_tasks_lifecycle(self):
         from mcp_core import MCPDispatcher
         dispatcher = MCPDispatcher(self.state.mcp_client)
@@ -2654,7 +2695,9 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
                 self_test_api = json.loads(self_test_resp.read().decode("utf-8"))
             self.assertTrue(self_test_api["ok"], msg=self_test_api["humanTable"])
             self.assertEqual(len(self_test_api["toolMatrix"]), len(TOOL_SPECS))
-            self.assertTrue(all("durationSec" in row and row["calls"] > 0 for row in self_test_api["toolMatrix"]))
+            self.assertTrue(all("durationSec" in row for row in self_test_api["toolMatrix"]))
+            self.assertTrue(all(row["calls"] > 0 for row in self_test_api["toolMatrix"] if row["status"] in ("pass", "fail")))
+            self.assertTrue(all(row["status"] in ("pass", "fail", "not_measured") for row in self_test_api["toolMatrix"]))
 
         # v6.1.0 (P0-S2): a credential in a query string is refused everywhere
         # except the SSE stream, so `?token=` on /mcp no longer authenticates —
@@ -3345,10 +3388,12 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         finally:
             record_tool_metric("open_cloud_action", time.monotonic() - cloud_started, cloud_passed)
         if not nested_suite_reason():
-            self_test = self.call_tool("self_test", {"includeStudioSmoke": False, "timeout": 120})
+            self_test = self.call_tool("self_test", {"includeStudioSmoke": False, "timeout": 600})
             self.assertTrue(self_test["ok"], msg=json.dumps(self_test.get("suite"), indent=2))
             self.assertEqual(len(self_test["toolMatrix"]), len(TOOL_SPECS))
             self.assertTrue(all(row["status"] == "pass" for row in self_test["toolMatrix"]))
+            self.assertTrue(self_test["coverageComplete"])
+            print("SELF_TEST_VERIFICATION", self_test["humanTable"])
 
         biome = self.call_tool("build_biome", {"preset": "tundra", "center": [0, 0, 0], "size": [24, 24], "tileSize": 12, "seed": 7, "decorationDensity": 0})
         self.assertEqual(biome["tiles"], 4)
