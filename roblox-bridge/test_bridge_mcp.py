@@ -860,6 +860,156 @@ class TestServerDmJobHardening(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestWorkflowLeaseContention(unittest.TestCase):
+    """Lease races at the exact expiry boundary, lapsed-owner renew/release,
+    collaborator subtask arbitration, and the heartbeat vs lease-expiry split.
+
+    All deterministic: bus_core._now is scripted instead of sleeping, so the
+    inclusive `expiresAt <= now` and `>= offline_seconds` boundaries are pinned
+    exactly rather than approximately.
+    """
+
+    def setUp(self):
+        import bus_core
+        self.bus_core = bus_core
+        self.clock = {"t": 1_000_000.0}
+        self._orig_now = bus_core._now
+        bus_core._now = lambda: self.clock["t"]
+        self.tmp = tempfile.mkdtemp(prefix="arena-lease-")
+        self.bus = AgentBus(path=os.path.join(self.tmp, "bus.json"))
+
+    def tearDown(self):
+        self.bus_core._now = self._orig_now
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _advance(self, seconds: float) -> None:
+        self.clock["t"] += seconds
+
+    def _agent(self, name: str) -> dict:
+        return self.bus.handle({"action": "register", "name": name, "role": "builder"})
+
+    def _task(self, owner_id: str, title: str = "task", subtasks=None) -> dict:
+        payload = {"action": "task_create", "title": title, "createdBy": owner_id}
+        if subtasks:
+            payload["subtasks"] = subtasks
+        return self.bus.handle(payload)
+
+    def test_claim_refused_one_tick_before_expiry_allowed_exactly_at_expiry(self):
+        a, b = self._agent("Alice"), self._agent("Bob")
+        task = self._task(a["id"])
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 600})
+        expires = self.bus.tasks[task["id"]]["lease"]["expiresAt"]
+        # One tick before the boundary the lease is still exclusive.
+        self.clock["t"] = expires - 0.001
+        with self.assertRaises(ValueError) as ctx:
+            self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": b["id"]})
+        self.assertIn("already claimed by", str(ctx.exception))
+        # At exactly expiresAt (inclusive <=) the lapse is applied first, then Bob wins.
+        self.clock["t"] = expires
+        taken = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": b["id"], "leaseSeconds": 600})
+        self.assertEqual(taken["assignee"], b["id"])
+        self.assertEqual(taken["lease"]["owner"], b["id"])
+        self.assertEqual(taken["leaseExpiries"], 1)
+        self.assertEqual(taken["lease"]["expiresAt"], expires + 600)
+        lapses = [e for e in self.bus.events if e["kind"] == "task.lease_expired"]
+        self.assertEqual(len(lapses), 1)
+        self.assertEqual(lapses[0]["data"]["previousAssignee"], a["id"])
+
+    def test_lapsed_owner_cannot_renew_or_release_but_can_reclaim(self):
+        a, b = self._agent("Alice"), self._agent("Bob")
+        task = self._task(a["id"])
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 600})
+        self._advance(601)
+        with self.assertRaises(ValueError) as renew_ctx:
+            self.bus.handle({"action": "task_renew", "taskId": task["id"], "agentId": a["id"]})
+        self.assertIn("Only a current task or participant lease owner", str(renew_ctx.exception))
+        with self.assertRaises(ValueError) as rel_ctx:
+            self.bus.handle({"action": "task_release", "taskId": task["id"], "agentId": a["id"]})
+        self.assertIn("Only the current unexpired lease owner", str(rel_ctx.exception))
+        # The lease really lapsed: Alice may simply claim again.
+        back = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 600})
+        self.assertEqual(back["assignee"], a["id"])
+        self.assertEqual(back["leaseExpiries"], 1)
+        # One more lap and the next waiter takes over.
+        self._advance(601)
+        taken = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": b["id"]})
+        self.assertEqual(taken["assignee"], b["id"])
+        self.assertEqual(taken["leaseExpiries"], 2)
+
+    def test_collaborators_get_distinct_subtasks_and_cannot_steal_active_one(self):
+        a, b, c, d, e = (self._agent(n) for n in ("Alice", "Bob", "Cara", "Dan", "Eve"))
+        task = self._task(a["id"], subtasks=["s1", "s2", "s3"])
+        sub_ids = [s["id"] for s in task["subtasks"]]
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 600})
+        second = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": b["id"], "leaseSeconds": 1200})
+        self.assertEqual(second["assignees"], [a["id"], b["id"]])
+        self.assertEqual(second["participants"][b["id"]]["activeSubtaskId"], sub_ids[1])
+        # A fresh collaborator cannot request a subtask another lease holds.
+        with self.assertRaises(ValueError) as steal:
+            self.bus.claim_task(task["id"], c["id"], 1200, sub_ids[0])
+        self.assertIn("unavailable or already assigned", str(steal.exception))
+        # ...but she may claim without one and gets the first free subtask.
+        third = self.bus.claim_task(task["id"], c["id"], 1200)
+        self.assertEqual(third["participants"][c["id"]]["activeSubtaskId"], sub_ids[2])
+        # A fourth waiter finds every subtask leased.
+        with self.assertRaises(ValueError) as full:
+            self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": d["id"]})
+        self.assertIn("unavailable or already assigned", str(full.exception))
+        # Alice's lapsed lease frees her subtask back into the pool (Bob and
+        # Cara, on longer leases, keep theirs). Expiry is lazy: it is applied
+        # by the next mutating call, so force it here before reading state.
+        self._advance(601)
+        self.bus._expire_leases_unlocked()
+        row = self.bus.tasks[task["id"]]
+        self.assertEqual(row["subtasks"][0]["status"], "todo")
+        self.assertIsNone(row["subtasks"][0]["assignee"])
+        taken = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": e["id"], "leaseSeconds": 1200})
+        self.assertEqual(taken["participants"][e["id"]]["activeSubtaskId"], sub_ids[0])
+        self.assertEqual(taken["subtasks"][0]["assignee"], e["id"])
+
+    def test_sweep_releases_exactly_at_offline_threshold_not_before(self):
+        a = self._agent("Alice")
+        task = self._task(a["id"])
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 3600})
+        t0 = self.clock["t"]
+        # 899.5 s of silence is below the threshold: the task is kept.
+        self.clock["t"] = t0 + 899.5
+        kept = self.bus.sweep_stale(offline_seconds=900.0, now=self.clock["t"])
+        self.assertEqual(kept["tasksReaped"], 0)
+        self.assertEqual(self.bus.tasks[task["id"]]["status"], "in_progress")
+        # Exactly 900 s of silence (inclusive >=) is stale: back to the queue.
+        self.clock["t"] = t0 + 900.0
+        swept = self.bus.sweep_stale(offline_seconds=900.0, now=self.clock["t"])
+        self.assertEqual(swept["tasksReaped"], 1)
+        self.assertEqual(swept["released"][0]["taskId"], task["id"])
+        self.assertEqual(swept["released"][0]["previousAssignee"], a["id"])
+        self.assertTrue(swept["alerted"])
+        row = self.bus.tasks[task["id"]]
+        self.assertEqual(row["status"], "todo")
+        self.assertIsNone(row["lease"])
+        self.assertEqual(row["leaseExpiries"], 1)
+        self.assertTrue(any(h["action"] == "reaped" for h in row["history"]))
+
+    def test_heartbeat_blocks_sweep_but_not_lease_expiry(self):
+        a = self._agent("Alice")
+        task = self._task(a["id"])
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 60})
+        t0 = self.clock["t"]
+        self.clock["t"] = t0 + 30
+        self.bus.handle({"action": "heartbeat", "agentId": a["id"]})
+        # 31 s after the heartbeat the agent is nowhere near the sweep
+        # threshold, but its 60 s lease has already lapsed: the time-based
+        # expiry path releases the task even though the agent is live.
+        self.clock["t"] = t0 + 61
+        result = self.bus.sweep_stale(offline_seconds=900.0, now=self.clock["t"])
+        self.assertEqual(result["tasksReaped"], 0)
+        self.assertEqual(result["agents"], [])
+        row = self.bus.tasks[task["id"]]
+        self.assertEqual(row["status"], "todo")
+        self.assertIsNone(row["lease"])
+        self.assertEqual(row["leaseExpiries"], 1)
+
+
 class TestLuauOfflineSafety(unittest.TestCase):
     def test_unavailable_toolchain_does_not_dispatch_to_studio(self):
         from mcp_core import MCPDispatcher
