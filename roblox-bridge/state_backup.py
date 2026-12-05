@@ -162,7 +162,7 @@ def restore_backup(backup_path, state_path, *, dry_run=True, rollback_path=None)
             "credentialsRestored": False,
         }
     payload = dict(doc["state"])
-    payload["version"] = "6.5.0"
+    payload["version"] = "7.0.0"
     payload["saved"] = time.time()
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_BYTES:

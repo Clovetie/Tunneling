@@ -1,6 +1,18 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
-> **v6.5 note (2026-11-29):** the bridge is now `6.5.0`, and so is the `ArenaBridge.lua`
+> **v7 note (2026-12-05):** the bridge is now `7.0.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. Server-DM execution is hardened and **live-verified**: the V7 release
+> gate (`jobs/live_acceptance.py --v7-gate`, checklist B1–B7) passed 8/8 twice against
+> a real Studio play session over a Cloudflare tunnel — including 5× 10-second server
+> probes with zero `no_peer` races — and the failure surface is truthful and
+> audit-correlated (`no_peer` / `peer_busy` / `probe_timeout` with job and `auditSeq`
+> identifiers), proven by a mid-probe Studio-stop drill. Bundled Luau binaries are the
+> SHA-256-stamped official 0.748 release.
+> Current surface: **110 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
+> **v6.5 note (2026-11-29):** the bridge was `6.5.0` then, and so was the `ArenaBridge.lua`
 > Studio plugin. New: the **Workflow Canvas** (dashboard tab 9) draws every agent and task the
 > bus knows about — lanes, assignment and dependency edges, drag-to-place cards — and lets the
 > operator **push** work onto an agent and **pull** a finished result back for review, over

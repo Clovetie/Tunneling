@@ -72,7 +72,7 @@ from telemetry import Telemetry
 from tunnel_manager import TunnelManager
 import webtools
 
-VERSION = "6.5.0"
+VERSION = "7.0.0"
 PEER_ONLINE_WINDOW = 5.0  # play DataModel peers are transient; do not route work to stale peers
 DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB ceiling for .rbxlx / batch image uploads
 HERE = Path(__file__).resolve().parent

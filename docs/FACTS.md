@@ -12,9 +12,9 @@ plugin against a 6.1.0 one, and 20 prefabs against 36.
 
 | Fact | Value | Source |
 |---|---|---|
-| `bridgeVersion` | 6.5.0 | `server.py` VERSION |
-| `pluginVersion` | 6.5.0 | `ArenaBridge.lua` PLUGIN_VERSION |
-| `versionStamps` | ArenaBridge.lua 6.5.0, auth_core.py 6.5.0, bus_core.py 6.5.0, confirm_gate.py 6.5.0, mcp_core.py 6.5.0, mock_studio.py 6.5.0, server.py 6.5.0, telemetry.py 6.5.0, tunnel_manager.py 6.5.0 | every version literal in the release |
+| `bridgeVersion` | 7.0.0 | `server.py` VERSION |
+| `pluginVersion` | 7.0.0 | `ArenaBridge.lua` PLUGIN_VERSION |
+| `versionStamps` | ArenaBridge.lua 7.0.0, auth_core.py 7.0.0, bus_core.py 7.0.0, confirm_gate.py 7.0.0, mcp_core.py 7.0.0, mock_studio.py 7.0.0, server.py 7.0.0, telemetry.py 7.0.0, tunnel_manager.py 7.0.0 | every version literal in the release |
 | `tools` | 110 | `len(mcp_core.TOOL_SPECS)` |
 | `resources` | 14 | `len(mcp_core.RESOURCES)` |
 | `resourceTemplates` | 3 | `len(mcp_core.RESOURCE_TEMPLATES)` |

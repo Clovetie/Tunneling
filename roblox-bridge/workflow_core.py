@@ -31,7 +31,7 @@ import re
 import time
 
 SCHEMA = "arena-workflow/1"
-WORKFLOW_VERSION = "6.5.0"
+WORKFLOW_VERSION = "7.0.0"
 
 #: Actions that only read. Everything else needs a write-scoped credential.
 READ_ACTIONS = frozenset({"board", "snapshot", "scorecard", "brief", "templates", "package_export"})

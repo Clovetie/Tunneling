@@ -1,6 +1,6 @@
-# Arena ↔ Roblox Studio MCP Bridge, Open-Source Kit & Tunnel Platform (`v6.5.0`)
+# Arena ↔ Roblox Studio MCP Bridge, Open-Source Kit & Tunnel Platform (`v7.0.0`)
 
-A zero-dependency **Model Context Protocol (MCP) Server** (`stdio` + `Streamable HTTP`), multi-DataModel **Roblox Studio Plugin** (`ArenaBridge.lua` `v6.5.0` with in-Studio `DockWidgetPluginGui` dashboard & bulletproof playtest closing), supervised **Cloudflare / ngrok Tunnel Manager**, **Multi-Agent Coordination Bus**, **4,320-Asset Commercial-Safe Roblox Kit**, and **Luau Static Analysis Suite**.
+A zero-dependency **Model Context Protocol (MCP) Server** (`stdio` + `Streamable HTTP`), multi-DataModel **Roblox Studio Plugin** (`ArenaBridge.lua` `v7.0.0` with in-Studio `DockWidgetPluginGui` dashboard & bulletproof playtest closing), supervised **Cloudflare / ngrok Tunnel Manager**, **Multi-Agent Coordination Bus**, **4,320-Asset Commercial-Safe Roblox Kit**, and **Luau Static Analysis Suite**.
 
 ---
 
@@ -14,9 +14,9 @@ python3 setup.py --write-mcp
 ```
 
 - Mints (or recovers from an already-installed `ArenaBridge.lua`) your shared secret in `roblox-bridge/bridge.token` (`0600`).
-- Installs `ArenaBridge.lua` (`v6.5.0`) into your OS Roblox Studio `Plugins` directory (or download it pre-configured from `GET /api/plugin/download`).
+- Installs `ArenaBridge.lua` (`v7.0.0`) into your OS Roblox Studio `Plugins` directory (or download it pre-configured from `GET /api/plugin/download`).
 - Writes `.mcp.json` (`--mcp-transport stdio` by default, or `--mcp-transport http` for Streamable HTTP).
-- Starts `server.py` (`v6.5.0`) on `http://127.0.0.1:8077` serving the Web Control Center, REST API, and Streamable HTTP MCP (`POST /mcp`).
+- Starts `server.py` (`v7.0.0`) on `http://127.0.0.1:8077` serving the Web Control Center, REST API, and Streamable HTTP MCP (`POST /mcp`).
 
 ### 2. Expose Over a Supervised Public Tunnel (Optional)
 
@@ -44,12 +44,12 @@ Both are documented in [`roblox-bridge/docs/SANDBOX.md`](roblox-bridge/docs/SAND
 
 ---
 
-## Key Capabilities (`v6.5.0`)
+## Key Capabilities (`v7.0.0`)
 
 | Area | Highlights |
 |---|---|
 | **Dual-Era MCP (`2026-07-28`, `2025-06-18`, `2025-03-26`, `2024-11-05`)** | Stateless Streamable HTTP (`POST /mcp`) + `stdio` (`mcp_server.py`); `server/discover`, SEP-2243 Base64 `=?base64?...?=` header codec & `-32020` validation, `completion/complete` (`completions` capability), cursor pagination on list methods, `resource_link` content blocks, `tasks/*`, `subscriptions/listen` SSE with Cloudflare-safe `: connected` / `: keepalive` flushes, and MRTR human-in-the-loop confirmations (`--require-confirm`). |
-| **Studio Plugin v6 (`ArenaBridge.lua` `v6.5.0`) & Playtest Lifecycle** | Built-in Roblox Studio `DockWidgetPluginGui` Dashboard (`ArenaBridgeDashboardV6`) + `Arena v6 UI` toolbar toggle; bulletproof playtest closing (`StudioTestService:EndTest` + `LeaveTest` fallback, idempotent already-stopped handling, automatic `__ArenaTestRunner_*` cleanup, dual `edit`+`server` stop routing, and `/api/poll?goodbye=1` instant ghost-peer eviction); `plugin_info` telemetry; and Control Center Tab 8 (`Studio Plugin & Playtest v6`). |
+| **Studio Plugin v6 (`ArenaBridge.lua` `v7.0.0`) & Playtest Lifecycle** | Built-in Roblox Studio `DockWidgetPluginGui` Dashboard (`ArenaBridgeDashboardV6`) + `Arena v6 UI` toolbar toggle; bulletproof playtest closing (`StudioTestService:EndTest` + `LeaveTest` fallback, idempotent already-stopped handling, automatic `__ArenaTestRunner_*` cleanup, dual `edit`+`server` stop routing, and `/api/poll?goodbye=1` instant ghost-peer eviction); `plugin_info` telemetry; and Control Center Tab 8 (`Studio Plugin & Playtest v6`). |
 | **Zero-Auth `.well-known` Discovery** | SEP-1649 MCP Server Cards at `GET /.well-known/mcp/server-card.json` & `/.well-known/mcp.json` (plus `mcp://server-card.json`), and RFC 9728 OAuth 2.0 Protected Resource Metadata at `GET /.well-known/oauth-protected-resource/mcp` with `WWW-Authenticate` challenges on `401`/`403`. |
 | **HTTP & Tunnel Hardening** | Browser `Origin` validation (DNS-rebinding protection), bounded `Content-Length` enforcement (`BRIDGE_MAX_BODY_BYTES`), `X-Content-Type-Options: nosniff`, Cloudflare QUIC → `http2` automatic fallback (`--tunnel-protocol auto\|http2\|quic`), strict `/api/health` JSON probe (`tunnel_probe`) with immediate probe-on-connect and a rolling p50/p95 latency window, persisted URL-rotation history (`urlHistory`, `bridge_ops` `tunnel_history`), ±25% decorrelated reconnect backoff, named-token log redaction, and non-leaking `lastKnownUrl` state. |
 | **110 Roblox Studio Tools, 14 Resources, 16 Prompts** | Multi-DataModel (`edit`, `server`, `client`) script sync & surgical `multi_edit`, Z-buffered 3D software viewport + HUD rasterizer (`capture_viewport`, `render_offline`), 3D physics/scene auditor (`audit_3d_scene`), multi-device UI linter (`audit_ui_layout`), VirtualInput/DeviceSimulator/`StudioTestService` playtesting, plugin & playtest lifecycle controller (`manage_plugin_and_playtest`), RemoteEvent security auditor (`audit_network_security`), 3D camera cutscene builder (`build_cutscene_sequence`), responsive UI theme pack generator (`generate_ui_theme_pack`), procedural 3D dungeon layout generator (`generate_dungeon_layout`), deterministic prop mesh generator (`generate_mesh`: rock/crystal/tree/crate/arch… → OBJ + preview + real MeshParts via EditableMesh), image-to-mesh reconstructor with an optional skinned humanoid rig (`image_to_mesh`: silhouette → closed mesh → bones/weights → MeshPart + Bone instances), 1-click gameplay mechanic builder (`build_gameplay_mechanic`), atmosphere/weather post-FX configurator (`configure_atmosphere_fx`), procedural 16-bit PCM WAV synthesizer (`synthesize_sound_effect`), `.rbxmx`/`.rbxlx` pipelines, Open Cloud actions, and the v6 kit auditors (`audit_kit_integrity`, `audit_asset_references`, `run_testez_suite`). |
