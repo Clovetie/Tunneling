@@ -344,6 +344,12 @@ async function runSelfTest(){
   toast(result.ok ? 'Self-test passed.' : 'Self-test reported failures or skipped Studio checks.');
 }
 
+function openChat(){
+  // The Agent Chat is its own document (servers rail, channels, presence), not
+  // an iframe: the chat page sets `frame-ancestors 'none'` like the dashboard.
+  window.open('/chat', '_blank', 'noopener');
+}
+
 function showTab(name, btn){
   const pane = document.getElementById('tab-' + name);
   if(!pane) return toast('No tab named "' + name + '".');

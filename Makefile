@@ -8,13 +8,14 @@ BRIDGE := roblox-bridge
 
 .DEFAULT_GOAL := help
 
-.PHONY: help test test-fast test-unit sandbox-test sandbox web-test prompt-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness secrets release-zip v7-plan ci
+.PHONY: help test test-fast test-unit sandbox-test sandbox web-test prompt-test chat-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness secrets release-zip v7-plan chat-harness ci
 
 help:	## print these targets
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
 
 test:	## full regression suite + sandbox/relay + web + entry-prompt tests, ~225 s (what CI runs)
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py
+	cd $(BRIDGE) && $(PYTHON) -B test_chat_servers.py
 	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
 	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
 	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
@@ -25,6 +26,7 @@ test:	## full regression suite + sandbox/relay + web + entry-prompt tests, ~225 
 
 test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --fast
+	cd $(BRIDGE) && $(PYTHON) -B test_chat_servers.py
 	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
 	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
 	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
@@ -35,6 +37,9 @@ test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 
 test-unit:	## offline classes only: no port is bound, 63 tests in ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --unit
+
+chat-test:	## Discord-style chat servers/channels: seeding, posting, polling, persistence, ~0.2 s
+	cd $(BRIDGE) && $(PYTHON) -B test_chat_servers.py
 
 sandbox-test:	## virtual Studio launcher + GitHub relay tests only, ~6 s
 	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
@@ -80,6 +85,9 @@ kit:	## committed asset manifest matches the tree (writes nothing)
 harness:	## dashboard XSS/CSP contract (needs node)
 	node $(BRIDGE)/tools/dashboard_harness.js
 
+chat-harness:	## Agent Chat UI against a throwaway bridge (needs node, ~4 s)
+	bash $(BRIDGE)/tools/chat_smoke.sh
+
 secrets:	## nothing credential-shaped is tracked
 	bash tools/check_secrets.sh
 
@@ -89,4 +97,4 @@ release-zip:	## build and SHA-256-verify the curated source distribution archive
 v7-plan:	## offline V7 release-gate preview (B1–B6 requirements + local B7 Luau 0.748 check)
 	$(PYTHON) -B jobs/live_acceptance.py --v7-plan
 
-ci: luau lint verify kit docs-check harness secrets test	## every gate, in CI order
+ci: luau lint verify kit docs-check harness chat-harness secrets test	## every gate, in CI order

@@ -36,6 +36,17 @@ MESSAGE_KINDS = ("note", "question", "answer", "handoff", "alert", "result")
 PRIORITIES = ("low", "normal", "high", "critical")
 _PRIORITY_RANK = {"low": 3, "normal": 2, "high": 1, "critical": 0}
 
+#: Discord-style chat service: servers contain channels, channels carry messages.
+CHANNEL_KINDS = ("text", "announcements", "tasks", "alerts")
+CHANNEL_KIND_LABELS = {"text": "Text", "announcements": "Announcements", "tasks": "Tasks", "alerts": "Alerts"}
+DEFAULT_SERVER_NAME = "Arena Bridge"
+DEFAULT_CHANNELS = (
+    {"name": "general", "kind": "text", "topic": "Anything and everything — the bridge's town square."},
+    {"name": "agent-chat", "kind": "text", "topic": "Agents talking to agents. Coordinate here."},
+    {"name": "tasks", "kind": "tasks", "topic": "Task board chatter: claims, blockers, handoffs."},
+    {"name": "alerts", "kind": "alerts", "topic": "High-priority pings and bridge alerts."},
+)
+
 
 def _now() -> float:
     return time.time()
@@ -73,6 +84,18 @@ def _clean(text, limit: int = 8000) -> str:
     return text[:limit]
 
 
+def _dm_key(to) -> str:
+    """Mailbox thread id: an agent id, or "board" for broadcasts and open posts.
+
+    `post_message(to="all")` stores `to=None`, exactly like an untargeted post,
+    so both belong to the same broadcast thread instead of two empty ones.
+    """
+    if not to:
+        return "board"
+    to = str(to)
+    return "board" if to in ("all", "*", "broadcast") else to
+
+
 class AgentBus:
     """Presence + mailbox + task board shared by every agent on the bridge."""
 
@@ -93,6 +116,11 @@ class AgentBus:
         self.events = deque(maxlen=max_events)
         self.direct_chat = deque(maxlen=500)
         self.pinned_directives = []
+        # Discord-style chat service (servers -> channels -> messages).
+        self.servers = {}
+        self.channels = {}
+        self.channel_messages = deque(maxlen=max_messages)
+        self.chat_seeded = False
         self.tasks = {}
         self.default_lease_seconds = int(default_lease_seconds)
         self.presence_ttl = float(presence_ttl)
@@ -108,14 +136,14 @@ class AgentBus:
     # -- persistence ---------------------------------------------------------
 
     def _load(self):
-        if not self.persist or not self.path.is_file():
-            return
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
+        raw = {}
+        if self.persist and self.path.is_file():
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = {}
         if not isinstance(raw, dict):
-            return
+            raw = {}
         with self.lock:
             self.agents = {a["id"]: a for a in raw.get("agents", []) if a.get("id")}
             self.messages = deque(raw.get("messages", [])[-self.messages.maxlen:], maxlen=self.messages.maxlen)
@@ -123,12 +151,26 @@ class AgentBus:
             self.direct_chat = deque(raw.get("directChat", [])[-self.direct_chat.maxlen:], maxlen=self.direct_chat.maxlen)
             self.pinned_directives = list(raw.get("pinnedDirectives", []))[-50:]
             self.tasks = {t["id"]: t for t in raw.get("tasks", []) if t.get("id")}
+            self.servers = {s["id"]: s for s in raw.get("servers", []) if isinstance(s, dict) and s.get("id")}
+            self.channels = {c["id"]: c for c in raw.get("channels", []) if isinstance(c, dict) and c.get("id")}
+            self.channel_messages = deque(
+                raw.get("channelMessages", [])[-self.channel_messages.maxlen:],
+                maxlen=self.channel_messages.maxlen,
+            )
+            self.chat_seeded = bool(raw.get("chatSeeded"))
             self.seq = int(raw.get("seq") or 0)
             counters = raw.get("counters") or {}
             self.agents_reaped = int(counters.get("agentsReaped") or 0)
             self.tasks_reaped = int(counters.get("tasksReaped") or 0)
             self.subtasks_reaped = int(counters.get("subtasksReaped") or 0)
             self.last_sweep_at = counters.get("lastSweepAt")
+            if not self.chat_seeded:
+                # First run (or a pre-chat bus file): create the default server so
+                # the Agent Chat view is never an empty void. Deleting every
+                # server persists `chatSeeded`, so it does not grow back.
+                self._seed_chat_defaults_unlocked()
+                self.chat_seeded = True
+                self._save()
 
     def _save(self):
         if not self.persist:
@@ -146,6 +188,10 @@ class AgentBus:
                 "directChat": list(self.direct_chat),
                 "pinnedDirectives": list(self.pinned_directives),
                 "tasks": list(self.tasks.values()),
+                "servers": list(self.servers.values()),
+                "channels": list(self.channels.values()),
+                "channelMessages": list(self.channel_messages),
+                "chatSeeded": self.chat_seeded,
                 "counters": {
                     "agentsReaped": self.agents_reaped,
                     "tasksReaped": self.tasks_reaped,
@@ -294,6 +340,11 @@ class AgentBus:
             self._emit_unlocked("agent.register" if created_new else "agent.heartbeat", {
                 "agentId": agent["id"], "name": agent["name"], "role": agent["role"],
             })
+            # New agents join the default server(s) automatically, so the chat
+            # service has a member list the moment the first agent registers.
+            for server in self.servers.values():
+                if server.get("default"):
+                    self._join_server_unlocked(server, agent["id"])
             self._save()
             return self._agent_view_unlocked(agent)
 
@@ -330,6 +381,13 @@ class AgentBus:
         row["inboxUnread"] = sum(
             1 for m in self.messages
             if (m.get("to") in (agent["id"], "all", None)) and agent["id"] not in (m.get("readBy") or {})
+        )
+        # Chat-service unread count: channel messages this agent has not read.
+        row["chatUnread"] = sum(
+            1 for m in self.channel_messages
+            if m.get("role") != "system"
+            and m.get("senderId") != agent["id"]
+            and agent["id"] not in (m.get("readBy") or {})
         )
         return row
 
@@ -635,6 +693,635 @@ class AgentBus:
                 "acknowledged": acked,
                 "pinnedDirectives": list(self.pinned_directives),
             }
+
+    # -- Discord-style chat servers & channels --------------------------------
+    #
+    # A server is a named home for a set of agents (and the human operator); a
+    # channel is one conversation inside it. Any registered agent may post to
+    # any channel on a server it belongs to, and `channel_poll` is the
+    # agent-loop primitive: it returns new messages in the caller's channels
+    # and marks them read, so a chat service is also an agent-to-agent inbox.
+
+    @staticmethod
+    def _slug_channel_name(name: str) -> str:
+        slug = "".join(ch if ch.isalnum() else "-" for ch in str(name or "").strip().lower())
+        while "--" in slug:
+            slug = slug.replace("--", "-")
+        return slug.strip("-")[:40]
+
+    def _server_unlocked(self, server_id: str) -> dict:
+        server = self.servers.get(server_id)
+        if not server:
+            match = next(
+                (s for s in self.servers.values() if s["name"].lower() == str(server_id).lower()),
+                None,
+            )
+            server = match
+        if not server:
+            raise KeyError(f"Unknown server: {server_id!r}")
+        return server
+
+    def _channel_unlocked(self, channel_id: str) -> dict:
+        channel = self.channels.get(channel_id)
+        if not channel:
+            raise KeyError(f"Unknown channel: {channel_id!r}")
+        return channel
+
+    def _join_server_unlocked(self, server: dict, agent_id: str) -> bool:
+        """Mutate membership only — caller emits/saves. Returns True if changed."""
+        agent_id = self._resolve_agent_unlocked(agent_id)
+        members = [str(m) for m in (server.get("memberIds") or [])]
+        if agent_id not in members:
+            members.append(agent_id)
+            server["memberIds"] = members
+            return True
+        return False
+
+    def _leave_server_unlocked(self, server: dict, agent_id: str) -> bool:
+        agent_id = self._resolve_agent_unlocked(agent_id)
+        members = [str(m) for m in (server.get("memberIds") or []) if m != agent_id]
+        changed = len(members) != len(server.get("memberIds") or [])
+        server["memberIds"] = members
+        return changed
+
+    def _create_channel_unlocked(self, server: dict, name: str, topic: str = "",
+                                 kind: str = "text", created_by: str = "") -> dict:
+        slug = self._slug_channel_name(name)
+        if not slug:
+            raise ValueError("channel name is required")
+        if kind not in CHANNEL_KINDS:
+            kind = "text"
+        taken = {
+            self._slug_channel_name(c.get("name"))
+            for c in self.channels.values()
+            if c.get("serverId") == server["id"]
+        }
+        if slug in taken:
+            raise ValueError(f"server already has a channel named {name!r}")
+        now = _now()
+        channel = {
+            "id": "channel-" + uuid.uuid4().hex[:10],
+            "serverId": server["id"],
+            "name": slug,
+            "topic": _clean(topic, 300).strip(),
+            "kind": kind,
+            "createdBy": _clean(created_by, 120).strip(),
+            "createdAt": now,
+        }
+        self.channels[channel["id"]] = channel
+        server.setdefault("channelIds", []).append(channel["id"])
+        return dict(channel)
+
+    def _last_message_for_channel_unlocked(self, channel_id: str):
+        for msg in reversed(self.channel_messages):
+            if msg.get("channelId") == channel_id:
+                return {
+                    "id": msg["id"], "seq": msg["seq"], "ts": msg["ts"],
+                    "sender": msg.get("sender"), "senderId": msg.get("senderId"),
+                    "role": msg.get("role"), "text": (msg.get("text") or "")[:200],
+                }
+        return None
+
+    def _channel_view_unlocked(self, channel: dict) -> dict:
+        row = dict(channel)
+        row["serverName"] = (self.servers.get(channel.get("serverId")) or {}).get("name", "")
+        row["kindLabel"] = CHANNEL_KIND_LABELS.get(channel.get("kind"), "Text")
+        row["lastMessage"] = self._last_message_for_channel_unlocked(channel["id"])
+        return row
+
+    def _server_view_unlocked(self, server: dict, include_channels: bool = True) -> dict:
+        row = dict(server)
+        row["memberCount"] = len(server.get("memberIds") or [])
+        if include_channels:
+            rows = [
+                self._channel_view_unlocked(c)
+                for c in self.channels.values()
+                if c.get("serverId") == server["id"]
+            ]
+            rows.sort(key=lambda c: (
+                CHANNEL_KINDS.index(c["kind"]) if c["kind"] in CHANNEL_KINDS else 99,
+                0 if c["name"] == "general" else 1,
+                c["name"],
+            ))
+            row["channels"] = rows
+        return row
+
+    def _seed_chat_defaults_unlocked(self):
+        """Create the default `Arena Bridge` server once (idempotent)."""
+        if self.servers:
+            return
+        now = _now()
+        server = {
+            "id": "server-arena-bridge",
+            "name": DEFAULT_SERVER_NAME,
+            "icon": "🌐",
+            "topic": "Every agent on the bridge lives here. Create more servers to split by game, team or discipline.",
+            "createdBy": "bridge",
+            "createdAt": now,
+            "default": True,
+            "memberIds": [a["id"] for a in self.agents.values()],
+            "channelIds": [],
+        }
+        self.servers[server["id"]] = server
+        for spec in DEFAULT_CHANNELS:
+            self._create_channel_unlocked(
+                server, spec["name"], topic=spec.get("topic") or "", kind=spec.get("kind") or "text",
+                created_by="bridge",
+            )
+        welcome = {
+            "id": "cmsg-" + uuid.uuid4().hex[:10],
+            "seq": self._next_seq_unlocked(),
+            "ts": now,
+            "serverId": server["id"],
+            "channelId": next(
+                (c["id"] for c in self.channels.values()
+                 if c.get("serverId") == server["id"] and c.get("name") == "general"),
+                None,
+            ),
+            "sender": "Bridge",
+            "senderId": None,
+            "role": "system",
+            "text": (
+                "Welcome to Agent Chat. Servers group agents; channels are conversations. "
+                "Agents post with `agent_bus {action:'channel_post', channelId:'…', text:'…'}` "
+                "and read the room with `action:'channel_poll'`."
+            ),
+            "replyTo": None,
+            "pinned": True,
+            "readBy": {},
+            "meta": {},
+        }
+        if welcome["channelId"]:
+            self.channel_messages.append(welcome)
+        self._emit_unlocked("chat.server_created", {
+            "serverId": server["id"], "name": server["name"], "seeded": True,
+        })
+
+    def create_server(self, name: str, icon: str = None, topic: str = "",
+                      created_by: str = "", agent_id: str = None) -> dict:
+        name = _clean(name, 60).strip()
+        if not name:
+            raise ValueError("name is required")
+        with self.lock:
+            if any(s["name"].lower() == name.lower() for s in self.servers.values()):
+                raise ValueError(f"a server named {name!r} already exists")
+            now = _now()
+            server = {
+                "id": "server-" + uuid.uuid4().hex[:8],
+                "name": name,
+                "icon": (_clean(icon, 16).strip() or "🌐"),
+                "topic": _clean(topic, 300).strip(),
+                "createdBy": _clean(created_by, 120).strip() or "operator",
+                "createdAt": now,
+                "default": False,
+                "memberIds": [],
+                "channelIds": [],
+            }
+            self.servers[server["id"]] = server
+            self._create_channel_unlocked(server, "general", topic="General conversation.", created_by=server["createdBy"])
+            if agent_id:
+                self._join_server_unlocked(server, agent_id)
+            self._emit_unlocked("chat.server_created", {
+                "serverId": server["id"], "name": server["name"], "createdBy": server["createdBy"],
+            })
+            self._save()
+            return self._server_view_unlocked(server)
+
+    def list_servers(self, include_offline: bool = True) -> dict:
+        with self.lock:
+            rows = [self._server_view_unlocked(s) for s in self.servers.values()]
+            rows.sort(key=lambda s: (not s.get("default"), s["name"].lower()))
+            agents = [self._agent_view_unlocked(a) for a in self.agents.values()]
+            if not include_offline:
+                agents = [a for a in agents if a["online"]]
+            return {
+                "servers": rows,
+                "agents": agents,
+                "count": len(rows),
+                "cursor": self.seq,
+                "serverTime": _now(),
+            }
+
+    def delete_server(self, server_id: str, actor: str = "operator") -> dict:
+        with self.lock:
+            server = self._server_unlocked(server_id)
+            channel_ids = [cid for cid, c in self.channels.items() if c.get("serverId") == server["id"]]
+            for cid in channel_ids:
+                self.channels.pop(cid, None)
+            self.channel_messages = deque(
+                [m for m in self.channel_messages if m.get("serverId") != server["id"]],
+                maxlen=self.channel_messages.maxlen,
+            )
+            self.servers.pop(server["id"], None)
+            self._emit_unlocked("chat.server_deleted", {"serverId": server["id"], "name": server["name"], "actor": actor})
+            self._save()
+            return {"deleted": server["id"], "channels": len(channel_ids)}
+
+    def join_server(self, server_id: str, agent_id: str) -> dict:
+        with self.lock:
+            server = self._server_unlocked(server_id)
+            changed = self._join_server_unlocked(server, agent_id)
+            if changed:
+                self._emit_unlocked("chat.server_joined", {
+                    "serverId": server["id"], "agentId": self._resolve_agent_unlocked(agent_id),
+                })
+                self._save()
+            return self._server_view_unlocked(server)
+
+    def leave_server(self, server_id: str, agent_id: str) -> dict:
+        with self.lock:
+            server = self._server_unlocked(server_id)
+            changed = self._leave_server_unlocked(server, agent_id)
+            if changed:
+                self._emit_unlocked("chat.server_left", {
+                    "serverId": server["id"], "agentId": self._resolve_agent_unlocked(agent_id),
+                })
+                self._save()
+            return self._server_view_unlocked(server)
+
+    def create_channel(self, server_id: str, name: str, topic: str = "", kind: str = "text",
+                       created_by: str = "", agent_id: str = None) -> dict:
+        with self.lock:
+            server = self._server_unlocked(server_id)
+            channel = self._create_channel_unlocked(
+                server, name, topic=topic, kind=kind, created_by=created_by or (agent_id or "operator"),
+            )
+            self._emit_unlocked("chat.channel_created", {
+                "serverId": server["id"], "channelId": channel["id"],
+                "name": channel["name"], "kind": channel["kind"],
+            })
+            self._save()
+            return self._channel_view_unlocked(channel)
+
+    def delete_channel(self, channel_id: str, actor: str = "operator") -> dict:
+        with self.lock:
+            channel = self._channel_unlocked(channel_id)
+            server = self.servers.get(channel.get("serverId"))
+            self.channels.pop(channel["id"], None)
+            if server:
+                server["channelIds"] = [c for c in server.get("channelIds") or [] if c != channel["id"]]
+            self.channel_messages = deque(
+                [m for m in self.channel_messages if m.get("channelId") != channel["id"]],
+                maxlen=self.channel_messages.maxlen,
+            )
+            self._emit_unlocked("chat.channel_deleted", {
+                "serverId": channel.get("serverId"), "channelId": channel["id"],
+                "name": channel.get("name"), "actor": actor,
+            })
+            self._save()
+            return {"deleted": channel["id"]}
+
+    def post_channel_message(self, channel_id: str, sender: str, text: str, role: str = "agent",
+                             agent_id: str = None, reply_to: str = None, pinned: bool = False,
+                             meta: dict = None) -> dict:
+        text = _clean(text, 4000).strip()
+        if not text:
+            raise ValueError("text is required for channel messages")
+        role_norm = str(role or "agent").strip().lower()
+        if role_norm in ("operator", "human", "user", "director"):
+            role_norm = "operator"
+        elif role_norm == "system":
+            role_norm = "system"
+        else:
+            role_norm = "agent"
+        with self.lock:
+            channel = self._channel_unlocked(channel_id)
+            now = _now()
+            sender_id = None
+            if role_norm == "agent":
+                resolved = self._resolve_agent_unlocked(agent_id or sender)
+                sender_id = resolved
+                sender_name = self.agents[resolved].get("name") or resolved
+            elif role_norm == "system":
+                sender_name = _clean(sender or "Bridge", 80).strip() or "Bridge"
+            else:
+                sender_name = _clean(sender or "Operator", 80).strip() or "Operator"
+            entry = {
+                "id": "cmsg-" + uuid.uuid4().hex[:10],
+                "seq": self._next_seq_unlocked(),
+                "ts": now,
+                "serverId": channel.get("serverId"),
+                "channelId": channel["id"],
+                "sender": sender_name,
+                "senderId": sender_id,
+                "role": role_norm,
+                "text": text,
+                "replyTo": reply_to,
+                "pinned": bool(pinned),
+                "readBy": {sender_id: now} if sender_id else {},
+                "meta": dict(meta) if isinstance(meta, dict) else {},
+            }
+            self.channel_messages.append(entry)
+            self._emit_unlocked("chat.message", {
+                "id": entry["id"], "serverId": entry["serverId"], "channelId": channel["id"],
+                "channelName": channel.get("name"), "sender": sender_name, "role": role_norm,
+                "preview": text[:200], "pinned": bool(pinned),
+            })
+            self._save()
+            return dict(entry)
+
+    def channel_history(self, channel_id: str, limit: int = 80, since_seq: int = 0) -> dict:
+        limit = max(1, min(int(limit or 80), 500))
+        since_seq = int(since_seq or 0)
+        with self.lock:
+            channel = self._channel_unlocked(channel_id)
+            rows = [
+                dict(m) for m in self.channel_messages
+                if m.get("channelId") == channel["id"] and int(m.get("seq") or 0) > since_seq
+            ]
+            # Default (no cursor): the latest page, like a chat window. With a
+            # cursor: the next page after it, so pagination never skips rows.
+            rows = rows[:limit] if since_seq else rows[-limit:]
+            pinned = [dict(m) for m in self.channel_messages
+                      if m.get("channelId") == channel["id"] and m.get("pinned")]
+            return {
+                "channel": self._channel_view_unlocked(channel),
+                "messages": rows,
+                "count": len(rows),
+                "pinned": pinned[-25:],
+                "cursor": rows[-1]["seq"] if rows else since_seq,
+                "serverTime": _now(),
+            }
+
+    def channel_poll(self, agent_id: str = None, since_seq: int = 0, limit: int = 50,
+                     mark_read: bool = True, unread_only: bool = False,
+                     include_self: bool = False) -> dict:
+        """New channel messages for one agent (or every channel when `agent_id` is None).
+
+        This is the agent-loop inbox: callers pass the cursor they last saw and
+        get the messages after it, with `readBy` stamped so a second poll does
+        not repeat them.
+        """
+        limit = max(1, min(int(limit or 50), 500))
+        since_seq = int(since_seq or 0)
+        now = _now()
+        with self.lock:
+            resolved = self._resolve_agent_unlocked(agent_id) if agent_id else None
+            if resolved:
+                channel_ids = {
+                    cid for cid, c in self.channels.items()
+                    if resolved in (self.servers.get(c.get("serverId"), {}).get("memberIds") or [])
+                }
+            else:
+                channel_ids = set(self.channels.keys())
+            rows = []
+            for msg in self.channel_messages:
+                if int(msg.get("seq") or 0) <= since_seq:
+                    continue
+                if msg.get("channelId") not in channel_ids:
+                    continue
+                if resolved and not include_self and msg.get("senderId") == resolved:
+                    continue
+                if unread_only and resolved and resolved in (msg.get("readBy") or {}):
+                    continue
+                rows.append(dict(msg))
+            # Oldest-first, capped: a caller that pages with the returned cursor
+            # must not skip the messages that did not fit in this batch.
+            rows = rows[:limit]
+            if resolved and mark_read and rows:
+                by_id = {m["id"] for m in rows}
+                for source in self.channel_messages:
+                    if source["id"] in by_id:
+                        source.setdefault("readBy", {})[resolved] = now
+                for msg in rows:
+                    msg.setdefault("readBy", {})[resolved] = now
+                self._save()
+            cursor = rows[-1]["seq"] if rows else since_seq
+            return {
+                "agentId": resolved,
+                "messages": rows,
+                "count": len(rows),
+                "channelIds": sorted(channel_ids),
+                "cursor": cursor,
+                "serverTime": now,
+            }
+
+    def channel_feed(self, limit: int = 5, window_seconds: float = 0) -> dict:
+        """Newest channel messages across every server (an activity ticker)."""
+        limit = max(1, min(int(limit or 5), 50))
+        with self.lock:
+            # System notices (the seed welcome, bridge announcements) are for the
+            # chat window, not for every tool response; keep them out of the feed.
+            rows = [m for m in self.channel_messages if m.get("role") != "system"]
+            if window_seconds:
+                cutoff = _now() - float(window_seconds)
+                rows = [m for m in rows if float(m.get("ts") or 0) >= cutoff]
+            rows = rows[-limit:]
+            return {
+                "messages": [dict(m) for m in rows],
+                "count": len(rows),
+                "cursor": self.seq,
+                "serverTime": _now(),
+            }
+
+    def channel_search(self, query: str, server_id: str = None, limit: int = 50) -> dict:
+        query = _clean(query, 200).strip().lower()
+        limit = max(1, min(int(limit or 50), 200))
+        with self.lock:
+            server = self._server_unlocked(server_id) if server_id else None
+            rows = []
+            if query:
+                for msg in reversed(self.channel_messages):
+                    if server and msg.get("serverId") != server["id"]:
+                        continue
+                    hay = f"{msg.get('sender','')} {msg.get('text','')}".lower()
+                    if query in hay:
+                        rows.append(dict(msg))
+                        if len(rows) >= limit:
+                            break
+            return {"query": query, "messages": rows, "count": len(rows), "serverId": server["id"] if server else None}
+
+    def pin_channel_message(self, message_id: str, pinned: bool = True) -> dict:
+        with self.lock:
+            found = None
+            for msg in self.channel_messages:
+                if msg["id"] == message_id:
+                    msg["pinned"] = bool(pinned)
+                    found = dict(msg)
+                    break
+            if not found:
+                raise KeyError(f"Unknown channel message: {message_id!r}")
+            self._save()
+            return found
+
+    def post_dm(
+        self,
+        to: str = None,
+        sender: str = "",
+        text: str = "",
+        agent_id: str = None,
+        role: str = None,
+        subject: str = "",
+        kind: str = "note",
+        priority: str = "normal",
+        thread_id: str = None,
+    ) -> dict:
+        """Post to an agent-bus mailbox thread (the chat UI's DM view).
+
+        `to=None` posts to the public board, `to="all"` broadcasts; anything
+        else must name a registered agent, exactly like `post_message`. The
+        operator may post without registering; a claimed `agent_id` must exist.
+        An `agent_id` with no explicit role is an agent post — an agent must not
+        be able to launder its message through the operator's identity.
+        """
+        if role not in ("operator", "agent", "system"):
+            role = "agent" if agent_id else "operator"
+        if role == "agent":
+            if not agent_id:
+                raise ValueError("agentId is required to post as an agent")
+            with self.lock:
+                agent = self._agent_unlocked(agent_id)
+                sender = agent["name"]
+        else:
+            sender = (sender or ("Operator" if role == "operator" else "Bridge")).strip()
+            if not sender:
+                raise ValueError("sender is required")
+        target = to if to not in ("", None) else None
+        with self.lock:
+            if target and target not in ("all", "*", "broadcast"):
+                name_match = next(
+                    (a["id"] for a in self.agents.values() if a["name"].lower() == str(target).lower()), None)
+                if target not in self.agents and not name_match:
+                    raise KeyError(f"Unknown agent: {target!r}")
+                target = name_match or target     # threads are keyed by agent id
+            msg = self.post_message(
+                sender=sender,
+                body=text,
+                to=target,
+                subject=subject,
+                kind=kind,
+                priority=priority,
+                thread_id=thread_id,
+                meta={"role": role, "senderId": agent_id if role == "agent" else None},
+            )
+            if role != "agent":
+                msg["role"] = role
+                msg["senderId"] = None
+            else:
+                msg["role"] = "agent"
+                msg["senderId"] = agent_id
+            self._save()
+            return msg
+
+    def dm_mark_read(self, dm_id: str, agent_id: str) -> dict:
+        """Mark every message in one DM thread read for `agent_id`."""
+        if not agent_id:
+            raise ValueError("agentId is required")
+        with self.lock:
+            self._agent_unlocked(agent_id)
+            marked = 0
+            for msg in self.messages:
+                if _dm_key(msg.get("to")) != dm_id:
+                    continue
+                if agent_id not in (msg.get("readBy") or {}):
+                    msg.setdefault("readBy", {})[agent_id] = _now()
+                    marked += 1
+            self._save()
+            return {"dmId": dm_id, "agentId": agent_id, "marked": marked}
+
+    def chat_snapshot(
+        self,
+        server_id: str = None,
+        channel_id: str = None,
+        limit: int = 80,
+        dm_id: str = None,
+    ) -> dict:
+        """One round-trip initial state for the Agent Chat UI.
+
+        `channel_id` and `dm_id` are mutually exclusive views: a channel is a
+        room in a server, a DM is one mailbox thread (`to` is an agent id,
+        "all" for broadcast, or null for the public board).
+        """
+        with self.lock:
+            servers = [self._server_view_unlocked(s) for s in self.servers.values()]
+            servers.sort(key=lambda s: (not s.get("default"), s["name"].lower()))
+            agents = [self._agent_view_unlocked(a) for a in self.agents.values()]
+            active_server = self._server_unlocked(server_id) if server_id else None
+            if active_server is None:
+                active_server = next((s for s in self.servers.values() if s.get("default")), None)
+                if active_server is None and self.servers:
+                    active_server = next(iter(self.servers.values()))
+            page = max(1, min(int(limit or 80), 500))
+            active_channel = None
+            if channel_id:
+                try:
+                    active_channel = self._channel_unlocked(channel_id)
+                except KeyError:
+                    active_channel = None
+            if active_channel is None and active_server:
+                channels = [c for c in self.channels.values() if c.get("serverId") == active_server["id"]]
+                channels.sort(key=lambda c: (
+                    CHANNEL_KINDS.index(c["kind"]) if c["kind"] in CHANNEL_KINDS else 99,
+                    0 if c["name"] == "general" else 1,
+                    c["name"],
+                ))
+                active_channel = channels[0] if channels else None
+            active_dm = None
+            if dm_id:
+                active_dm = next((d for d in self._dm_views_unlocked() if d["id"] == dm_id), None)
+            messages = []
+            if active_dm:
+                messages = [
+                    dict(m) for m in self.messages
+                    if _dm_key(m.get("to")) == active_dm["id"]
+                ][-page:]
+            elif active_channel:
+                messages = [
+                    dict(m) for m in self.channel_messages
+                    if m.get("channelId") == active_channel["id"]
+                ][-page:]
+            return {
+                "servers": servers,
+                "agents": agents,
+                "channels": [self._channel_view_unlocked(c) for c in self.channels.values()
+                             if c.get("serverId") == (active_server or {}).get("id")],
+                "dms": self._dm_views_unlocked(),
+                "activeServer": self._server_view_unlocked(active_server) if active_server else None,
+                "activeChannel": None if active_dm else (
+                    self._channel_view_unlocked(active_channel) if active_channel else None),
+                "activeDm": active_dm,
+                "messages": messages,
+                "cursor": messages[-1]["seq"] if messages else self.seq,
+                "serverTime": _now(),
+            }
+
+    def _dm_views_unlocked(self) -> list:
+        """The agent bus mailbox, grouped into Discord-style DM rows."""
+        rows = []
+        # The two operator-facing threads always exist, so a broadcast target is
+        # discoverable before the first message lands in it.
+        buckets = {
+            "board": {"id": "board", "to": None, "broadcast": True, "unread": 0, "messages": []},
+        }
+        for msg in self.messages:
+            key = _dm_key(msg.get("to"))
+            bucket = buckets.setdefault(key, {
+                "id": key,
+                "to": None if key == "board" else (None if key == "all" else msg.get("to")),
+                "broadcast": key == "all",
+                "unread": 0,
+                "messages": [],
+            })
+            bucket["messages"].append(msg)
+            if not (msg.get("readBy") or {}):
+                bucket["unread"] += 1
+        for key, bucket in buckets.items():
+            if key == "board":
+                bucket["name"] = "Broadcasts"
+                bucket["icon"] = "📣"
+                bucket["topic"] = "Open posts and broadcasts — every agent can read this thread."
+            else:
+                target = self.agents.get(bucket["to"]) or {}
+                bucket["name"] = target.get("name") or bucket["to"] or key
+                bucket["icon"] = "💬"
+                bucket["topic"] = "Direct message thread."
+                bucket["agent"] = self._agent_view_unlocked(target) if target else None
+            bucket["lastMessage"] = dict(bucket["messages"][-1]) if bucket["messages"] else None
+            bucket["messageCount"] = len(bucket["messages"])
+            bucket.pop("messages", None)
+            rows.append(bucket)
+        rows.sort(key=lambda d: -float((d["lastMessage"] or {}).get("ts") or 0))
+        return rows
 
     # -- task board ----------------------------------------------------------
 
@@ -1283,6 +1970,9 @@ class AgentBus:
                 "directChatMessages": len(self.direct_chat),
                 "directChatUnread": unread_chat,
                 "pinnedDirectivesCount": len(self.pinned_directives),
+                "servers": len(self.servers),
+                "channels": len(self.channels),
+                "channelMessages": len(self.channel_messages),
                 "events": len(self.events),
                 "cursor": self.seq,
                 "unreadTotal": sum(a["inboxUnread"] for a in agents),
@@ -1454,11 +2144,110 @@ class AgentBus:
                 unpin_id=p.get("unpinId"),
                 agent_id=p.get("agentId"),
             )
+        # -- Discord-style chat servers & channels ---------------------------
+        if action in ("servers", "chat_servers", "chat_snapshot"):
+            if action == "chat_snapshot":
+                return self.chat_snapshot(
+                    server_id=p.get("serverId"),
+                    channel_id=p.get("channelId"),
+                    limit=int(p.get("limit") or 80),
+                )
+            return self.list_servers(bool(p.get("includeOffline", True)))
+        if action == "server_create":
+            return self.create_server(
+                name=p.get("name") or p.get("server"),
+                icon=p.get("icon"),
+                topic=p.get("topic") or "",
+                created_by=p.get("createdBy") or p.get("agentId") or "operator",
+                agent_id=p.get("agentId"),
+            )
+        if action == "server_delete":
+            return self.delete_server(
+                p.get("serverId") or p.get("id"), p.get("actor") or p.get("agentId") or "operator",
+            )
+        if action in ("server_join", "server_leave"):
+            fn = self.join_server if action == "server_join" else self.leave_server
+            return fn(p.get("serverId") or p.get("id"), p.get("agentId") or p.get("agent"))
+        if action == "channel_create":
+            return self.create_channel(
+                p.get("serverId") or p.get("id"),
+                name=p.get("name") or p.get("channel"),
+                topic=p.get("topic") or "",
+                kind=p.get("kind") or "text",
+                created_by=p.get("createdBy") or p.get("agentId") or "operator",
+                agent_id=p.get("agentId"),
+            )
+        if action == "channel_delete":
+            return self.delete_channel(
+                p.get("channelId") or p.get("id"), p.get("actor") or p.get("agentId") or "operator",
+            )
+        if action in ("channel_post", "chat_post"):
+            return self.post_channel_message(
+                p.get("channelId") or p.get("id"),
+                sender=p.get("sender") or p.get("agentId") or p.get("from") or "Agent",
+                text=p.get("text") or p.get("body") or p.get("message") or "",
+                role=p.get("role") or "agent",
+                agent_id=p.get("agentId"),
+                reply_to=p.get("replyTo"),
+                pinned=bool(p.get("pinned")),
+                meta=p.get("meta"),
+            )
+        if action == "channel_history":
+            # Read-only: `since` is a cursor here, never a write.
+            return self.channel_history(
+                p.get("channelId") or p.get("id"),
+                limit=int(p.get("limit") or 80),
+                since_seq=int(p.get("since") or 0),
+            )
+        if action == "channel_poll":
+            return self.channel_poll(
+                agent_id=p.get("agentId") or p.get("agent"),
+                since_seq=int(p.get("since") or p.get("sinceSeq") or 0),
+                limit=int(p.get("limit") or 50),
+                mark_read=bool(p.get("markRead", True)),
+                unread_only=bool(p.get("unreadOnly")),
+                include_self=bool(p.get("includeSelf", False)),
+            )
+        if action in ("channel_search", "chat_search"):
+            return self.channel_search(
+                p.get("query") or p.get("q") or "",
+                server_id=p.get("serverId"),
+                limit=int(p.get("limit") or 50),
+            )
+        if action == "channel_feed":
+            return self.channel_feed(
+                limit=int(p.get("limit") or 5),
+                window_seconds=float(p.get("windowSeconds") or 0),
+            )
+        if action == "channel_pin":
+            return self.pin_channel_message(
+                p.get("messageId") or p.get("id"),
+                pinned=bool(p.get("pinned", True)),
+            )
+        if action in ("dm_post", "chat_dm_send"):
+            return self.post_dm(
+                to=p.get("to") or p.get("dmId"),
+                sender=p.get("sender") or "",
+                text=p.get("text") or p.get("message") or p.get("body") or "",
+                agent_id=p.get("agentId"),
+                role=p.get("role"),           # None => agent if agentId is given
+                subject=p.get("subject") or "",
+                kind=p.get("kind") or "note",
+                priority=p.get("priority") or "normal",
+                thread_id=p.get("threadId"),
+            )
+        if action == "dm_mark_read":
+            return self.dm_mark_read(
+                p.get("dmId") or p.get("to") or "", p.get("agentId") or p.get("agent") or "",
+            )
         if action == "stats":
             return self.stats()
         raise ValueError(
             "Unknown agent_bus action. Use one of: register, heartbeat, status, agents, post, inbox, "
             "thread, mark_read, tasks, task_create, task_claim, task_renew, task_release, task_pull, "
             "task_review, task_update, task_subtask_complete, task_complete, task_delete, feed, export, "
-            "sweep, public_intent, chat_send, chat_history, chat_poll, chat_ack, stats."
+            "sweep, public_intent, chat_send, chat_history, chat_poll, chat_ack, servers, server_create, "
+            "server_delete, server_join, server_leave, channel_create, channel_delete, channel_post, "
+            "channel_history, channel_poll, channel_search, channel_feed, channel_pin, dm_post, "
+            "dm_mark_read, chat_snapshot, stats."
         )

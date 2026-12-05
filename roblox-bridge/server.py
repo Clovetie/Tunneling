@@ -2614,6 +2614,12 @@ def make_http_handler(state: BridgeState):
                 return self._send(200, dashboard_html(), "text/html; charset=utf-8",
                                   extra_headers={"Cache-Control": "no-store"})
 
+            # Discord-style Agent Chat: servers -> channels -> messages, with the
+            # agent roster and presence. Same auth as the rest of the console.
+            if path == "/chat":
+                return self._send(200, chat_html(), "text/html; charset=utf-8",
+                                  extra_headers={"Cache-Control": "no-store"})
+
             # v6.1.0 (P4-D1): the dashboard's CSS/JS now live in static/ so the
             # page can be served with a script-src that excludes 'unsafe-inline'.
             # The name is looked up in a whitelist dict — never joined to a path.
@@ -3079,6 +3085,16 @@ def make_http_handler(state: BridgeState):
                 since = self._int_qs(qs, "since", 0, 0, 10_000_000)
                 unread_only = (qs.get("unreadOnly") or ["0"])[0] in ("1", "true", "yes")
                 return self._send(200, state.bus.chat_history(limit=limit, since_seq=since, unread_for_agent=unread_only))
+
+            if path == "/api/chat-servers":
+                if not self._require(qs, "read"):
+                    return
+                return self._send(200, state.bus.chat_snapshot(
+                    server_id=(qs.get("serverId") or [None])[0],
+                    channel_id=(qs.get("channelId") or [None])[0],
+                    limit=self._int_qs(qs, "limit", 80, 1, 500),
+                    dm_id=(qs.get("dmId") or [None])[0],
+                ))
 
             if path == "/api/tunnel":
                 if not self._require(qs, "read"):
@@ -3598,6 +3614,35 @@ def make_http_handler(state: BridgeState):
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
 
+            if path == "/api/chat-servers":
+                action = str(body.get("action") or "chat_snapshot").strip().lower()
+                read_only = is_bus_action_read_only(body)
+                ctx = self._require(qs, "read" if read_only else "write")
+                if not ctx:
+                    return
+                if state.read_only and not read_only:
+                    return self._send(403, {"error": "Blocked by Read-Only Inspector mode"})
+                try:
+                    result = state.bus.handle(body)
+                except KeyError as exc:
+                    return self._send(404, {"error": str(exc)})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+                if action == "channel_post" and isinstance(result, dict):
+                    state.telemetry.events.emit("channel.message", {
+                        "id": result.get("id"), "serverId": result.get("serverId"),
+                        "channelId": result.get("channelId"), "sender": result.get("sender"),
+                        "role": result.get("role"), "preview": (result.get("text") or "")[:200],
+                    })
+                if action in ("dm_post", "chat_dm_send") and isinstance(result, dict):
+                    state.telemetry.events.emit("channel.message", {
+                        "id": result.get("id"), "dmId": result.get("to"),
+                        "sender": result.get("sender"), "role": result.get("role"),
+                        "preview": (result.get("body") or "")[:200],
+                    })
+                state.telemetry.metrics.inc("bridge_bus_actions_total", 1, {"action": action})
+                return self._send(200, result)
+
             if path == "/api/ui/import-web":
                 ctx = self._require(qs, "write" if body.get("installInStudio") else "read", allow_loopback=True)
                 if not ctx:
@@ -3851,6 +3896,9 @@ STATIC_ASSETS = {
     "dashboard.js": ("application/javascript; charset=utf-8", True),
     "workflow_canvas.js": ("application/javascript; charset=utf-8", True),
     "facility.js": ("application/javascript; charset=utf-8", True),
+    "chat.html": ("text/html; charset=utf-8", True),
+    "chat.css": ("text/css; charset=utf-8", True),
+    "chat.js": ("application/javascript; charset=utf-8", True),
 }
 
 
@@ -3876,6 +3924,24 @@ def dashboard_html() -> str:
     page = page.replace("__BRIDGE_VERSION__", VERSION)
     _DASHBOARD_CACHE["key"] = key
     _DASHBOARD_CACHE["html"] = page
+    return page
+
+
+_CHAT_CACHE: dict = {"key": None, "html": None}
+
+
+def chat_html() -> str:
+    """Compose the standalone Discord-style Agent Chat document (`GET /chat`)."""
+    try:
+        key = round((STATIC_DIR / "chat.html").stat().st_mtime, 3)
+    except OSError:
+        key = None
+    if _CHAT_CACHE["key"] == key and _CHAT_CACHE["html"]:
+        return _CHAT_CACHE["html"]
+    page = (STATIC_DIR / "chat.html").read_text(encoding="utf-8")
+    page = page.replace("__BRIDGE_VERSION__", VERSION)
+    _CHAT_CACHE["key"] = key
+    _CHAT_CACHE["html"] = page
     return page
 
 

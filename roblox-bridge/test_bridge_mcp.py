@@ -6122,6 +6122,8 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("/api/bus", "GET", None),
         ("/api/workflow", "GET", None),
         ("/api/chat", "GET", None),
+        ("/api/chat-servers", "GET", None),
+        ("/chat", "GET", None),
         ("/api/confirmations", "GET", None),
         ("/api/events?once=1", "GET", None),
         ("/api/health", "GET", None),
@@ -6157,6 +6159,10 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("/static/index.html", "GET", None),
         ("/api/bus", "POST", {"action": "status"}),
         ("/api/chat", "POST", {"action": "poll"}),
+        ("/api/chat-servers", "POST", {"action": "chat_snapshot"}),
+        # A DM and a channel post on the write visit: this sweeps the chat
+        # service for a credential leak, so the write path is the interesting one.
+        ("/api/chat-servers", "POST", {"action": "dm_post", "text": "route sweep", "role": "operator"}),
         ("/api/confirmations", "POST", {"action": "status"}),
         ("/api/jobs", "POST", {"type": "ping"}),
         ("/api/mcp/events", "POST", {"kind": "route_sweep", "detail": {"probe": True}}),
