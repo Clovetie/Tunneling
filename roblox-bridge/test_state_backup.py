@@ -190,12 +190,16 @@ class TestV7ReleasePackagingAndGate(unittest.TestCase):
         la = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(la)
 
-        # Offline plan must never claim live PASSes; bundled Luau is honestly unverified.
+        # Offline plan must never claim live PASSes (B1/B2 stay skipped). B7 is
+        # the local bundled-Luau check: the plan must agree with the checker
+        # whatever the tree ships — "fail" while unverified, "pass" once the
+        # stamped 0.748 binaries are bundled (they are, since the B7 install).
         plan = la.run_v7_plan(quiet=True)
         by_step = {s["step"]: s["status"] for s in plan}
         self.assertEqual(by_step["B1-server-peer-ready"], "skipped")
         self.assertEqual(by_step["B2-server-probe-10s"], "skipped")
-        self.assertEqual(by_step["B7-bundled-luau-0.748"], "fail")
+        expected_b7 = "pass" if la.check_bundled_luau()["ok"] else "fail"
+        self.assertEqual(by_step["B7-bundled-luau-0.748"], expected_b7)
 
         # Valid 0.748 stamp passes only when executable hashes match and differ from pre-0.748.
         with tempfile.TemporaryDirectory() as tdir:
