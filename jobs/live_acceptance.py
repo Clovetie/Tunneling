@@ -233,15 +233,50 @@ def render_markdown(evidence):
 def _extract_probe_fields(payload):
     if not isinstance(payload, dict):
         return {}
-    result_val = payload.get("result")
-    if not isinstance(result_val, dict):
-        result_val = payload.get("value") if isinstance(payload.get("value"), dict) else {}
+    # Inline MCP results nest the Luau return table at value.result
+    # ({"value": {"ok": true, "result": {"elapsed": ...}}}); get_job/legacy
+    # shapes put it flat in result, older ones flat in value. Prefer the
+    # innermost table and fall back outward.
+    value = payload.get("value")
+    if isinstance(value, dict):
+        inner = value.get("result")
+        result_val = inner if isinstance(inner, dict) else value
+    else:
+        top = payload.get("result")
+        result_val = top if isinstance(top, dict) else {}
+    # jobId / auditSeq / claimed peer are not dedicated JSON fields: the job id
+    # appears in _log lines ("job 36737682bab1 ok (10005ms)") and failures carry
+    # them inside the error string ("probe_timeout: ...; job=X; auditSeq=30;
+    # claimedBy=peer"). Parse them so correlation is truthful about what the
+    # bridge actually reports.
+    logs = payload.get("_logs")
+    log_text = " ".join(str(x) for x in logs) if isinstance(logs, list) else str(logs or "")
+    error_text = str(payload.get("error") or "")
+    haystack = f"{log_text} {error_text}"
+    job_id = payload.get("jobId") or payload.get("id")
+    if not job_id:
+        m = re.search(r"job[= ]([0-9a-fA-F]{6,})", haystack)
+        job_id = m.group(1) if m else None
+    audit_seq = payload.get("auditSeq")
+    if audit_seq is None:
+        m = re.search(r"auditSeq=(\d+)", haystack)
+        audit_seq = int(m.group(1)) if m else None
+    peer_id = payload.get("peerId") or payload.get("peer")
+    if not peer_id:
+        m = re.search(r"claimedBy=([\w-]+)", haystack)
+        peer_id = m.group(1) if m else None
+    if error_text.startswith("probe_timeout"):
+        error_code = "probe_timeout"
+    elif error_text.startswith("peer_gone"):
+        error_code = "peer_gone"
+    else:
+        error_code = payload.get("code") or payload.get("errorCode") or payload.get("reason")
     return {
         "status": payload.get("status") or ("done" if payload.get("ok") else "error"),
-        "peerId": payload.get("peerId") or payload.get("peer"),
-        "jobId": payload.get("jobId") or payload.get("id"),
-        "auditSeq": payload.get("auditSeq"),
-        "errorCode": payload.get("code") or payload.get("errorCode"),
+        "peerId": peer_id,
+        "jobId": job_id,
+        "auditSeq": audit_seq,
+        "errorCode": error_code,
         "error": payload.get("error"),
         "value": result_val,
     }
@@ -321,7 +356,7 @@ def run_v7_gate(
         peer_rows = []
 
     if check_no_peer:
-        res = mcp_call_raw(base, token, "execute_luau", {"dm": "server", "source": "return 1", "timeout": 30}, timeout=45)
+        res = mcp_call_raw(base, token, "execute_luau", {"dm": "server", "code": "return 1", "timeout": 30}, timeout=45)
         fields = _extract_probe_fields(res.get("data"))
         raw_text = json.dumps(res).lower()
         ok = res.get("isError") and "no_peer" in raw_text
@@ -357,7 +392,7 @@ def run_v7_gate(
         try:
             b2_raw = mcp_call(
                 base, token, "execute_luau",
-                {"dm": "server", "timeout": probe_timeout, "source": TEN_SEC_PROBE_LUAU},
+                {"dm": "server", "timeout": probe_timeout, "code": TEN_SEC_PROBE_LUAU},
                 timeout=http_wait,
             )
             f2 = _extract_probe_fields(b2_raw)
@@ -376,14 +411,14 @@ def run_v7_gate(
         try:
             clk = mcp_call(
                 base, token, "execute_luau",
-                {"dm": "server", "timeout": probe_timeout, "source": CLOCK_PROBE_LUAU},
+                {"dm": "server", "timeout": probe_timeout, "code": CLOCK_PROBE_LUAU},
                 timeout=http_wait,
             )
             fc = _extract_probe_fields(clk)
             clk_ok = isinstance(fc["value"].get("elapsed"), (int, float)) and fc["value"]["elapsed"] >= 1.5
             rsp = mcp_call(
                 base, token, "execute_luau",
-                {"dm": "server", "timeout": probe_timeout, "source": RESPAWN_PROBE_LUAU},
+                {"dm": "server", "timeout": probe_timeout, "code": RESPAWN_PROBE_LUAU},
                 timeout=http_wait,
             )
             fr = _extract_probe_fields(rsp)
@@ -414,7 +449,7 @@ def run_v7_gate(
             try:
                 out = mcp_call(
                     base, token, "execute_luau",
-                    {"dm": "server", "timeout": probe_timeout, "source": TEN_SEC_PROBE_LUAU},
+                    {"dm": "server", "timeout": probe_timeout, "code": TEN_SEC_PROBE_LUAU},
                     timeout=http_wait,
                 )
                 fi = _extract_probe_fields(out)
@@ -441,7 +476,7 @@ def run_v7_gate(
         try:
             to_res = mcp_call_raw(
                 base, token, "execute_luau",
-                {"dm": "server", "timeout": 3, "source": TIMEOUT_PROBE_LUAU},
+                {"dm": "server", "timeout": 3, "code": TIMEOUT_PROBE_LUAU},
                 timeout=35,
             )
             ft = _extract_probe_fields(to_res.get("data"))
@@ -470,7 +505,7 @@ def run_v7_gate(
             if edit_peers:
                 ed = mcp_call(
                     base, token, "execute_luau",
-                    {"dm": "edit", "timeout": 30, "source": EDIT_DM_PROBE_LUAU},
+                    {"dm": "edit", "timeout": 30, "code": EDIT_DM_PROBE_LUAU},
                     timeout=45,
                 )
                 fe = _extract_probe_fields(ed)

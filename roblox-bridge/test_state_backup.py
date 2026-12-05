@@ -257,11 +257,11 @@ class TestV7ReleasePackagingAndGate(unittest.TestCase):
                     elif tool == "execute_luau" and args.get("dm") == "edit":
                         payload = {"ok": True, "status": "done", "peerId": "ed-1", "result": {"ok": True, "isEdit": True}}
                         self._send({"result": {"isError": False, "content": [{"text": json.dumps(payload)}]}})
-                    elif "CharacterRemoving" in (args.get("source") or ""):
+                    elif "CharacterRemoving" in (args.get("code") or ""):
                         payload = {"ok": True, "status": "done", "peerId": "srv-1", "auditSeq": seq[0],
                                    "result": {"removed": True, "respawned": True, "elapsed": 2.4}}
                         self._send({"result": {"isError": False, "content": [{"text": json.dumps(payload)}]}})
-                    elif "serverDelta" in (args.get("source") or ""):
+                    elif "serverDelta" in (args.get("code") or ""):
                         payload = {"ok": True, "status": "done", "peerId": "srv-1", "auditSeq": seq[0],
                                    "result": {"elapsed": 2.0, "serverDelta": 2.0}}
                         self._send({"result": {"isError": False, "content": [{"text": json.dumps(payload)}]}})
