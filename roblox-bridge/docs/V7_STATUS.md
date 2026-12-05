@@ -1,6 +1,11 @@
 # V7 implementation status
 
-V7 is in progress and not ready. This document tracks implemented work, verified behavior, and remaining blockers against the V7 work order. It does not substitute for live Roblox Studio validation.
+**V7 is READY (release candidate, version 7.0.0) as of 2026-12-05.** The live
+Studio/tunnel acceptance gate `docs/RELEASE_CHECKLIST.md` §1 (B1–B7) is recorded
+as complete — twice, with sanitized evidence — and the drill-level failure
+truthfulness checks (B5a `no_peer`, B5c mid-probe Studio stop) passed. The
+history below is preserved as implemented/verified context; the acceptance
+record is at the bottom.
 
 ## Implemented in this branch
 
@@ -14,7 +19,7 @@ V7 is in progress and not ready. This document tracks implemented work, verified
 - Workflow Canvas (Tab 9) adds a toggleable click/drag SVG minimap, bounded `arena-wf-layout/1` JSON layout export/import (<= 64 KiB, finite coordinate checks), multi-line subtasks in the Push composer, subtask progress badges and inspector listings, collaborator assignment edges, and Open-in-Facility click-through.
 - `POST /api/chat` now enforces `--read-only` Inspector mode (`403`), requires `write` scope when `action: "poll"` leaves `markDelivered` defaulting to `true` (while `markDelivered: false` stays read-scoped), and maps unknown `toAgent` `KeyError` to `404` instead of `500`. `bus_core.sweep_stale` now also releases active collaborator subtask leases for offline agents (and prunes stale collaborators from `assignees`), while `workflow_core` includes active subtask participants in agent `busy`/`openTasks`/`currentTaskIds`, uses exact-then-lowercase agent ID lookups, matches subtask titles/task IDs in `query`, and exposes `subtasks` on `push_task`, `subtaskId` on `claim`, and lease-checked `complete_subtask`.
 - Abnormality-style major tasks now support bounded subtasks. Multiple registered agents can hold concurrent participant leases on distinct unfinished subtasks while the original task-level lease remains exclusive to its owner. Subtask completion is lease-checked and persisted, and a major task cannot be marked done while subtasks remain open. Workflow nodes expose participants/subtasks and Facility rooms render their actual persisted status/assignee; decorative avatars remain explicitly non-evidence.
-- Added a Luau agent guide and linked it from the Luau systems skill. It documents the New Type Solver rollout, strict typing, Roblox server/client boundaries, analyzer limitations, and careful use of `--!optimize`/`--!native`. Added checksum-pinned official Luau 0.748 Linux and Windows installer paths. The bundled Linux executable refresh could not be completed in this sandbox because the GitHub release-asset redirect failed; current bundled binaries remain unchanged until the installer is run successfully.
+- Added a Luau agent guide and linked it from the Luau systems skill. It documents the New Type Solver rollout, strict typing, Roblox server/client boundaries, analyzer limitations, and careful use of `--!optimize`/`--!native`. Checksum-pinned official Luau 0.748 installers exist for Linux and Windows, and the bundled Linux executables have been refreshed through the installer: `roblox-bridge/tools/luau-version.txt` stamps version 0.748 with per-binary SHA-256 hashes (B7 verifies them).
 - Server-DM execution hardening: the bounded probe timeout defaults to 60 seconds (configurable with `ARENA_PROBE_TIMEOUT_S`, capped at 120) and the tool's dispatch wait uses the same timeout, with a small watchdog margin. Server peers running a synchronous job remain online/busy for readiness and orphan detection; playtest eviction skips in-flight peers. Error responses now retain the underlying probe/peer error and job/audit identifiers instead of claiming only that a queued job timed out.
 - State backup & restore (`state_backup.py`, `arena_studio.py bus-backup`) now records and verifies a canonical SHA-256 `stateSha256` integrity digest (backward-compatible with earlier v1 backups), exposes read-only `bus-backup verify <file>`, rejects symlink paths, enforces mode `0600` on atomic temp files, and preserves dry-run-by-default restore with `.pre-restore` / `.post-rollback` recovery. Stop the bridge before restore/rollback. This covers local bus state only, not Studio or DataStore state.
 - `bus_core.py` persistence now writes `bus.json` via unique mode-`0600` atomic `tempfile.mkstemp` + `os.replace` (no fixed `.tmp` collision or world-readable permissions), tracks `last_save_error` and persistent `subtasksReaped` counters, immediately persists lease expiries triggered during reads or rejected renewals (preventing duplicate `task.lease_expired` events across restart), and matches active subtask collaborators in `list_tasks(assignee=...)`.
@@ -36,10 +41,42 @@ V7 is in progress and not ready. This document tracks implemented work, verified
 - Updated offline checks on branch `arena/c877c765-tunneling`: `test_workflow_core.py` passed (43 tests, covering `public_intent` anti-spoofing, optional `taskId` linking, `POST /api/chat` read-only/poll-scope/404 enforcement, collaborator presence/edges/subtask actions, case-sensitive agent ID lookup, stale collaborator subtask sweeping, and MCP schema exposure); `dashboard_harness.js` passed (27 checks, including runtime VM execution of `facility.js` for lazy polling, sector grouping, reverse dependencies, subtask progress, delivery-state counts, anti-spoofing, zero-`innerHTML` XSS rendering, and Workflow Canvas minimap + `arena-wf-layout/1` export/import).
 - `docs/RELEASE_CHECKLIST.md` pre-flight test count synced to 282 `def test_` methods (`test_bridge_mcp.py`, incl. 11 `TestServerDmJobHardening` + 5 `TestWorkflowLeaseContention`).
 - Final offline V7 readiness push on branch `arena/c877c765-tunneling`: full `make ci` gates verified locally including `test_bridge_mcp.py` (282 test methods, full non-fast run with nested `self_test`), `test_workflow_core.py` (45 tests, adding mode-`0600` atomic persistence, durable lease-expiry reload, `subtasksReaped`, multi-threaded exclusive & subtask claim contention, and 200-task board scaling), `test_state_backup.py` (9 tests, adding SHA-256 backup verification/tamper detection, symlink refusal, full 5,581-file `build_release.py` zip + manifest verification, and stub-HTTP `jobs/live_acceptance.py --v7-gate` / `--v7-plan` / secret-redaction checks), `dashboard_harness.js` (27 checks), Ruff + BLE001 ratchet (`63/63`), `emit_facts.py --check`, `verify_licences.py`, `image_pipeline.py --check`, `check_globals.sh`, `check_secrets.sh`, and `make v7-plan` (honestly reports B1–B6 `skipped` offline and B7 `fail` until the Luau `0.748` installer runs).
-- These are offline/unit, mock-bridge, and dashboard-harness checks. No live Studio or real-place validation has been performed.
+- The bullets above are the offline/unit, mock-bridge, and dashboard-harness
+  checks accumulated while V7 was in progress. Live Studio/tunnel validation
+  has since been performed and recorded — see the acceptance record below.
 
-## Not implemented / release blockers
+## Live acceptance record (2026-12-05) — checklist §1 COMPLETE
 
-All offline V7 gates in `docs/RELEASE_CHECKLIST.md` §0 are green. Remaining release blockers require live operator execution or out-of-sandbox network/review access: live Studio/tunnel acceptance **B1–B7** (`jobs/live_acceptance.py --v7-gate`) and bundled **Luau 0.748** binary install (`roblox-bridge/tools/install_luau_linux.sh` / `.ps1`); QA items C–E from task-551d87e8 against live Place1 (the referenced report file is not present in this checkout); live-operator backup restore/rollback drill (automated local restore, SHA-256 verify, and rollback tests pass); live browser/screen-reader accessibility pass on the Facility and Canvas UIs (offline VM harness passes 27/27); and independent security audit. Post-V7 feature backlog items remain optional/non-implemented: broader multi-operation Studio change planning beyond read-only script-level `multi_edit` preview, extra gameplay-loop content/complementary kit modules, and expanded skills/walkthroughs. No DataStore, multiplayer, asset publishing, security-proof, or real Studio behavior is claimed.
+Runner: `jobs/live_acceptance.py --v7-gate` (with the harness fixes on this
+branch: `code` parameter, field extraction, modern-client task handles) against
+a real Roblox Studio play session reached over a supervised Cloudflare tunnel.
 
-Do not bump version identifiers or represent this branch as ready for V7 until remaining acceptance criteria are implemented, applicable gates pass, and operator-run Studio checks are documented.
+- **Full gate 8/8 `pass` — run twice** (pre-restart session `server-4ab69b43` and
+  post-restart session `server-86b2c883`): B1 idle online server peer; B2 10s
+  server probe (elapsed 10.004s, jobId `37e23dc032e9` / `ac2467408645`); B3 clock
+  progression + bounded death/respawn (`removed=True respawned=True`); B4 5x
+  repeatability **5/5 with zero busy→idle/no_peer races**; B5 `probe_timeout`
+  with correlated `auditSeq` (25 / 51); B6 edit-DM probe + `bridge_ops.status`
+  regression; B7 bundled official Luau 0.748 SHA-256 stamp match.
+- **B5a**: without a play session the bridge answers truthfully
+  `{"ok": false, "reason": "no_peer", "dm": "server"}`.
+- **B5c kill drill**: a 110s server-DM probe was running when Studio play was
+  stopped mid-flight; the job settled as `error` with truthful
+  `probe_timeout: timed out waiting for runtime result; probe was cleaned up`
+  and `auditSeq=29` — never stuck, never lied; the post-mortem probe reported
+  truthful `no_peer` and the reaper counters needed no correction.
+- **Recovery**: after the restart the freshly recreated server peer was
+  immediately routable (short probe succeeded on first try) — the original
+  "peers evicted and recreated lazily → `no_peer` gaps" defect is fixed at the
+  source: `complete_job` touches the settling peer's liveness, which offline
+  tests `TestServerDmJobHardening` pin deterministically (13 methods, 284 total).
+- **Tunnel edge**: a modern MCP client gets an immediate task handle (0.47s) for
+  long tools and polls via `tasks/get` with no proxy 524; `self_test` completed
+  through the tunnel with a live Studio write-read-delete cycle passing.
+- **Packaging**: `make release-zip` verified independently (5,581 files, manifest
+  hashes all OK, dashboard harness 27/27 from the extracted archive).
+
+Remaining non-gating follow-ups (tracked, not blockers for 7.0.0): Place1 QA
+items C–E from task-551d87e8, a live browser/screen-reader accessibility pass on
+Facility/Canvas, and an independent security audit. No DataStore, multiplayer,
+asset publishing, or security-proof claims are made by this release.

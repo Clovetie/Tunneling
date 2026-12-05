@@ -97,7 +97,7 @@ class TestBoardModel(WorkflowBusFixture):
         board = wf.build_board(self.bus)
         self.assertTrue(board["ok"])
         self.assertEqual(board["schema"], "arena-workflow/1")
-        self.assertEqual(board["version"], "6.5.0")
+        self.assertEqual(board["version"], "7.0.0")
         self.assertEqual(board["laneOrder"], ["queued", "active", "blocked", "review", "done"])
         self.assertEqual(board["counts"]["agents"], 2)
         self.assertEqual(board["counts"]["agentsOnline"], 2)

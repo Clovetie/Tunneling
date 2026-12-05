@@ -859,6 +859,61 @@ class TestServerDmJobHardening(unittest.TestCase):
             st.tunnel.stop()
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_completed_job_touches_peer_liveness_no_post_probe_gap(self):
+        """A peer that just completed a long job must be routable immediately.
+
+        Live evidence (2026-12-05, Studio play session): during a 10s server
+        probe the plugin cannot poll, so lastPoll ages past PEER_ONLINE_WINDOW;
+        the instant the job completed, /api/peers reported online=False
+        ageSeconds=10.25 and an immediate follow-up execute_luau raced into a
+        no_peer gap until the next poll landed (~2s later). The completion
+        answer itself is proof of liveness, so complete_job touches lastPoll.
+        """
+        st, tmp = self._new_state()
+        try:
+            peer = st.record_poll({"peer": ["srv"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+            job, done = st.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=30)
+            st.poll_for_job(peer, wait_seconds=0.01)
+            # Heartbeat starvation while busy: the plugin cannot poll mid-job.
+            with st.lock:
+                st.peers[peer["peerId"]]["lastPoll"] = time.time() - 10.25
+            st.complete_job({"id": job["id"], "ok": True,
+                             "result": {"returned": '{"elapsed":10.0}', "stdout": "", "stderr": ""},
+                             "peerId": peer["peerId"], "dm": "server"})
+            self.assertTrue(done.is_set())
+            # Right after completion the peer must satisfy the submit_job live
+            # filter (online, not busy, ageSeconds <= PEER_ONLINE_WINDOW) so an
+            # immediate follow-up submit cannot hit the no_peer gap.
+            with st.lock:
+                rows = st._active_peers_unlocked()
+            row = next(p for p in rows if p["peerId"] == peer["peerId"])
+            self.assertTrue(row["online"], "peer reads offline right after completing a job")
+            self.assertLess(float(row["ageSeconds"]), 5.0)
+            self.assertFalse(row["busy"])
+        finally:
+            st._reaper_stop.set()
+            st.tunnel.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_completed_job_touch_does_not_resurrect_evicted_peer(self):
+        st, tmp = self._new_state()
+        try:
+            peer = st.record_poll({"peer": ["srv"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+            job, done = st.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=30)
+            st.poll_for_job(peer, wait_seconds=0.01)
+            with st.lock:
+                st.peers.pop(peer["peerId"])  # peer vanished (Studio stopped) before answering
+            st.complete_job({"id": job["id"], "ok": True,
+                             "result": {"returned": '{"elapsed":10.0}', "stdout": "", "stderr": ""},
+                             "peerId": peer["peerId"], "dm": "server"})
+            self.assertTrue(done.is_set())
+            with st.lock:
+                self.assertNotIn(peer["peerId"], st.peers)  # no zombie peer row
+        finally:
+            st._reaper_stop.set()
+            st.tunnel.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class TestWorkflowLeaseContention(unittest.TestCase):
     """Lease races at the exact expiry boundary, lapsed-owner renew/release,
@@ -1902,7 +1957,7 @@ class TestV5OpsPlatform(unittest.TestCase):
     def test_ops_report_and_public_health_shape(self):
         status, health = self._req("/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(health["version"], "6.5.0")
+        self.assertEqual(health["version"], "7.0.0")
         self.assertIn("tunnel", health)
         self.assertIn("agents", health)
         status, ops = self._req("/api/ops", token=self.admin_token)
@@ -3224,7 +3279,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         done = self.call_tool("agent_bus", {"action": "task_complete", "taskId": task["id"], "agentId": reg["id"], "result": "ok"})
         self.assertEqual(done["status"], "done")
         ops = self.call_tool("bridge_ops", {"action": "status"})
-        self.assertEqual(ops["version"], "6.5.0")
+        self.assertEqual(ops["version"], "7.0.0")
         self.assertIn("tunnel", ops)
         metrics = self.call_tool("bridge_ops", {"action": "metrics"})
         self.assertIn("counters", metrics)
@@ -3243,7 +3298,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         peers = self.call_tool("list_studios")
         self.assertGreaterEqual(peers["onlineCount"], 1)
         ping = self.call_tool("ping_studio")
-        self.assertEqual(ping["pluginVersion"], "6.5.0")
+        self.assertEqual(ping["pluginVersion"], "7.0.0")
 
         # 2. Survey, Inspect, Search, Properties, Compare
         survey = self.call_tool("survey_place", {"includeSource": True})
@@ -3753,10 +3808,10 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
 
         plg_res = self.call_tool("manage_plugin_and_playtest", {"action": "status"})
         self.assertTrue(plg_res["ok"])
-        self.assertEqual(plg_res["bundledPluginVersion"], "6.5.0")
+        self.assertEqual(plg_res["bundledPluginVersion"], "7.0.0")
         self.assertTrue(plg_res["allPeersUpToDate"])
         self.assertIsNotNone(plg_res["livePluginTelemetry"])
-        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "6.5.0")
+        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "7.0.0")
 
         net_res = self.call_tool("audit_network_security", {
             "scripts": [{
@@ -4014,7 +4069,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         board = self.call_tool("workflow_board", {"action": "board"})
         self.assertEqual(board["schema"], "arena-workflow/1")
         self.assertIn("lanes", board)
-        self.assertEqual(board["version"], "6.5.0")
+        self.assertEqual(board["version"], "7.0.0")
 
         pushed = self.call_tool("workflow_board", {
             "action": "push_task", "title": "E2E canvas task", "priority": "high",
@@ -4763,7 +4818,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
             self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
             card = json.loads(raw)
-            self.assertEqual(card["serverInfo"]["version"], "6.5.0")
+            self.assertEqual(card["serverInfo"]["version"], "7.0.0")
             self.assertIn("2026-07-28", card["supportedVersions"])
             self.assertTrue(card["authentication"]["required"])
             self.assertTrue(card["endpoints"]["streamableHttp"].endswith("/mcp"))
@@ -4980,7 +5035,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_card, 200)
         card_body = json.loads(json.loads(raw_card)["result"]["contents"][0]["text"])
-        self.assertEqual(card_body["serverInfo"]["version"], "6.5.0")
+        self.assertEqual(card_body["serverInfo"]["version"], "7.0.0")
 
         # Malformed =?base64?...?= sentinel -> 400 + -32020
         st_bad_b64, raw_bad_b64, _ = self._raw_http(
@@ -5169,7 +5224,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         mgr_probe = TunnelManager(port=self.port, public_url=self.base_url, state_dir=state_dir)
         good_probe = mgr_probe.probe()
         self.assertTrue(good_probe["ok"])
-        self.assertEqual(good_probe["bridgeVersion"], "6.5.0")
+        self.assertEqual(good_probe["bridgeVersion"], "7.0.0")
 
     def test_tunnel_latency_window_url_history_and_jitter(self):
         from tunnel_manager import TunnelManager, URL_HISTORY_LIMIT, LATENCY_WINDOW
@@ -5511,7 +5566,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_dl, 200)
         self.assertIn("ArenaBridge.lua", hdrs_dl.get("Content-Disposition", ""))
-        self.assertIn('local PLUGIN_VERSION = "6.5.0"', raw_dl)
+        self.assertIn('local PLUGIN_VERSION = "7.0.0"', raw_dl)
         self.assertIn("ArenaBridgeDashboardV6", raw_dl)
         # v6.1.0 (P0-S2): the owner token must not appear anywhere in the download.
         self.assertNotIn(self.token, raw_dl)
@@ -5551,7 +5606,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertEqual(st_ps, 200)
         ps = json.loads(raw_ps)
         self.assertTrue(ps["ok"])
-        self.assertEqual(ps["bundledPluginVersion"], "6.5.0")
+        self.assertEqual(ps["bundledPluginVersion"], "7.0.0")
         self.assertGreaterEqual(ps["outdatedPeerCount"], 1)
         self.assertTrue(ps["playtestState"]["playtestActive"])
 
@@ -8579,7 +8634,7 @@ class TestV61BridgePolicyReport(unittest.TestCase):
         self.assertEqual(r["surface"]["mcpResources"], len(RESOURCES))
         self.assertEqual(r["surface"]["mcpResourceTemplates"], len(RESOURCE_TEMPLATES))
         self.assertEqual(r["surface"]["mcpPrompts"], len(PROMPTS))
-        self.assertEqual(r["version"], "6.5.0")
+        self.assertEqual(r["version"], "7.0.0")
         self.assertEqual(r["network"]["maxBodyBytes"], 32 * 1024 * 1024)
 
     def test_risks_are_ordered_worst_first_and_every_one_carries_a_fix(self):

@@ -2,9 +2,14 @@
 
 This document defines what "V7 ready" means and how to cut and revert a release.
 It is the offline companion to `roblox-bridge/docs/V7_STATUS.md` (which tracks
-implemented work and verified behavior). **V7 is currently IN PROGRESS / NOT
-READY** — see the gating section below. Do not bump version identifiers or tag a
-release until every gating item is satisfied and recorded.
+implemented work and verified behavior).
+
+**V7 LIVE ACCEPTANCE §1 IS RECORDED AS COMPLETE (2026-12-05).** The B1–B7 gate ran
+twice against a live Roblox Studio play session over a Cloudflare tunnel with
+verdict `pass` (8/8), plus the B5a `no_peer` and B5c mid-probe Studio-stop drills;
+evidence is summarized at the bottom of this file and in
+`roblox-bridge/docs/V7_STATUS.md`. Version identifiers were bumped to `7.0.0`
+afterwards, as this checklist requires.
 
 ## 0. Pre-flight (must be green in CI, every time)
 
@@ -12,7 +17,7 @@ These mirror `make ci` and the `AGENTS.md` golden rules. Run them locally before
 any release cut; CI runs them verbatim.
 
 - `python3 -B roblox-bridge/test_bridge_mcp.py` — full MCP/bridge regression
-  (282 test methods; `make test-fast` skips two nested self-test suite runs).
+  (284 test methods; `make test-fast` skips two nested self-test suite runs).
 - `bash tools/check_lint.sh` — ruff + the blind-except (BLE001) ratchet. Exit 2
   means ruff is not installed; that is an environment gap, not a pass.
 - `bash roblox-bridge/tools/check_globals.sh roblox-bridge` and

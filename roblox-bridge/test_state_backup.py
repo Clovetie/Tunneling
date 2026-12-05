@@ -190,12 +190,16 @@ class TestV7ReleasePackagingAndGate(unittest.TestCase):
         la = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(la)
 
-        # Offline plan must never claim live PASSes; bundled Luau is honestly unverified.
+        # Offline plan must never claim live PASSes (B1/B2 stay skipped). B7 is
+        # the local bundled-Luau check: the plan must agree with the checker
+        # whatever the tree ships — "fail" while unverified, "pass" once the
+        # stamped 0.748 binaries are bundled (they are, since the B7 install).
         plan = la.run_v7_plan(quiet=True)
         by_step = {s["step"]: s["status"] for s in plan}
         self.assertEqual(by_step["B1-server-peer-ready"], "skipped")
         self.assertEqual(by_step["B2-server-probe-10s"], "skipped")
-        self.assertEqual(by_step["B7-bundled-luau-0.748"], "fail")
+        expected_b7 = "pass" if la.check_bundled_luau()["ok"] else "fail"
+        self.assertEqual(by_step["B7-bundled-luau-0.748"], expected_b7)
 
         # Valid 0.748 stamp passes only when executable hashes match and differ from pre-0.748.
         with tempfile.TemporaryDirectory() as tdir:
@@ -232,7 +236,7 @@ class TestV7ReleasePackagingAndGate(unittest.TestCase):
 
                 def do_GET(self):
                     if self.path == "/api/health":
-                        self._send({"version": "6.5.0", "mcp_tools": 110, "authMode": "token"})
+                        self._send({"version": "7.0.0", "mcp_tools": 110, "authMode": "token"})
                     elif self.path == "/api/peers":
                         self._send({"peers": [
                             {"peerId": "srv-1", "dm": "server", "online": True, "busy": False},
@@ -249,7 +253,7 @@ class TestV7ReleasePackagingAndGate(unittest.TestCase):
                     args = params.get("arguments") or {}
                     seq[0] += 1
                     if tool == "bridge_ops":
-                        payload = {"version": "6.5.0", "ok": True, "note": f"Bearer {secret}"}
+                        payload = {"version": "7.0.0", "ok": True, "note": f"Bearer {secret}"}
                         self._send({"result": {"isError": False, "content": [{"text": json.dumps(payload)}]}})
                     elif tool == "execute_luau" and args.get("timeout") == 3:
                         payload = {"ok": False, "code": "probe_timeout", "auditSeq": seq[0], "error": f"timeout {secret}"}
@@ -257,11 +261,11 @@ class TestV7ReleasePackagingAndGate(unittest.TestCase):
                     elif tool == "execute_luau" and args.get("dm") == "edit":
                         payload = {"ok": True, "status": "done", "peerId": "ed-1", "result": {"ok": True, "isEdit": True}}
                         self._send({"result": {"isError": False, "content": [{"text": json.dumps(payload)}]}})
-                    elif "CharacterRemoving" in (args.get("source") or ""):
+                    elif "CharacterRemoving" in (args.get("code") or ""):
                         payload = {"ok": True, "status": "done", "peerId": "srv-1", "auditSeq": seq[0],
                                    "result": {"removed": True, "respawned": True, "elapsed": 2.4}}
                         self._send({"result": {"isError": False, "content": [{"text": json.dumps(payload)}]}})
-                    elif "serverDelta" in (args.get("source") or ""):
+                    elif "serverDelta" in (args.get("code") or ""):
                         payload = {"ok": True, "status": "done", "peerId": "srv-1", "auditSeq": seq[0],
                                    "result": {"elapsed": 2.0, "serverDelta": 2.0}}
                         self._send({"result": {"isError": False, "content": [{"text": json.dumps(payload)}]}})

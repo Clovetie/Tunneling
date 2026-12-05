@@ -2,9 +2,17 @@
 
 All notable changes for the Roblox Studio bridge are documented here.
 
-## Unreleased
+## 7.0.0 (2026-12-05)
+
+V7 release. Offline gates (checklist §0) all green; live Studio/tunnel acceptance
+(checklist §1, B1–B7) recorded twice with verdict `pass` (8/8), including 5× 10-second
+server-DM probes with zero `no_peer` races, truthful audit-correlated failures
+(`no_peer` / `probe_timeout` / `peer_gone`), and a mid-probe Studio-stop kill drill.
 
 ### Added
+- **V7 release gate runner** — `jobs/live_acceptance.py --v7-gate` automates checklist B1–B7 against a live Studio session with `--markdown-out`/`--json-out` and automatic token redaction; `make v7-plan` previews offline and verifies the bundled Luau toolchain.
+- **Bundled official Luau 0.748** — checksum-pinned installer scripts now record SHA-256-verified binary hashes in `tools/luau-version.txt`; the bundled Linux executables are refreshed to 0.748 (B7 verifies).
+- **Release packaging verification** — `build_release.py --verify/--verify-after` plus SHA-256 `stateSha256` backup integrity, symlink rejection, and mode-`0600` atomic bus persistence.
 - **Read-only multi-edit plan** — `multi_edit(planOnly=true)` computes an ordered script-edit diff/hash/syntax preview and returns apply arguments pinned to the source hash; it does not write to Studio or create missing scripts.
 - **QA task-551d87e8 follow-up note** — records local suite/task-path evidence and explicitly lists what still needs the operator's Place1/tunnel session; the referenced QA report itself was not present in this checkout.
 - **Self-test timeout and truthful per-tool coverage** — the internal regression-suite timeout defaults to 600 seconds (maximum 900); tools without executed end-to-end fixtures report `not_measured` rather than false `fail`. Long-running modern MCP tools (`self_test`, test runners, and playtest scenarios) return a task handle immediately when their estimate exceeds the 90-second HTTP safety window; poll via `tasks/get`. Legacy clients retain the existing inline behavior.

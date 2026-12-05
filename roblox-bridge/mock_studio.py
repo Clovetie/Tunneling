@@ -37,7 +37,7 @@ TOKEN = os.environ.get("BRIDGE_TOKEN") or PLACEHOLDER_TOKEN
 #: ArenaBridge.lua: the mock stands in for that plugin, reports this as its
 #: `pluginVersion` in every info result, and registers it as `pv` like the real
 #: one does — which is what /api/peers and the studio strip display.
-PLUGIN_VERSION = os.environ.get("MOCK_PLUGIN_VERSION", "6.5.0")
+PLUGIN_VERSION = os.environ.get("MOCK_PLUGIN_VERSION", "7.0.0")
 
 PLACE = os.environ.get("MOCK_PLACE", "DemoPlace (simulated Studio v%s)" % PLUGIN_VERSION)
 # The engine build the mock pretends to be, reported by playtest_caps. Real

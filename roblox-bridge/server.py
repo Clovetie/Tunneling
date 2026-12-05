@@ -72,7 +72,7 @@ from telemetry import Telemetry
 from tunnel_manager import TunnelManager
 import webtools
 
-VERSION = "6.5.0"
+VERSION = "7.0.0"
 PEER_ONLINE_WINDOW = 5.0  # play DataModel peers are transient; do not route work to stale peers
 DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB ceiling for .rbxlx / batch image uploads
 HERE = Path(__file__).resolve().parent
@@ -1519,6 +1519,16 @@ class BridgeState:
             job["finished"] = now
             start_t = job.get("claimed") or job["created"]
             job["duration_ms"] = round((now - start_t) * 1000, 1)
+            # The plugin just answered for this peer, which is proof of
+            # liveness. During a long job the peer cannot poll, so its
+            # lastPoll ages past PEER_ONLINE_WINDOW; the moment the job
+            # settles the peer would read offline and an immediate
+            # follow-up submit would hit a no_peer gap until the next poll
+            # arrives. Touch lastPoll here (same discipline as poll_for_job)
+            # so the peer is routable again the instant its job settles.
+            settled_by = body.get("peerId") or job.get("claimedBy")
+            if settled_by and settled_by in self.peers:
+                self.peers[settled_by]["lastPoll"] = now
             evt = self.job_events.get(jid)
             if job.get("type") == "playtest" and isinstance(job.get("payload"), dict):
                 if job["payload"].get("action") in ("stop", "force_stop", "cleanup"):
