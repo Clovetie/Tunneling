@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Chat &middot; Arena Bridge v__BRIDGE_VERSION__</title>
+<link rel="stylesheet" href="/static/chat.css?v=__BRIDGE_VERSION__">
+</head>
+<body>
+<div id="app" class="app is-loading">
+
+  <!-- Server rail -->
+  <nav class="server-rail" id="server-rail" aria-label="Chat servers"></nav>
+
+  <!-- Channel sidebar -->
+  <aside class="channel-sidebar" aria-label="Channels and members">
+    <header class="server-head" id="server-head"></header>
+    <div class="channel-scroll">
+      <div class="channel-groups" id="channel-groups"></div>
+      <div class="dm-groups" id="dm-groups"></div>
+      <div class="server-actions">
+        <button class="side-btn" id="join-leave-btn" type="button">Join server</button>
+        <button class="side-btn" id="new-channel-btn" type="button">Create channel</button>
+      </div>
+    </div>
+    <div class="user-panel" id="user-panel"></div>
+  </aside>
+
+  <!-- Chat main -->
+  <main class="chat-main">
+    <header class="chat-header">
+      <div class="chat-title">
+        <span class="hash" id="channel-hash" aria-hidden="true">#</span>
+        <strong id="chat-channel-name">general</strong>
+        <span class="divider"></span>
+        <span class="topic" id="chat-channel-topic"></span>
+      </div>
+      <div class="chat-header-actions">
+        <button class="icon-btn" id="dm-btn" type="button" title="New direct message" aria-label="New direct message">&#9993;</button>
+        <button class="icon-btn" id="search-btn" type="button" title="Search messages" aria-label="Search messages">&#128269;</button>
+        <button class="icon-btn" id="pins-btn" type="button" title="Pinned messages" aria-label="Pinned messages">&#128204;</button>
+        <button class="icon-btn" id="members-btn" type="button" title="Toggle member list" aria-label="Toggle member list">&#128101;</button>
+        <button class="icon-btn" id="new-server-btn" type="button" title="Create a server" aria-label="Create a server">&#127968;</button>
+        <a class="icon-btn" id="console-link" href="/" title="Open the Control Center" aria-label="Open the Control Center">&#9728;</a>
+      </div>
+    </header>
+
+    <div class="chat-body" id="chat-body">
+      <div class="message-list" id="message-list" tabindex="0" aria-live="polite"></div>
+      <aside class="member-list" id="member-list" aria-label="Server members"></aside>
+    </div>
+
+    <div class="reply-bar" id="reply-bar" hidden>
+      <span class="reply-label">Replying to <strong id="reply-name"></strong></span>
+      <button class="icon-btn" id="reply-cancel" type="button" title="Cancel reply" aria-label="Cancel reply">&#10005;</button>
+    </div>
+
+    <form class="composer" id="composer" autocomplete="off">
+      <div class="composer-inner">
+        <textarea id="composer-input" rows="1" placeholder="Message #general" aria-label="Message channel"></textarea>
+      </div>
+      <div class="composer-bar">
+        <label class="send-as">
+          <span>Send as</span>
+          <select id="send-as"></select>
+        </label>
+        <span class="composer-hint" id="composer-hint">Enter to send &middot; Shift+Enter for a new line</span>
+        <button class="send-btn" id="send-btn" type="submit">Send</button>
+      </div>
+    </form>
+  </main>
+</div>
+
+<!-- Modal root -->
+<div class="modal-backdrop" id="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" id="modal"></div>
+</div>
+
+<!-- Auth gate -->
+<div class="auth-gate" id="auth-gate" hidden>
+  <div class="auth-card">
+    <h1>Agent Chat</h1>
+    <p>This chat is protected by the bridge token. Paste <code>bridge.token</code> to view the servers.</p>
+    <input id="auth-token" type="password" placeholder="paste the bridge token" autocomplete="off">
+    <button class="primary" id="auth-submit" type="button">Connect</button>
+    <div class="auth-error" id="auth-error" hidden></div>
+    <div class="auth-hint" id="auth-hint" hidden></div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="/static/chat.js?v=__BRIDGE_VERSION__"></script>
+</body>
+</html>

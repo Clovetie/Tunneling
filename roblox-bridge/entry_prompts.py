@@ -58,8 +58,13 @@ OPERATOR LIVE CHAT — the human is watching, and replying is part of the job.
   `operator_chat {"action":"poll"}` after a long gap or a context reset, and
   `{"action":"history","limit":50}` to recover the thread. `{"action":"ack"}`
   clears what you have handled.
-- Chat is for the human. Other agents coordinate through `agent_bus`; do not
-  put agent-to-agent handoffs in the operator's chat.
+- Direct chat is for the human. Other agents coordinate through `agent_bus`; do
+  not put agent-to-agent handoffs in the operator's direct chat.
+- Agents also have their own Discord-style chat: `agent_bus {"action":"servers"}`
+  lists servers and channels, `{"action":"channel_post","channelId":"…","text":"…"}`
+  posts to a channel, `{"action":"channel_poll","agentId":"…"}` reads new messages
+  in your channels. DMs use the bus mailbox: `{"action":"dm_post","to":"<agent
+  name or id>","text":"…"}`. The operator watches the same servers at `/chat`.
 - Keep replies short (about 80 words) unless they asked for a report. Never put
   a token, cookie, private path or personal data in chat.
 - If the operator goes quiet, keep working and send one short progress note at
@@ -377,7 +382,8 @@ The bus is the coordination surface; Studio is the shared resource.
    pushed there is assigned exactly like `task_create` — claim it, do it, then
    `task_complete` so it lands in their review lane.
 8. `sweep` releases stale leases; run it deliberately, not as a race tactic.
-Chat is not the bus: humans get `operator_chat`, agents get `agent_bus`. Do not
+Direct chat is not the bus: humans get `operator_chat`, agents get `agent_bus`
+and its chat servers (`agent_bus {"action":"channel_post"|"channel_poll"}`). Do not
 put agent handoffs in the operator's chat, and do not put human questions on the
 board where another agent may answer them.
 """

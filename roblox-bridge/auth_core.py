@@ -68,13 +68,15 @@ ADMIN_PATHS = {"/api/tokens", "/api/plugin/download"}
 
 #: Routes that are public by design: they carry no credential and no secret.
 #: `/` and `/static/*` are the dashboard shell (its data comes from `/api/*`),
-#: `/.well-known/*` is MCP discovery, and `/api/health` is a liveness probe that
-#: the tunnel, CI and a browser can hit before any token exists. The two
-#: `/api/kit/*` search routes serve the CC0 asset/icon *index* (names, licences,
-#: sizes, thumbnails) and never call `_require`; the dashboard gallery renders
-#: from them before it has a token, so declaring a `read` floor there would have
-#: advertised a rule the handler does not enforce.
-PUBLIC_PATHS = {"/", "/static", "/api/health", "/.well-known",
+#: `/chat` is the Agent Chat shell (its data comes from `/api/chat-servers`,
+#: which does require `read`), `/.well-known/*` is MCP discovery, and
+#: `/api/health` is a liveness probe that the tunnel, CI and a browser can hit
+#: before any token exists. The two `/api/kit/*` search routes serve the CC0
+#: asset/icon *index* (names, licences, sizes, thumbnails) and never call
+#: `_require`; the dashboard gallery renders from them before it has a token, so
+#: declaring a `read` floor there would have advertised a rule the handler does
+#: not enforce.
+PUBLIC_PATHS = {"/", "/chat", "/static", "/api/health", "/.well-known",
                 "/api/kit/cloud-icons", "/api/kit/assets"}
 
 #: Routes whose floor depends on the query or on who is asking, so they declare

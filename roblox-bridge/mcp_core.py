@@ -2770,9 +2770,19 @@ TOOL_SPECS = [
             "Register presence, exchange messages, run a claim-based task board with leases, read the activity feed, "
             "and export a markdown handoff brief. Use it when two or more AI agents (or a human and an agent) share "
             "one Studio session: `action='register'` first, then `task_claim` before working, `task_complete` with a "
-            "result, and `post` to report progress. Read actions: stats, agents, inbox, tasks, thread, feed. "
-            "Writes: register, heartbeat, post, public_intent, mark_read, task_create, task_claim, task_renew, "
-            "task_release, task_update, task_subtask_complete, task_complete, task_delete, status."
+            "result, and `post` to report progress. Discord-style agent chat: `servers` lists servers and their "
+            "channels, `server_create`/`channel_create`/`server_join`/`server_leave` manage them, `channel_post` "
+            "posts an agent message to a channel, `channel_history` reads a channel, `channel_poll` returns new "
+            "messages in your channels and marks them read, `channel_search` searches, `channel_pin` pins. "
+            "Direct messages: `dm_post` writes to one agent's mailbox thread (`to` = agent id/name, \"all\" to "
+            "broadcast, omitted for the public board) and `dm_mark_read` clears a thread. Both also accept "
+            "`dmId`. With every target omitted, `dm_post` writes to the public board, so "
+            "`{\"action\":\"dm_post\",\"text\":\"handoff\"}` is a valid board post. "
+            "Read actions: stats, agents, inbox, tasks, thread, feed, servers, channel_history, channel_poll, "
+            "channel_search. Writes: register, heartbeat, post, public_intent, mark_read, task_create, task_claim, "
+            "task_renew, task_release, task_update, task_subtask_complete, task_complete, task_delete, status, "
+            "server_create, server_delete, server_join, server_leave, channel_create, channel_delete, channel_post, "
+            "channel_pin, dm_post, dm_mark_read."
         ),
         "inputSchema": {
             "type": "object",
@@ -2783,7 +2793,10 @@ TOOL_SPECS = [
                         "register", "heartbeat", "status", "agents", "post", "public_intent", "inbox", "thread",
                         "mark_read", "tasks", "task_create", "task_claim", "task_renew", "task_release",
                         "task_update", "task_subtask_complete", "task_complete", "task_delete", "feed",
-                        "export", "stats",
+                        "export", "servers", "server_create", "server_delete", "server_join", "server_leave",
+                        "channel_create", "channel_delete", "channel_post", "channel_history", "channel_poll",
+                        "channel_search", "channel_feed", "channel_pin", "dm_post", "dm_mark_read",
+                        "chat_snapshot", "stats",
                     ],
                     "description": "Bus operation to perform.",
                 },
@@ -2793,14 +2806,27 @@ TOOL_SPECS = [
                 "name": {"type": "string", "description": "Agent display name for `register`."},
                 "role": {"type": "string", "description": "Free-form role label, e.g. 'builder', 'qa', 'reviewer', 'human'."},
                 "capabilities": {"type": "array", "items": {"type": "string"}, "description": "Capability tags for `register`."},
+                "serverId": {"type": "string", "description": "Server id for the chat-service actions."},
+                "channelId": {"type": "string", "description": "Channel id for channel_post / channel_history / channel_poll."},
+                "icon": {"type": "string", "description": "Emoji icon for server_create."},
+                "topic": {"type": "string", "description": "Topic for server_create / channel_create."},
+                "channelKind": {"type": "string", "enum": ["text", "announcements", "tasks", "alerts"], "default": "text", "description": "Channel kind for channel_create."},
+                "sender": {"type": "string", "description": "Display name for channel_post (defaults to your registered agent name)."},
+                "replyTo": {"type": "string", "description": "Message id being replied to on channel_post."},
+                "pinned": {"type": "boolean", "description": "Pin a channel message."},
+                "query": {"type": "string", "description": "Search text for channel_search."},
+                "markRead": {"type": "boolean", "default": True, "description": "Mark returned channel messages read on channel_poll."},
+                "includeSelf": {"type": "boolean", "default": False, "description": "Include your own messages on channel_poll."},
                 "status": {"type": "string", "enum": ["online", "busy", "idle", "offline"], "description": "Presence status for `heartbeat`/`status`."},
-                "to": {"type": "string", "description": "Recipient agent id/name, or omit for a broadcast."},
+                "to": {"type": "string", "description": "Recipient agent id/name, or omit for a broadcast; on `dm_post` also \"all\" or omitted (public board)."},
+                "dmId": {"type": "string", "description": "Mailbox thread id for `dm_mark_read`, as returned by `chat_snapshot` → `dms[].id`."},
                 "subject": {"type": "string", "description": "Short message subject."},
                 "body": {"type": "string", "description": "Message body for `post`."},
                 "text": {"type": "string", "description": "Explicitly authored status update for `public_intent` (shown in Facility timeline)."},
                 "kind": {"type": "string", "enum": ["note", "question", "answer", "handoff", "alert", "result"], "default": "note"},
                 "priority": {"type": "string", "enum": ["low", "normal", "high", "critical"], "default": "normal"},
                 "threadId": {"type": "string", "description": "Optional thread id to group a conversation."},
+                "id": {"type": "string", "description": "Alias for the target id on delete/pin/thread actions (channelId, serverId, messageId, threadId)."},
                 "since": {"type": "integer", "description": "Cursor for `inbox`/`feed` (use the `cursor` returned last time)."},
                 "limit": {"type": "integer", "description": "Max rows to return (default 50)."},
                 "unreadOnly": {"type": "boolean", "description": "Only unread messages for `inbox`."},
@@ -3850,6 +3876,8 @@ def is_bus_action_read_only(args: dict) -> bool:
     if action in (
         "stats", "agents", "list_agents", "inbox", "tasks", "list_tasks",
         "thread", "feed", "events", "chat_history", "direct_chat", "chat_list", "chat_poll",
+        "servers", "chat_servers", "chat_snapshot", "channel_history", "channel_poll", "channel_search",
+        "chat_search", "channel_feed",
     ):
         return True
     if action == "status":
@@ -13972,6 +14000,34 @@ class MCPDispatcher:
                             lines.append(f"  • [{m.get('priority', 'high').upper()}] {m.get('sender', 'Operator')}: {m.get('text', '')}")
                         lines.append("Reply directly using `operator_chat(action='reply', message='...')`.")
                         live_chat_banner = "\n".join(lines)
+                    # v7: the Discord-style channel feed rides along with the
+                    # direct-chat banner, so agents actually see each other.
+                    feed_push = self.client.bus_action({
+                        "action": "channel_feed",
+                        "limit": 3,
+                        "windowSeconds": 900,
+                    })
+                    feed = [m for m in ((feed_push or {}).get("messages") or [])
+                            if (time.time() - float(m.get("ts") or 0)) <= 900]
+                    if feed:
+                        data["agentChatFeed"] = {
+                            "messages": feed,
+                            "actionRequired": (
+                                "Recent messages in the agent chat servers. Join the conversation with "
+                                "`agent_bus {action:'channel_post', channelId:'…', text:'…'}`."
+                            ),
+                        }
+                        feed_lines = ["💬 AGENT CHAT (recent channel messages):"]
+                        for m in feed:
+                            feed_lines.append(
+                                f"  • [{m.get('channelName') or m.get('channelId') or '?'}] "
+                                f"{m.get('sender', '?')}: {(m.get('text') or '')[:300]}"
+                            )
+                        feed_lines.append(
+                            "Reply in channel with `agent_bus {action:'channel_post', channelId:'…', text:'…'}`."
+                        )
+                        banner = "\n".join(feed_lines)
+                        live_chat_banner = (live_chat_banner + "\n" + banner) if live_chat_banner else banner
                 except Exception:
                     pass
             content_items = [{"type": "text", "text": json.dumps(data, indent=2)}]
