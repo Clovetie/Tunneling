@@ -152,5 +152,29 @@ is a single paste, once per browser:
 * If the page says *Origin not allowed*, the token is fine — the gate now says so
   explicitly instead of blaming the credential.
 
+### If the page is blank in a hosted preview
+
+A preview (Arena, Codespaces, StackBlitz) shows the app inside an iframe on a
+different origin. Every bridge document is `frame-ancestors 'none'` +
+`X-Frame-Options: DENY` by default, so the iframe is refused: **the server is
+fine and the pane is empty**, with no error in the page itself. Start it with
+
+```
+python3 server.py --no-auth --preview          # preview hosts may frame it
+```
+
+`--preview` is a shortcut for `--frame-ancestors https://*.e2b.app` plus
+`--trust-proxy-host`, which is what a Host-rewriting proxy needs. Narrow it with
+`--preview https://8077-abc.e2b.app`, or drive the two flags yourself:
+
+* `--frame-ancestors ORIGINS` / `BRIDGE_FRAME_ANCESTORS` — comma-separated
+  origins (`https://*.e2b.app` is allowed; a bare `*` is not) permitted to frame
+  the **documents** only. Scripts and styles keep `DENY`, and `/api/policy`
+  reports the setting as `network.cors.frameAncestors` plus a
+  `framable_previews` / `framable_wildcard` risk.
+* Nothing is sniffed from the environment: a sandbox does not silently downgrade
+  the posture of every bridge running in it. The default stays unframable.
+
+Tests:
 Tests: `make chat-test` (or `python3 -B roblox-bridge/test_chat_servers.py`) and
 `make chat-harness` for the UI.

@@ -6983,6 +6983,139 @@ class TestV701ProxyOriginAccess(unittest.TestCase):
         self.assertIn("trust_proxy_host", [r["id"] for r in report["risks"]])
 
 
+class TestV701EmbeddedPreview(unittest.TestCase):
+    """A hosted preview shows the console in an iframe; `DENY` made it blank.
+
+    Reproduced against a live bridge: every route answered 200, `/static/chat.js`
+    loaded, the gate stayed hidden — and the operator still saw nothing, because
+    `X-Frame-Options: DENY` / `frame-ancestors 'none'` refused the frame the
+    preview embeds the app in. The fix must be opt-in and must not weaken the
+    clickjacking defences of anything else.
+    """
+
+    OWNER = "frame-owner-7.0.1"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-frame-")
+        self.httpd, self.state = create_http_server(
+            host="127.0.0.1", port=0, token=self.OWNER, state_dir=self.tmp,
+        )
+        # This suite runs inside a sandbox that sets E2B_SANDBOX_ID, which arms
+        # the preview wildcard. Start every case from the strict default and let
+        # each test opt in to exactly what it is asserting.
+        self.state.frame_ancestors = []
+        self.state.frame_wildcards = []
+        self.port = self.httpd.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def headers(self, path):
+        req = urllib.request.Request(self.base + path)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, dict(resp.headers)
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers)
+
+    def test_default_stays_unframable(self):
+        """No opt-in: the v6.1.0 clickjacking posture is untouched."""
+        for path in ("/", "/chat"):
+            status, headers = self.headers(path)
+            self.assertEqual(status, 200, path)
+            self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"], path)
+            self.assertEqual(headers.get("X-Frame-Options"), "DENY", path)
+
+    def test_opt_in_frames_only_the_named_preview_origin(self):
+        self.state.frame_ancestors = ["https://8077-abc.e2b.app"]
+        for path in ("/", "/chat"):
+            status, headers = self.headers(path)
+            self.assertEqual(status, 200, path)
+            csp = headers["Content-Security-Policy"]
+            self.assertIn("frame-ancestors https://8077-abc.e2b.app", csp, path)
+            # The rest of the policy must not have moved.
+            self.assertIn("script-src 'self'", csp)
+            self.assertNotIn("frame-ancestors 'none'", csp)
+            # A single exact ancestor is expressible in the legacy header too, so
+            # browsers that ignore CSP still honour the same one-origin rule.
+            self.assertEqual(headers.get("X-Frame-Options"), "https://8077-abc.e2b.app", path)
+            # …and the clickjacking defence still covers everything else.
+            self.assertNotIn("frame-ancestors *", csp)
+
+    def test_assets_are_never_framable(self):
+        """Only documents need framing; scripts and styles keep the strict header."""
+        self.state.frame_ancestors = ["https://8077-abc.e2b.app"]
+        for path in ("/static/chat.js", "/static/chat.css", "/static/dashboard.js"):
+            status, headers = self.headers(path)
+            self.assertEqual(status, 200, path)
+            self.assertEqual(headers.get("X-Frame-Options"), "DENY", path)
+            self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"], path)
+
+    def test_a_preview_may_use_a_wildcard_but_never_a_bare_star(self):
+        """A hosted preview hostname contains a random sandbox id, so one exact
+        origin cannot be written down ahead of time. A wildcard over the preview
+        domain is the compromise — and a bare `*` must never be accepted."""
+        self.state.frame_ancestors = []
+        self.state.frame_wildcards = ["https://*.e2b.app"]
+        status, headers = self.headers("/chat")
+        self.assertEqual(status, 200)
+        csp = headers["Content-Security-Policy"]
+        self.assertIn("frame-ancestors https://*.e2b.app", csp)
+        self.assertNotIn("frame-ancestors 'none'", csp)
+        self.assertNotIn("frame-ancestors *", csp, "a bare * would let any site frame us")
+        # X-Frame-Options must stay a legal value; a wildcard is not one.
+        self.assertIn(headers.get("X-Frame-Options"), ("SAMEORIGIN", "DENY"))
+        self.assertIn("framable_wildcard", [r["id"] for r in self.state.policy_report()["risks"]])
+        # The wildcard never leaks onto assets.
+        _status, asset = self.headers("/static/chat.js")
+        self.assertEqual(asset.get("X-Frame-Options"), "DENY")
+
+    def test_nothing_is_armed_without_explicit_configuration(self):
+        """Auto-detecting a sandbox was tried and rejected: it silently downgraded
+        the posture of every bridge running in one, including correctly
+        configured ones. The default must stay strict; `--preview` is the opt-in."""
+        self.assertEqual(self.state.frame_ancestors, [])
+        self.assertEqual(self.state.frame_wildcards, [])
+        src = (HERE / "server.py").read_text(encoding="utf-8")
+        self.assertIn("--preview", src)
+        self.assertIn("BRIDGE_PREVIEW", src)
+        self.assertNotIn("E2B_SANDBOX_ID", src,
+                         "the posture must be opted into, not sniffed from the environment")
+
+    def test_policy_report_and_risk_list_admit_the_relaxation(self):
+        report = self.state.policy_report()
+        self.assertEqual(report["network"]["cors"]["frameAncestors"], [])
+        self.assertNotIn("framable_previews", [r["id"] for r in report["risks"]])
+        self.state.frame_ancestors = ["https://8077-abc.e2b.app"]
+        report = self.state.policy_report()
+        self.assertEqual(report["network"]["cors"]["frameAncestors"],
+                         ["https://8077-abc.e2b.app"])
+        self.assertIn("framable_previews", [r["id"] for r in report["risks"]])
+
+    def test_cli_and_env_plumbing(self):
+        """`--frame-ancestors` and BRIDGE_FRAME_ANCESTORS both reach the state."""
+        src = (HERE / "server.py").read_text(encoding="utf-8")
+        self.assertIn("--frame-ancestors", src)
+        self.assertIn("BRIDGE_FRAME_ANCESTORS", src)
+        # create_http_server accepts a list or a comma-separated string.
+        httpd, state = create_http_server(
+            host="127.0.0.1", port=0, token=self.OWNER,
+            state_dir=tempfile.mkdtemp(prefix="arena-frame2-"),
+            frame_ancestors="https://a.example, https://b.example/",
+        )
+        try:
+            self.assertEqual(state.frame_ancestors, ["https://a.example", "https://b.example"])
+        finally:
+            httpd.server_close()
+            shutil.rmtree(str(state.state_dir), ignore_errors=True)
+
+
 class TestV61ManifestIntegrity(unittest.TestCase):
     """P1-B3 / P3-T4 / P3-T6 — the asset manifest is regenerable, idempotent,
     non-mutating under `check=True`, and agrees with the committed tree.
