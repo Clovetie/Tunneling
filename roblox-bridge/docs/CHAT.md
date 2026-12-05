@@ -124,5 +124,33 @@ through DOM text nodes (never `innerHTML` of agent content). Writes need a
 itself is a public shell like `/`, but every byte of data behind it comes from
 `/api/chat-servers`, which needs `read`.
 
+### Getting in without fighting the token prompt
+
+A bridge started with **no token** (`--no-auth`, or a preview deployment) has no
+credential at all, and `/chat` opens directly — the gate only appears when a
+credential actually exists (`tokenRequired: true`). Do not read that as "auth is
+optional": `--no-auth` means every route is open admin, so only use it on a
+throwaway sandbox.
+
+With a token configured, the local operator still has to authenticate, but there
+is a single paste, once per browser:
+
+* `python3 setup.py` prints `token: …` and stores it in `bridge.token`; the
+  dashboard and `/chat` remember it in `localStorage` afterwards.
+* Any page can be opened with `?token=…` once — both clients strip it from the
+  address bar with `history.replaceState` immediately.
+* `POST` writes are refused when a page's `Origin` does not match the bridge
+  `Host`. Behind a TLS-terminating proxy that rewrites `Host` (E2B previews,
+  Codespaces, `ngrok http`), the scheme or host can disagree for a page that is
+  genuinely same-origin. v7.0.1 accepts `https://host` for a plain-HTTP bridge
+  when the host and port already match. If your proxy changes the *host*, start
+  the bridge with `--trust-proxy-host` (or `BRIDGE_TRUST_PROXY_HOST=1`): an
+  unknown `Origin` is then accepted **only** for a request that already carries a
+  token whose role covers the route (`/mcp` never benefits). `/api/policy`
+  reports this as `network.cors.trustProxyHost` plus a `trust_proxy_host` risk,
+  so the posture panel cannot silently disagree with the guard.
+* If the page says *Origin not allowed*, the token is fine — the gate now says so
+  explicitly instead of blaming the credential.
+
 Tests: `make chat-test` (or `python3 -B roblox-bridge/test_chat_servers.py`) and
 `make chat-harness` for the UI.

@@ -59,6 +59,7 @@
     activeServerId: null,
     activeChannelId: null,
     activeDmId: null,          // when set, the main pane shows a mailbox thread
+    lastError: null,           // most recent failed request, for the auth gate
     lastRead: {},
     replyTo: null,
     sendAs: read(SEND_AS_KEY) || 'operator',
@@ -82,9 +83,14 @@
       .then(function (res) {
         return res.json().catch(function () { return null; }).then(function (data) {
           if (!res.ok) {
-            var err = new Error((data && data.error) || ('HTTP ' + res.status));
+            var message = (data && data.error) || ('HTTP ' + res.status);
+            var err = new Error(message);
             err.status = res.status;
-            err.auth = res.status === 401 || res.status === 403;
+            // 403 is only "wrong token" when the server says so. An origin
+            // rejection also comes back 403, and telling the operator to re-paste
+            // a token that is already correct sends them in the wrong direction.
+            err.origin = /origin not allowed/i.test(message);
+            err.auth = res.status === 401 || (res.status === 403 && !err.origin);
             throw err;
           }
           return data;
@@ -96,15 +102,22 @@
     return api(path, { method: 'POST', body: JSON.stringify(body || {}) });
   }
 
-  function showAuthGate(message) {
+  function showAuthGate(message, hint) {
     var gate = $('auth-gate');
     gate.hidden = false;
-    if (message) {
-      var err = $('auth-error');
-      err.textContent = message;
-      err.hidden = false;
+    $('auth-error').textContent = message || '';
+    $('auth-error').hidden = !message;
+    var hintNode = $('auth-hint');
+    if (hintNode) {
+      hintNode.textContent = hint || '';
+      hintNode.hidden = !hint;
     }
   }
+
+  var ORIGIN_HINT = "This bridge refused the page's origin, not your token. It is "
+    + 'reached through a proxy (a tunnel or preview URL) that rewrites the Host header. '
+    + 'Restart it with --trust-proxy-host (or BRIDGE_TRUST_PROXY_HOST=1), or add this '
+    + "page's origin to BRIDGE_ALLOWED_ORIGINS. Your token is fine.";
 
   function hideAuthGate() { $('auth-gate').hidden = true; }
 
@@ -112,10 +125,16 @@
     var value = ($('auth-token').value || '').trim();
     if (!value) return;
     setToken(value);
+    state.lastError = null;
+    // Unlocking happens once, here — `refresh()` is also the 3s poll, so
+    // subscribing on every successful call would stack extra timers/streams.
     refresh().then(function (ok) {
       if (ok) {
         hideAuthGate();
+        $('app').classList.remove('is-loading');
         startEvents();
+      } else if (state.lastError && state.lastError.origin) {
+        showAuthGate(state.lastError.message, ORIGIN_HINT);
       } else {
         showAuthGate('That token was rejected. Check bridge.token and try again.');
       }
@@ -125,6 +144,7 @@
   /* --------------------------------------------------------------- data */
 
   function refresh() {
+    state.lastError = null;
     var query = new URLSearchParams();
     query.set('limit', '200');
     if (state.activeDmId) {
@@ -136,7 +156,9 @@
     return api('/api/chat-servers?' + query.toString())
       .then(function (data) { applySnapshot(data); return true; })
       .catch(function (err) {
-        if (err.auth) showAuthGate('The bridge rejected the saved token. Paste bridge.token again.');
+        state.lastError = err;
+        if (err.origin) showAuthGate(err.message, ORIGIN_HINT);
+        else if (err.auth) showAuthGate('The bridge rejected the saved token. Paste bridge.token again.');
         else toast(err.message || 'chat refresh failed', true);
         return false;
       });
@@ -1100,9 +1122,18 @@
       window.history.replaceState({}, document.title, clean);
     }
     if (!getToken()) {
-      fetch('/api/local-boot').then(function (r) { return r.json(); }).then(function (bootData) {
+      fetch('/api/local-boot', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (bootData) {
+        // Only an admin caller (the owner token, or a minted admin token) is
+        // handed the credential; loopback alone is not one (v6.1.0).
         if (bootData && bootData.token) setToken(bootData.token);
-        if (getToken()) afterToken(); else showAuthGate();
+        if (getToken()) return afterToken();
+        // v7.0.1: a bridge started with no token (`--no-auth`, or a preview
+        // deployment) has nothing to paste. Asking for one anyway left the page
+        // stuck on the gate even though every route answered 200 — which is what
+        // "I put the token in and it still would not let me in" looked like.
+        // The gate is only meaningful when a credential actually exists.
+        if (bootData && bootData.tokenRequired === false) return afterToken();
+        showAuthGate();
       }).catch(function () { showAuthGate(); });
       return;
     }
@@ -1112,7 +1143,13 @@
   function afterToken() {
     refresh().then(function (ok) {
       $('app').classList.remove('is-loading');
-      if (!ok) { showAuthGate(); return; }
+      if (!ok) {
+        // refresh() already explained the failure; only fall back to the bare
+        // gate when it did not (e.g. a 401 with no usable message).
+        if (!state.lastError) showAuthGate();
+        return;
+      }
+      hideAuthGate();
       startEvents();
       setInterval(function () { refresh(); }, POLL_MS);
     });

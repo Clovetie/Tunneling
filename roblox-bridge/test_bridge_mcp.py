@@ -6832,6 +6832,157 @@ class TestV61SecurityHardening(unittest.TestCase):
 
 
 
+class TestV701ProxyOriginAccess(unittest.TestCase):
+    """A correct token must work behind a TLS-terminating preview proxy.
+
+    The reported failure, reproduced: with a token configured, pasting the right
+    token still left the console unusable. `_request_origin()` rebuilt the page
+    origin as `http://<Host>` because the proxy forwarded no `X-Forwarded-Proto`,
+    while the browser sent `Origin: https://<Host>`; `_is_allowed_origin()`
+    compared the two strings and every `POST` was answered 403 "Origin not
+    allowed" — a *credential* error message for a *scheme* mismatch, which is why
+    re-pasting the token appeared to do nothing.
+
+    The fix is narrow by design: the scheme stops being decisive when the host
+    and port already match, and an Origin outside the allowlist can only be
+    forgiven with an explicit opt-in *and* a credential whose role covers the
+    request. Being on loopback is still not a credential (v6.1.0).
+    """
+
+    OWNER = "proxy-owner-7.0.1"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-v701-")
+        self.httpd, self.state = create_http_server(
+            host="127.0.0.1", port=0, token=self.OWNER, state_dir=self.tmp,
+        )
+        self.port = self.httpd.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    #: The same page seen through a proxy that rewrites Host and terminates TLS.
+    PROXIED = {"Host": "preview.example.app", "Origin": "https://preview.example.app",
+               "Sec-Fetch-Site": "same-origin"}
+    LOCAL_PAGE = {"Sec-Fetch-Site": "same-origin"}
+
+    def raw(self, path, method="GET", body=None, token=None, headers=None):
+        hdrs = dict(headers or {})
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", "replace")
+
+    def test_a_valid_token_writes_through_a_tls_terminating_proxy(self):
+        """The reported bug: 403 "Origin not allowed" with a perfect token."""
+        write = {"action": "server_create", "name": "Proxied Guild"}
+        status, body = self.raw("/api/chat-servers", method="POST", body=write,
+                                token=self.OWNER, headers=self.PROXIED)
+        self.assertEqual(status, 200, body[:200])
+        self.assertEqual(json.loads(body)["name"], "Proxied Guild")
+
+        # Reads too, and the chat snapshot the client actually loads.
+        for path in ("/api/chat-servers", "/api/state"):
+            status, body = self.raw(path, token=self.OWNER, headers=self.PROXIED)
+            self.assertEqual(status, 200, f"{path}: {status} {body[:160]}")
+        status, body = self.raw("/api/chat-servers", method="POST",
+                                body={"action": "chat_snapshot"}, token=self.OWNER,
+                                headers=self.PROXIED)
+        self.assertEqual(status, 200, body[:200])
+
+    def test_the_scheme_is_what_changed_not_the_allowlist(self):
+        """A genuinely foreign origin is still refused: the fix was narrow."""
+        evil = dict(self.PROXIED, Origin="https://evil.example")
+        status, body = self.raw("/api/chat-servers", method="POST",
+                                body={"action": "chat_snapshot"}, token=self.OWNER,
+                                headers=evil)
+        self.assertEqual(status, 403, body[:200])
+        self.assertIn("Origin not allowed", body)
+        # …unless the operator opts in, which is still a credential-bound grant.
+        self.state.trust_proxy_host = True
+        status, body = self.raw("/api/chat-servers", method="POST",
+                                body={"action": "chat_snapshot"}, token=self.OWNER,
+                                headers=evil)
+        self.assertEqual(status, 200, body[:200])
+
+    def test_the_opt_in_never_forgives_an_anonymous_or_underprivileged_caller(self):
+        """`--trust-proxy-host` is not a bypass: the token still has to be good."""
+        self.state.trust_proxy_host = True
+        for token in (None, "wrong-token"):
+            status, body = self.raw("/api/chat-servers", method="POST",
+                                    body={"action": "chat_snapshot"}, token=token,
+                                    headers=dict(self.PROXIED, Origin="https://evil.example"))
+            self.assertIn(status, (401, 403), f"token={token!r}: {status} {body[:160]}")
+
+        # A read-scoped token is still a credential, so its GETs work — but a POST
+        # is a write verb, and the opt-in grants only what the role covers.
+        view = self.state.tokens.create("reader", role="read")
+        secret = view["token"]
+        status, text = self.raw("/api/chat-servers", token=secret,
+                                headers=dict(self.PROXIED, Origin="https://evil.example"))
+        self.assertEqual(status, 200, f"read GET: {status} {text[:160]}")
+        status, text = self.raw("/api/chat-servers", method="POST",
+                                body={"action": "chat_snapshot"}, token=secret,
+                                headers=dict(self.PROXIED, Origin="https://evil.example"))
+        self.assertEqual(status, 403, f"read POST: {status} {text[:160]}")
+        self.assertIn("Origin not allowed", text)
+
+    def test_the_opt_in_cannot_reach_agent_transport(self):
+        """A proxied page must not become a remote control for Studio."""
+        self.state.trust_proxy_host = True
+        rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        status, body = self.raw("/mcp", method="POST", body=rpc, token=self.OWNER,
+                                headers=dict(self.PROXIED, Origin="https://evil.example"))
+        self.assertEqual(status, 403, body[:200])
+
+    def test_loopback_is_still_not_a_credential(self):
+        """v6.1.0's rule survives: the local console must be told a token."""
+        self.assertEqual(self.raw("/api/chat-servers", headers=self.LOCAL_PAGE)[0], 401)
+        self.assertEqual(self.raw("/api/chat-servers", method="POST", headers=self.LOCAL_PAGE,
+                                  body={"action": "server_create", "name": "N"})[0], 401)
+
+    def test_local_boot_self_fills_only_for_an_admin_caller(self):
+        status, body = self.raw("/api/local-boot", headers=self.LOCAL_PAGE)
+        self.assertEqual(status, 200)
+        boot = json.loads(body)
+        self.assertTrue(boot["local"])
+        self.assertEqual(boot["token"], "", "an unknown local page gets no token")
+        self.assertTrue(boot["tokenWithheld"])
+
+        status, body = self.raw("/api/local-boot", headers=self.LOCAL_PAGE, token=self.OWNER)
+        self.assertEqual(json.loads(body)["token"], self.OWNER, "an admin caller self-fills")
+        # A tunnel/LAN caller is never local, whatever it claims.
+        for headers in ({"CF-Connecting-IP": "203.0.113.9"},
+                        {"X-Forwarded-For": "203.0.113.9"}):
+            boot = json.loads(self.raw("/api/local-boot", headers=dict(self.LOCAL_PAGE, **headers),
+                                       token=self.OWNER)[1])
+            self.assertFalse(boot["local"], headers)
+            self.assertEqual(boot["token"], "", headers)
+
+    def test_policy_report_admits_the_origin_relaxation(self):
+        report = self.state.policy_report()
+        self.assertFalse(report["network"]["cors"]["trustProxyHost"])
+        self.state.trust_proxy_host = True
+        report = self.state.policy_report()
+        self.assertTrue(report["network"]["cors"]["trustProxyHost"])
+        self.assertTrue(report["network"]["cors"]["proxyHostRequiresToken"])
+        self.assertIn("trust_proxy_host", [r["id"] for r in report["risks"]])
+
+
 class TestV61ManifestIntegrity(unittest.TestCase):
     """P1-B3 / P3-T4 / P3-T6 — the asset manifest is regenerable, idempotent,
     non-mutating under `check=True`, and agrees with the committed tree.

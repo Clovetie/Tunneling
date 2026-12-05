@@ -261,6 +261,13 @@ class BridgeState:
             self.allowed_origins = {str(o).strip().rstrip("/") for o in raw_origins if str(o).strip()}
         else:
             self.allowed_origins = {o.strip().rstrip("/") for o in str(raw_origins).split(",") if o.strip()}
+        # v7.0.1: preview/dev proxies (codespaces, E2B, ngrok http, any `--public-url`
+        # that differs from the Host header) put the page on one origin and forward
+        # to another. `trust_proxy_host=True` accepts that origin *only* once the
+        # caller has already presented a valid token, so it can never turn the
+        # origin guard into a free pass — see `_is_allowed_origin`.
+        raw_trust = os.environ.get("BRIDGE_TRUST_PROXY_HOST", "")
+        self.trust_proxy_host = str(raw_trust).strip().lower() in ("1", "true", "yes", "on")
         # Filled in by `create_http_server` from the *bound* socket, so a `--port 0`
         # reports the port that is actually listening rather than the one requested.
         self.bind_host = None
@@ -1943,6 +1950,14 @@ class BridgeState:
                  f"{', '.join(GATE_MODES)}, so the gate fell back to "
                  f"{gate.get('mode')!r} — it is not protecting anything.",
                  "Use one of: --require-confirm=off | destructive | write | all.")
+        if self.trust_proxy_host:
+            risk("trust_proxy_host", "info",
+                 "BRIDGE_TRUST_PROXY_HOST is on: a browser Origin that differs from this "
+                 "Host is accepted when the request also carries a valid token. Useful "
+                 "behind a preview proxy that rewrites Host; the token requirement is what "
+                 "keeps it from being a cross-origin hole.",
+                 "Turn it off (and list the real page origin in BRIDGE_ALLOWED_ORIGINS) if "
+                 "you do not sit behind such a proxy.")
         if "*" in self.allowed_origins:
             risk("cors_wildcard", "high",
                  "The CORS allowlist contains '*', so any origin may drive the bridge from "
@@ -2014,6 +2029,12 @@ class BridgeState:
                     "policy": ("explicit allowlist" if allowlist else
                                "same-origin only: the bridge's own Host header and the "
                                "active tunnel URL"),
+                    # v7.0.1: an unknown Origin is forgiven only for a caller that
+                    # already proved it holds a credential, and only when the
+                    # operator opted in. Reported here so the posture panel cannot
+                    # silently disagree with the guard.
+                    "trustProxyHost": bool(self.trust_proxy_host),
+                    "proxyHostRequiresToken": True,
                     # Exactly what `_cors_origin` does: a browser request whose Origin is
                     # allowed gets that Origin echoed back, one that is not gets "null", and
                     # a request with no Origin header (curl, Studio's HttpService, the CLI)
@@ -2180,11 +2201,47 @@ def make_http_handler(state: BridgeState):
                 return False
             return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
+        def _proxy_host_trusted(self, qs: dict = None, required: str = "read") -> bool:
+            """May an unknown Origin be forgiven because a proxy rewrote Host?
+
+            Only with `BRIDGE_TRUST_PROXY_HOST`, and only for a caller that has
+            *already* proved it holds a credential with enough role for this
+            request. Rate limits are not consumed (the real `_auth_ctx` does that
+            once), and nothing is forgiven for an anonymous request. Without this,
+            "trust the proxy host" would be a cross-origin hole: any page holding
+            a token could drive the bridge from anywhere.
+            """
+            if not state.trust_proxy_host:
+                return False
+            # Scope it: only the operator console is reachable this way. `/mcp` and
+            # the ops APIs keep the strict origin rule, so a proxied preview page
+            # with a token cannot become a remote control for Studio.
+            path = urlparse(self.path).path
+            if not (path == "/" or path.startswith("/static/") or path.startswith("/api/")):
+                return False
+            if path == "/mcp" or path.startswith("/mcp/"):
+                return False
+            if not (state.token or state.tokens.records):
+                return False
+            supplied = self._supplied_token(qs or {}, allow_query=False)
+            if not supplied:
+                return False
+            record, rate = state.tokens.authenticate(supplied, consume_rate=False)
+            if record is None or (rate and not rate.get("allowed")):
+                return False
+            return TokenStore.role_allows(record.role, required)
+
         def _is_local_convenience_request(self) -> bool:
             """Only the local dashboard/CLI gets token bootstrap or anonymous reads.
 
             Socket loopback alone is insufficient: hostile web pages can request
             localhost, and reverse proxies may connect from loopback as well.
+
+            v7.0.1: the Origin's scheme is not what makes a request local — a TLS
+            terminator in front of a plain-HTTP bridge sends `https://` for a page
+            that is genuinely same-host, and comparing it against a `http://`
+            reconstruction rejected every legitimate write. Host and port decide;
+            the scheme only has to be http or https.
             """
             if not self._is_loopback():
                 return False
@@ -2193,15 +2250,18 @@ def make_http_handler(state: BridgeState):
             try:
                 host = urlsplit("http://" + (self.headers.get("Host") or ""))
                 if (host.hostname not in ("localhost", "127.0.0.1", "::1") or
-                    (host.port or 80) != self.server.server_port or host.username is not None or
-                    host.password is not None or host.path or host.query or host.fragment):
+                        (host.port or 80) != self.server.server_port or
+                        host.username is not None or host.password is not None or
+                        host.path or host.query or host.fragment):
                     return False
                 origin = self.headers.get("Origin")
                 if origin:
                     parsed = urlsplit(origin)
-                    if (parsed.scheme != "http" or parsed.hostname != host.hostname or
-                        (parsed.port or 80) != (host.port or 80) or parsed.username is not None or
-                        parsed.password is not None or parsed.path or parsed.query or parsed.fragment):
+                    if (parsed.hostname != host.hostname or
+                            (parsed.port or 80) != (host.port or 80) or
+                            parsed.username is not None or parsed.password is not None or
+                            parsed.path or parsed.query or parsed.fragment or
+                            parsed.scheme not in ("http", "https")):
                         return False
             except ValueError:
                 return False
@@ -2213,7 +2273,7 @@ def make_http_handler(state: BridgeState):
             proto = "https" if (self.headers.get("CF-Connecting-IP") or forwarded_proto == "https") else "http"
             return f"{proto}://{host_hdr}".rstrip("/")
 
-        def _is_allowed_origin(self) -> bool:
+        def _is_allowed_origin(self, qs: dict = None, required: str = "read") -> bool:
             """DNS-rebinding and cross-origin browser request guard (MCP security spec).
 
             Non-browser clients (CLI, curl, Python SDKs, Roblox Studio HttpService)
@@ -2250,7 +2310,31 @@ def make_http_handler(state: BridgeState):
                 return False
             origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
             host_port = host.port or (443 if host.scheme == "https" else 80)
-            if parsed.hostname.lower() == (host.hostname or "").lower() and origin_port == host_port:
+            same_host = parsed.hostname.lower() == (host.hostname or "").lower()
+            if same_host and origin_port == host_port:
+                return True
+            # v7.0.1: the same host seen through a TLS terminator. A tunnel
+            # (cloudflared/ngrok) or a codespaces-style preview proxy presents the
+            # browser with `https://host` while forwarding to
+            # `http://127.0.0.1:port`, and it does not always pass
+            # `X-Forwarded-Proto`, so `_request_origin()` says `http` and the port
+            # comparison above fails. The operator then gets 403 "Origin not
+            # allowed" on every POST with a perfectly valid token — the reported
+            # "I pasted the token and it still would not let me in" bug.
+            #
+            # This is not a DNS-rebinding bypass: rebinding needs an
+            # attacker-controlled *hostname* that resolves here, and `same_host`
+            # means the Origin names the very Host the request arrived on. Only
+            # the scheme (and with it the default port) may differ.
+            if same_host and parsed.port is None:
+                return True
+            # A preview/dev proxy that rewrites Host (E2B, codespaces, ngrok http)
+            # makes Origin and Host disagree for a *legitimate* page. Trusting it
+            # unconditionally would be a cross-origin hole, so this branch only
+            # applies when the request already carried a credential with the role
+            # this route needs. `_auth_ctx` runs after this check, so ask the
+            # token store directly here; an anonymous request changes nothing.
+            if self._proxy_host_trusted(qs, required=required):
                 return True
             loopbacks = {"localhost", "127.0.0.1", "::1"}
             if (
@@ -2261,8 +2345,8 @@ def make_http_handler(state: BridgeState):
                 return True
             return False
 
-        def _check_origin(self) -> bool:
-            if self._is_allowed_origin():
+        def _check_origin(self, qs: dict = None, required: str = "read") -> bool:
+            if self._is_allowed_origin(qs, required=required):
                 return True
             state.telemetry.metrics.inc("bridge_origin_rejections_total", 1)
             self._send(403, {"error": "Origin not allowed", "origin": self.headers.get("Origin")})
@@ -2565,16 +2649,17 @@ def make_http_handler(state: BridgeState):
 
         def do_OPTIONS(self):
             url = urlparse(self.path)
+            qs = parse_qs(url.query)
             path = url.path.rstrip("/") or "/"
             is_well_known = path.startswith("/.well-known/")
-            if not is_well_known and not self._is_allowed_origin():
+            if not is_well_known and not self._is_allowed_origin(qs, required="read"):
                 return self._send(403, {"error": "Origin not allowed"})
             self._send(204, b"", public_discovery=is_well_known)
 
         def do_DELETE(self):
-            if not self._check_origin():
-                return
             url = urlparse(self.path)
+            if not self._check_origin(parse_qs(url.query), required="write"):
+                return
             path = url.path.rstrip("/") or "/"
             if path == "/mcp":
                 header_version = (self.headers.get("MCP-Protocol-Version") or "").strip()
@@ -2884,6 +2969,9 @@ def make_http_handler(state: BridgeState):
                 # still gets it, which keeps the loopback dashboard self-filling.
                 ctx, err = self._auth_ctx(qs, "read")
                 is_local = self._is_local_convenience_request()
+                # Admin-only since v6.1.0: loopback is not a credential, so an
+                # unknown local page gets no token; it is hand-off only (the
+                # dashboard's token box, `?token=`, or a minted admin token).
                 may_disclose = err is None and ctx.get("role") == "admin"
                 tools_lite = [
                     {
@@ -2919,7 +3007,7 @@ def make_http_handler(state: BridgeState):
                 )
 
             if path == "/mcp":
-                if not self._check_origin():
+                if not self._check_origin(qs):
                     return
                 ctx = self._require(qs, "read")
                 if not ctx:
@@ -3273,11 +3361,14 @@ def make_http_handler(state: BridgeState):
                 stop.set()
 
         def do_POST(self):
-            if not self._check_origin():
-                return
             url = urlparse(self.path)
             qs = parse_qs(url.query)
             path = url.path.rstrip("/") or "/"
+            # A proxy-rewritten Host is only forgiven for a credential that can
+            # actually perform this POST, so a read-only token cannot be used to
+            # write from an unknown origin.
+            if not self._check_origin(qs, required="write"):
+                return
 
             # Native MCP Streamable HTTP endpoint (JSON-RPC 2.0). The token role
             # determines whether mutating tools are advertised/callable.
@@ -4177,6 +4268,7 @@ def create_http_server(
     max_concurrent_requests: int = None,
     no_auth: bool = False,
     generate_token: bool = False,
+    trust_proxy_host: bool = None,
 ):
     """Build the HTTP server + `BridgeState`.
 
@@ -4221,6 +4313,8 @@ def create_http_server(
         allowed_origins=allowed_origins,
         max_body_bytes=max_body_bytes,
     )
+    if trust_proxy_host is not None:
+        state.trust_proxy_host = bool(trust_proxy_host)
     httpd = BoundedThreadingHTTPServer((host, port), make_http_handler(state),
                                        max_concurrent=max_concurrent_requests)
     httpd.daemon_threads = True
@@ -4248,6 +4342,11 @@ def main():
                     default=os.environ.get("BRIDGE_NO_AUTH", "") in ("1", "true", "yes"),
                     help="DANGEROUS: run without any credential. Every route becomes open admin. "
                          "Without this flag a first run generates bridge.token (mode 0600) instead.")
+    ap.add_argument("--trust-proxy-host", action="store_true",
+                    default=os.environ.get("BRIDGE_TRUST_PROXY_HOST", "") in ("1", "true", "yes", "on"),
+                    help="Accept a browser Origin that differs from this Host (codespaces/E2B/ngrok preview "
+                         "proxies) when the request already carries a valid token. Needed when a preview URL "
+                         "is not in BRIDGE_ALLOWED_ORIGINS and the proxy rewrites Host.")
     ap.add_argument("--no-generate-token", action="store_true",
                     help="Do not auto-create bridge.token on first run; start unauthenticated "
                          "(same effect as --no-auth) and say so.")
@@ -4350,6 +4449,7 @@ def main():
         auto_task_ms=args.auto_task_ms,
         no_auth=bool(args.no_auth or args.no_generate_token),
         generate_token=not args.no_generate_token,
+        trust_proxy_host=args.trust_proxy_host,
     )
     ro_str = " [READ-ONLY INSPECTOR]" if state.read_only else ""
     bound_port = srv.server_address[1]
