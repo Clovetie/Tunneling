@@ -233,15 +233,50 @@ def render_markdown(evidence):
 def _extract_probe_fields(payload):
     if not isinstance(payload, dict):
         return {}
-    result_val = payload.get("result")
-    if not isinstance(result_val, dict):
-        result_val = payload.get("value") if isinstance(payload.get("value"), dict) else {}
+    # Inline MCP results nest the Luau return table at value.result
+    # ({"value": {"ok": true, "result": {"elapsed": ...}}}); get_job/legacy
+    # shapes put it flat in result, older ones flat in value. Prefer the
+    # innermost table and fall back outward.
+    value = payload.get("value")
+    if isinstance(value, dict):
+        inner = value.get("result")
+        result_val = inner if isinstance(inner, dict) else value
+    else:
+        top = payload.get("result")
+        result_val = top if isinstance(top, dict) else {}
+    # jobId / auditSeq / claimed peer are not dedicated JSON fields: the job id
+    # appears in _log lines ("job 36737682bab1 ok (10005ms)") and failures carry
+    # them inside the error string ("probe_timeout: ...; job=X; auditSeq=30;
+    # claimedBy=peer"). Parse them so correlation is truthful about what the
+    # bridge actually reports.
+    logs = payload.get("_logs")
+    log_text = " ".join(str(x) for x in logs) if isinstance(logs, list) else str(logs or "")
+    error_text = str(payload.get("error") or "")
+    haystack = f"{log_text} {error_text}"
+    job_id = payload.get("jobId") or payload.get("id")
+    if not job_id:
+        m = re.search(r"job[= ]([0-9a-fA-F]{6,})", haystack)
+        job_id = m.group(1) if m else None
+    audit_seq = payload.get("auditSeq")
+    if audit_seq is None:
+        m = re.search(r"auditSeq=(\d+)", haystack)
+        audit_seq = int(m.group(1)) if m else None
+    peer_id = payload.get("peerId") or payload.get("peer")
+    if not peer_id:
+        m = re.search(r"claimedBy=([\w-]+)", haystack)
+        peer_id = m.group(1) if m else None
+    if error_text.startswith("probe_timeout"):
+        error_code = "probe_timeout"
+    elif error_text.startswith("peer_gone"):
+        error_code = "peer_gone"
+    else:
+        error_code = payload.get("code") or payload.get("errorCode") or payload.get("reason")
     return {
         "status": payload.get("status") or ("done" if payload.get("ok") else "error"),
-        "peerId": payload.get("peerId") or payload.get("peer"),
-        "jobId": payload.get("jobId") or payload.get("id"),
-        "auditSeq": payload.get("auditSeq"),
-        "errorCode": payload.get("code") or payload.get("errorCode"),
+        "peerId": peer_id,
+        "jobId": job_id,
+        "auditSeq": audit_seq,
+        "errorCode": error_code,
         "error": payload.get("error"),
         "value": result_val,
     }
