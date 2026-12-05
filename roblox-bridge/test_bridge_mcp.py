@@ -859,6 +859,61 @@ class TestServerDmJobHardening(unittest.TestCase):
             st.tunnel.stop()
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_completed_job_touches_peer_liveness_no_post_probe_gap(self):
+        """A peer that just completed a long job must be routable immediately.
+
+        Live evidence (2026-12-05, Studio play session): during a 10s server
+        probe the plugin cannot poll, so lastPoll ages past PEER_ONLINE_WINDOW;
+        the instant the job completed, /api/peers reported online=False
+        ageSeconds=10.25 and an immediate follow-up execute_luau raced into a
+        no_peer gap until the next poll landed (~2s later). The completion
+        answer itself is proof of liveness, so complete_job touches lastPoll.
+        """
+        st, tmp = self._new_state()
+        try:
+            peer = st.record_poll({"peer": ["srv"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+            job, done = st.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=30)
+            st.poll_for_job(peer, wait_seconds=0.01)
+            # Heartbeat starvation while busy: the plugin cannot poll mid-job.
+            with st.lock:
+                st.peers[peer["peerId"]]["lastPoll"] = time.time() - 10.25
+            st.complete_job({"id": job["id"], "ok": True,
+                             "result": {"returned": '{"elapsed":10.0}', "stdout": "", "stderr": ""},
+                             "peerId": peer["peerId"], "dm": "server"})
+            self.assertTrue(done.is_set())
+            # Right after completion the peer must satisfy the submit_job live
+            # filter (online, not busy, ageSeconds <= PEER_ONLINE_WINDOW) so an
+            # immediate follow-up submit cannot hit the no_peer gap.
+            with st.lock:
+                rows = st._active_peers_unlocked()
+            row = next(p for p in rows if p["peerId"] == peer["peerId"])
+            self.assertTrue(row["online"], "peer reads offline right after completing a job")
+            self.assertLess(float(row["ageSeconds"]), 5.0)
+            self.assertFalse(row["busy"])
+        finally:
+            st._reaper_stop.set()
+            st.tunnel.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_completed_job_touch_does_not_resurrect_evicted_peer(self):
+        st, tmp = self._new_state()
+        try:
+            peer = st.record_poll({"peer": ["srv"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+            job, done = st.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=30)
+            st.poll_for_job(peer, wait_seconds=0.01)
+            with st.lock:
+                st.peers.pop(peer["peerId"])  # peer vanished (Studio stopped) before answering
+            st.complete_job({"id": job["id"], "ok": True,
+                             "result": {"returned": '{"elapsed":10.0}', "stdout": "", "stderr": ""},
+                             "peerId": peer["peerId"], "dm": "server"})
+            self.assertTrue(done.is_set())
+            with st.lock:
+                self.assertNotIn(peer["peerId"], st.peers)  # no zombie peer row
+        finally:
+            st._reaper_stop.set()
+            st.tunnel.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class TestWorkflowLeaseContention(unittest.TestCase):
     """Lease races at the exact expiry boundary, lapsed-owner renew/release,
