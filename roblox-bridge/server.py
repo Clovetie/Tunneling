@@ -268,6 +268,17 @@ class BridgeState:
         # origin guard into a free pass — see `_is_allowed_origin`.
         raw_trust = os.environ.get("BRIDGE_TRUST_PROXY_HOST", "")
         self.trust_proxy_host = str(raw_trust).strip().lower() in ("1", "true", "yes", "on")
+        # v7.0.1: a hosted preview (Arena, Codespaces, StackBlitz) shows the app
+        # INSIDE an iframe on a different origin. `X-Frame-Options: DENY` and
+        # `frame-ancestors 'none'` make that iframe blank, so the operator sees a
+        # working server and an empty preview. Opt in for those hosts only.
+        raw_frame = os.environ.get("BRIDGE_FRAME_ANCESTORS", "").strip()
+        self.frame_ancestors = [o.strip().rstrip("/") for o in raw_frame.split(",") if o.strip()]
+        # A prepackaged sandbox knows its own preview domain, so the operator does
+        # not have to paste an origin containing a random id. `*` is deliberately
+        # not accepted: it would let any site frame the console.
+        raw_patterns = os.environ.get("BRIDGE_FRAME_PATTERNS", "").strip()
+        self.frame_wildcards = [p.strip().rstrip("/") for p in raw_patterns.split(",") if p.strip()]
         # Filled in by `create_http_server` from the *bound* socket, so a `--port 0`
         # reports the port that is actually listening rather than the one requested.
         self.bind_host = None
@@ -1958,6 +1969,20 @@ class BridgeState:
                  "keeps it from being a cross-origin hole.",
                  "Turn it off (and list the real page origin in BRIDGE_ALLOWED_ORIGINS) if "
                  "you do not sit behind such a proxy.")
+        if self.frame_wildcards:
+            risk("framable_wildcard", "medium",
+                 "BRIDGE_FRAME_PATTERNS is set, so the console may be framed by preview hosts "
+                 f"matching {', '.join(self.frame_wildcards)}. Any other site is still refused "
+                 "by the browser.",
+                 "Set BRIDGE_FRAME_ANCESTORS to one exact preview origin instead, or unset "
+                 "BRIDGE_FRAME_PATTERNS.")
+        if self.frame_ancestors:
+            risk("framable_previews", "info",
+                 "BRIDGE_FRAME_ANCESTORS is set, so the console documents may be framed by "
+                 f"{', '.join(self.frame_ancestors)}. That is what makes an embedded preview "
+                 "visible; any other site is still refused by the browser.",
+                 "Clear BRIDGE_FRAME_ANCESTORS to return to `frame-ancestors 'none'` / "
+                 "X-Frame-Options: DENY.")
         if "*" in self.allowed_origins:
             risk("cors_wildcard", "high",
                  "The CORS allowlist contains '*', so any origin may drive the bridge from "
@@ -2035,6 +2060,9 @@ class BridgeState:
                     # silently disagree with the guard.
                     "trustProxyHost": bool(self.trust_proxy_host),
                     "proxyHostRequiresToken": True,
+                    # Where the console may be embedded. Empty means the strict
+                    # default: not framable at all.
+                    "frameAncestors": list(self.frame_ancestors) + list(self.frame_wildcards),
                     # Exactly what `_cors_origin` does: a browser request whose Origin is
                     # allowed gets that Origin echoed back, one that is not gets "null", and
                     # a request with no Origin header (curl, Studio's HttpService, the CLI)
@@ -2425,7 +2453,8 @@ def make_http_handler(state: BridgeState):
             if str(ctype).split(";")[0].strip().lower() in (
                 "text/html", "application/javascript", "text/javascript", "text/css"
             ):
-                for hk, hv in SECURITY_HEADERS.items():
+                is_html = str(ctype).split(";")[0].strip().lower() == "text/html"
+                for hk, hv in security_headers_for(state, is_html).items():
                     if hk == "X-Content-Type-Options":
                         continue
                     self.send_header(hk, hv)
@@ -3979,6 +4008,36 @@ SECURITY_HEADERS = {
     "Cross-Origin-Opener-Policy": "same-origin",
 }
 
+def security_headers_for(state, is_html: bool = False) -> dict:
+    """Security headers for a response, allowing an embedded preview when asked.
+
+    The v6.1.0 default is not framable at all (`frame-ancestors 'none'` plus
+    `X-Frame-Options: DENY`), which is right for a developer tool and fatal for a
+    hosted preview: the app is shown in an iframe on another origin, so the frame
+    is refused and the operator sees a blank pane with no error. With
+    `BRIDGE_FRAME_ANCESTORS` set, HTML documents are framable by *those* origins
+    and nothing else; static assets keep the strict header.
+    """
+    headers = dict(SECURITY_HEADERS)
+    allowed = list(getattr(state, "frame_ancestors", None) or [])
+    allowed += list(getattr(state, "frame_wildcards", None) or [])
+    if is_html and allowed:
+        ancestors = " ".join(allowed)
+        headers["Content-Security-Policy"] = (
+            DASHBOARD_CSP.replace("frame-ancestors 'none'", f"frame-ancestors {ancestors}")
+        )
+        # Legacy header: one origin only, and `frame-ancestors` wins in modern
+        # browsers, so a multi-origin list is expressed through CSP alone.
+        # CSP `frame-ancestors` is authoritative in every current browser, and it
+        # is what carries the real allowlist. The legacy header can only express
+        # SAMEORIGIN or one origin, and an invalid value would simply be ignored,
+        # so a wildcard or a list falls back to SAMEORIGIN (i.e. "no third-party
+        # framing for a browser that cannot read the CSP").
+        exact = len(allowed) == 1 and "*" not in allowed[0]
+        headers["X-Frame-Options"] = allowed[0] if exact else "SAMEORIGIN"
+    return headers
+
+
 #: The only files `/static/` will serve. A whitelist, not a path join, so a
 #: traversal in the URL cannot reach anything else on disk (v6.1.0, P0-S4).
 STATIC_ASSETS = {
@@ -4269,6 +4328,7 @@ def create_http_server(
     no_auth: bool = False,
     generate_token: bool = False,
     trust_proxy_host: bool = None,
+    frame_ancestors=None,
 ):
     """Build the HTTP server + `BridgeState`.
 
@@ -4315,6 +4375,10 @@ def create_http_server(
     )
     if trust_proxy_host is not None:
         state.trust_proxy_host = bool(trust_proxy_host)
+    if frame_ancestors is not None:
+        if isinstance(frame_ancestors, str):
+            frame_ancestors = [o.strip() for o in frame_ancestors.split(",") if o.strip()]
+        state.frame_ancestors = [str(o).strip().rstrip("/") for o in frame_ancestors if str(o).strip()]
     httpd = BoundedThreadingHTTPServer((host, port), make_http_handler(state),
                                        max_concurrent=max_concurrent_requests)
     httpd.daemon_threads = True
@@ -4347,6 +4411,17 @@ def main():
                     help="Accept a browser Origin that differs from this Host (codespaces/E2B/ngrok preview "
                          "proxies) when the request already carries a valid token. Needed when a preview URL "
                          "is not in BRIDGE_ALLOWED_ORIGINS and the proxy rewrites Host.")
+    ap.add_argument("--preview", nargs="?", const="https://*.e2b.app", default=None,
+                    metavar="ORIGINS",
+                    help="Run for a hosted preview: allow the preview's origin to frame the "
+                         "console and accept its rewritten Host. Shortcut for "
+                         "--frame-ancestors + --trust-proxy-host. Default ORIGINS: "
+                         "https://*.e2b.app; pass a comma-separated list to narrow it. "
+                         "Also accepted as BRIDGE_PREVIEW=1.")
+    ap.add_argument("--frame-ancestors", default=os.environ.get("BRIDGE_FRAME_ANCESTORS", ""),
+                    help="Comma-separated origins allowed to embed the console in an iframe "
+                         "(hosted previews). Default: none — frame-ancestors 'none'. "
+                         "Example: --frame-ancestors https://8077-abc.e2b.app")
     ap.add_argument("--no-generate-token", action="store_true",
                     help="Do not auto-create bridge.token on first run; start unauthenticated "
                          "(same effect as --no-auth) and say so.")
@@ -4413,6 +4488,11 @@ def main():
     ap.add_argument("--web-max-bytes", type=int, default=None,
                     help="Per-response body cap for web tools (default 2 MiB, hard cap 8 MiB)")
     args = ap.parse_args()
+    if args.preview is None and os.environ.get("BRIDGE_PREVIEW", "") in ("1", "true", "yes", "on"):
+        args.preview = os.environ.get("BRIDGE_FRAME_PATTERNS") or "https://*.e2b.app"
+    if args.preview is not None:
+        args.frame_ancestors = args.preview
+        args.trust_proxy_host = True
 
     # The web policy is resolved from the environment by `webtools.load_policy` on
     # every call, so the flags are applied here instead of being threaded through
@@ -4450,6 +4530,7 @@ def main():
         no_auth=bool(args.no_auth or args.no_generate_token),
         generate_token=not args.no_generate_token,
         trust_proxy_host=args.trust_proxy_host,
+        frame_ancestors=args.frame_ancestors,
     )
     ro_str = " [READ-ONLY INSPECTOR]" if state.read_only else ""
     bound_port = srv.server_address[1]

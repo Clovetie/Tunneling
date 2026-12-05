@@ -388,6 +388,10 @@ def describe_launch(server_cmd, supervised_tunnel: bool, tunnel_flavor: str,
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8077)
+    ap.add_argument("--frame-ancestors", default=os.environ.get("BRIDGE_FRAME_ANCESTORS", ""),
+                    help="Comma-separated origins allowed to embed the Control Center / chat in "
+                         "an iframe. Needed for hosted previews, which show the app framed; "
+                         "default is not framable at all.")
     ap.add_argument("--tunnel", action="store_true", help="Expose bridge + /mcp via a supervised cloudflared/ngrok tunnel")
     ap.add_argument("--tunnel-flavor", default="auto", choices=["auto", "cloudflared", "ngrok"],
                     help="Tunnel provider (default: auto-detect)")
@@ -455,6 +459,8 @@ def main():
     ]
     if args.read_only:
         server_cmd.append("--read-only")
+    if getattr(args, "frame_ancestors", None):
+        server_cmd.extend(["--frame-ancestors", args.frame_ancestors])
     if args.place_id is not None:
         server_cmd.extend(["--place-id", str(args.place_id)])
 
