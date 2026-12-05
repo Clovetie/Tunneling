@@ -1,16 +1,21 @@
 """Versioned, bounded backup/restore for the coordination bus only (stdlib)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 FORMAT = "arena-bridge-state-backup"
 VERSION = 1
 MAX_BYTES = 8 * 1024 * 1024
-ALLOWED = {"version", "saved", "seq", "agents", "messages", "events", "directChat", "pinnedDirectives", "tasks", "counters"}
+ALLOWED = {
+    "version", "saved", "seq", "agents", "messages", "events",
+    "directChat", "pinnedDirectives", "tasks", "counters",
+}
 _SECRET_KEY = re.compile(r"token|secret|password|credential|cookie|api.?key", re.I)
 
 
@@ -25,11 +30,23 @@ def _clean(value):
     return value
 
 
+def _reject_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"{label} must not be a symlink: {path}")
+
+
+def _state_digest(state: dict) -> str:
+    canonical = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def _validate_state(state):
     if not isinstance(state, dict):
         raise ValueError("backup state must be a JSON object")
     if not isinstance(state.get("seq", 0), int) or isinstance(state.get("seq", 0), bool):
         raise ValueError("state seq must be an integer")
+    if "counters" in state and not isinstance(state["counters"], dict):
+        raise ValueError("state field counters must be an object")
     for field in ("agents", "messages", "events", "directChat", "pinnedDirectives", "tasks"):
         value = state.get(field, [])
         if not isinstance(value, list):
@@ -45,21 +62,39 @@ def _validate_state(state):
 
 def create_backup(state_path, output_path):
     state_path, output_path = Path(state_path), Path(output_path)
+    _reject_symlink(state_path, "state source")
+    _reject_symlink(output_path, "backup destination")
+    if state_path.stat().st_size > MAX_BYTES:
+        raise ValueError("state source exceeds 8 MiB limit")
     raw = json.loads(state_path.read_text(encoding="utf-8"))
-    state = _validate_state({k: raw[k] for k in ALLOWED if k in raw})
-    document = {"format": FORMAT, "formatVersion": VERSION, "created": __import__("time").time(),
-                "includesCredentials": False, "state": _clean(state)}
+    state = _clean(_validate_state({k: raw[k] for k in ALLOWED if k in raw}))
+    digest = _state_digest(state)
+    document = {
+        "format": FORMAT,
+        "formatVersion": VERSION,
+        "created": time.time(),
+        "includesCredentials": False,
+        "stateSha256": digest,
+        "state": state,
+    }
     encoded = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_BYTES:
         raise ValueError("backup exceeds 8 MiB limit")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(output_path, encoded)
-    return {"ok": True, "path": str(output_path), "bytes": len(encoded), "formatVersion": VERSION,
-            "includesCredentials": False}
+    return {
+        "ok": True,
+        "path": str(output_path),
+        "bytes": len(encoded),
+        "formatVersion": VERSION,
+        "stateSha256": digest,
+        "includesCredentials": False,
+    }
 
 
 def inspect_backup(backup_path):
     p = Path(backup_path)
+    _reject_symlink(p, "backup file")
     if p.stat().st_size > MAX_BYTES:
         raise ValueError("backup exceeds 8 MiB limit")
     doc = json.loads(p.read_text(encoding="utf-8"))
@@ -73,24 +108,62 @@ def inspect_backup(backup_path):
     unknown = set(state) - ALLOWED
     if unknown:
         raise ValueError("unsupported state fields: " + ", ".join(sorted(unknown)))
+    if "stateSha256" in doc:
+        expected = doc["stateSha256"]
+        actual = _state_digest(state)
+        if not isinstance(expected, str) or expected != actual:
+            raise ValueError("backup stateSha256 mismatch (file may be corrupted or modified)")
     return doc
+
+
+def verify_backup(backup_path):
+    """Read-only verification summary for operators and release checklists."""
+    p = Path(backup_path)
+    doc = inspect_backup(p)
+    state = doc["state"]
+    return {
+        "ok": True,
+        "path": str(p),
+        "bytes": p.stat().st_size,
+        "formatVersion": doc["formatVersion"],
+        "checksumVerified": "stateSha256" in doc,
+        "stateSha256": _state_digest(state),
+        "includesCredentials": False,
+        "counts": {
+            "agents": len(state.get("agents", [])),
+            "tasks": len(state.get("tasks", [])),
+            "messages": len(state.get("messages", [])),
+            "directChat": len(state.get("directChat", [])),
+            "pinnedDirectives": len(state.get("pinnedDirectives", [])),
+            "events": len(state.get("events", [])),
+        },
+    }
 
 
 def restore_backup(backup_path, state_path, *, dry_run=True, rollback_path=None):
     doc = inspect_backup(backup_path)
     target = Path(state_path)
     rollback = Path(rollback_path) if rollback_path is not None else target.with_name(target.name + ".pre-restore")
+    _reject_symlink(target, "state target")
+    _reject_symlink(rollback, "rollback file")
     if rollback.resolve() == target.resolve():
         raise ValueError("rollback path must differ from the state target")
     if dry_run:
-        return {"ok": True, "dryRun": True, "formatVersion": VERSION,
-                "target": str(target), "rollbackPath": str(rollback) if target.exists() else None,
-                "fields": sorted(doc["state"]),
-                "agents": len(doc["state"].get("agents", [])), "tasks": len(doc["state"].get("tasks", [])),
-                "credentialsRestored": False}
+        return {
+            "ok": True,
+            "dryRun": True,
+            "formatVersion": VERSION,
+            "checksumVerified": "stateSha256" in doc,
+            "target": str(target),
+            "rollbackPath": str(rollback) if target.exists() else None,
+            "fields": sorted(doc["state"]),
+            "agents": len(doc["state"].get("agents", [])),
+            "tasks": len(doc["state"].get("tasks", [])),
+            "credentialsRestored": False,
+        }
     payload = dict(doc["state"])
     payload["version"] = "6.5.0"
-    payload["saved"] = __import__("time").time()
+    payload["saved"] = time.time()
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded) > MAX_BYTES:
         raise ValueError("restored state exceeds 8 MiB limit")
@@ -104,20 +177,23 @@ def restore_backup(backup_path, state_path, *, dry_run=True, rollback_path=None)
             raise ValueError("current state exceeds 8 MiB rollback limit")
         _atomic_write(rollback, prior)
         rollback_written = True
-    try:
-        _atomic_write(target, encoded)
-    except Exception:
-        # The old state remains in the mode-0600 rollback file if replacement fails.
-        raise
-    return {"ok": True, "dryRun": False, "target": str(target),
-            "rollbackPath": str(rollback) if rollback_written else None,
-            "credentialsRestored": False}
+    # Any failure replacing target leaves the old state intact in the mode-0600 rollback file.
+    _atomic_write(target, encoded)
+    return {
+        "ok": True,
+        "dryRun": False,
+        "target": str(target),
+        "rollbackPath": str(rollback) if rollback_written else None,
+        "credentialsRestored": False,
+    }
 
 
 def rollback_restore(state_path, *, apply=False, rollback_path=None):
     """Restore the pre-restore snapshot; preserve current state for recovery/redo."""
     target = Path(state_path)
     rollback = Path(rollback_path) if rollback_path is not None else target.with_name(target.name + ".pre-restore")
+    _reject_symlink(target, "state target")
+    _reject_symlink(rollback, "rollback file")
     if not target.exists() or not rollback.exists():
         raise FileNotFoundError("current state and pre-restore rollback file must both exist")
     prior = rollback.read_bytes()
@@ -130,20 +206,22 @@ def rollback_restore(state_path, *, apply=False, rollback_path=None):
         raise ValueError("rollback file is not valid UTF-8 JSON") from exc
     _validate_state(parsed)
     redo = target.with_name(target.name + ".post-rollback")
+    _reject_symlink(redo, "redo file")
     if not apply:
-        return {"ok": True, "dryRun": True, "target": str(target),
-                "rollbackPath": str(rollback), "redoPath": str(redo)}
+        return {
+            "ok": True,
+            "dryRun": True,
+            "target": str(target),
+            "rollbackPath": str(rollback),
+            "redoPath": str(redo),
+        }
     if redo.exists():
         raise FileExistsError(f"redo file already exists; refusing to overwrite: {redo}")
     _atomic_write(redo, current)
-    try:
-        _atomic_write(target, prior)
-    except Exception:
-        # Do not lose the recovery copy if the second atomic replacement fails.
-        raise
+    # Any failure replacing target leaves the recovery copy intact in redo.
+    _atomic_write(target, prior)
     rollback.unlink()
-    return {"ok": True, "dryRun": False, "target": str(target),
-"redoPath": str(redo)}
+    return {"ok": True, "dryRun": False, "target": str(target), "redoPath": str(redo)}
 
 
 def _atomic_write(path: Path, data: bytes):
@@ -153,6 +231,7 @@ def _atomic_write(path: Path, data: bytes):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, path)
     finally:
         try:

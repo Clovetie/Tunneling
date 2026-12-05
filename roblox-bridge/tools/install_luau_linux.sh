@@ -23,4 +23,8 @@ for name in luau-compile luau-analyze; do
 done
 mv "$tools/.luau-compile.new" "$tools/luau-compile"
 mv "$tools/.luau-analyze.new" "$tools/luau-analyze"
+compile_sha="$(sha256sum "$tools/luau-compile" | awk '{print $1}')"
+analyze_sha="$(sha256sum "$tools/luau-analyze" | awk '{print $1}')"
+printf 'version=%s\narchive_sha256=%s\nluau-compile=%s\nluau-analyze=%s\n' \
+  "$version" "$expected" "$compile_sha" "$analyze_sha" > "$tools/luau-version.txt"
 echo "Installed checksum-verified official Luau ${version} tools."

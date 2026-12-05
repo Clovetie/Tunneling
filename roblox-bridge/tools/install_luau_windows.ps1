@@ -26,6 +26,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "luau-compile.exe failed to execute (exit $LASTEXITCODE)" }
     & (Join-Path $Tools 'luau-analyze.exe') --help 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "luau-analyze.exe failed to execute (exit $LASTEXITCODE)" }
+    $CompileSha = (Get-FileHash -Path (Join-Path $Tools 'luau-compile.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    $AnalyzeSha = (Get-FileHash -Path (Join-Path $Tools 'luau-analyze.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    @(
+        "version=$Version"
+        "archive_sha256=$ExpectedSha256"
+        "luau-compile.exe=$CompileSha"
+        "luau-analyze.exe=$AnalyzeSha"
+    ) | Set-Content -Path (Join-Path $Tools 'luau-version.txt') -Encoding ASCII
     Write-Host 'Installed and checksum-verified luau-compile.exe + luau-analyze.exe.' -ForegroundColor Green
     Write-Host 'The bridge will discover these tools automatically on the next MCP request.'
 }

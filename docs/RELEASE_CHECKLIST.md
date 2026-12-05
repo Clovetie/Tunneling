@@ -62,11 +62,31 @@ real Roblox Studio session and recorded with sanitized output.
 
 Record PASS/FAIL + sanitized evidence per item in `V7_STATUS.md` before tagging.
 
+**Turnkey runner (`jobs/live_acceptance.py`):**
+
+```sh
+# Offline preview (lists B1–B6 requirements + checks local bundled Luau B7):
+make v7-plan
+
+# Live B1–B7 run against a connected Studio play session (redacts token automatically):
+python3 -B jobs/live_acceptance.py --v7-gate \
+  --url http://127.0.0.1:8077 --token "$BRIDGE_TOKEN" \
+  --markdown-out handoff/v7-gate.md --json-out handoff/v7-gate.json
+
+# Live no_peer check (run with NO server-DM peer connected):
+python3 -B jobs/live_acceptance.py --v7-gate --check-no-peer \
+  --url http://127.0.0.1:8077 --token "$BRIDGE_TOKEN"
+```
+
 ## 2. Cut a release (once §1 is fully green)
 
-1. Ensure the branch is up to date and §0 is green.
+1. Ensure the branch is up to date and §0 is green (`make ci`).
 2. Bump version identifiers only after §1 is recorded as complete.
-3. Tag and publish per the project's existing release flow; announce the
+3. Build and verify the curated source archive with `make release-zip`
+   (`python3 -B roblox-bridge/tools/build_release.py --verify-after`), which
+   checks the sidecar `.sha256`, internal `MANIFEST.sha256`, path safety, and
+   absence of credentials/runtime state.
+4. Tag and publish per the project's existing release flow; announce the
    migration notes below to operators.
 
 ## 3. Migration notes
@@ -87,8 +107,13 @@ Record PASS/FAIL + sanitized evidence per item in `V7_STATUS.md` before tagging.
 
 Stop the bridge before any restore/rollback operation.
 
-- **Dry run first** (default, safe): `bus-backup restore --dry-run` (or the
-  bridge's restore path) reports what would change without writing.
+- **Verify backup integrity (read-only)**:
+  `python3 -B roblox-bridge/arena_studio.py bus-backup verify <name>.json`
+  validates schema, credential exclusion, symlink rejection, and the canonical
+  SHA-256 `stateSha256` digest without touching `bus.json`.
+- **Dry run first** (default, safe):
+  `python3 -B roblox-bridge/arena_studio.py bus-backup import <name>.json`
+  reports what would change without writing.
 - **Apply a restore**: an applied restore preserves the existing target to a
   mode-`0600` `.pre-restore` rollback file, refuses to overwrite an existing
   rollback file, and reports its path. `bus-backup rollback` has dry-run and an

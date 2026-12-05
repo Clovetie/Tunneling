@@ -63,7 +63,15 @@
   async function api(url, opts) {
     const r = await fetch(url, Object.assign({ cache: 'no-store', headers: headers() }, opts || {}));
     const d = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if (!r.ok) {
+      let msg = d.error || ('HTTP ' + r.status);
+      if (r.status === 403 && !/read.?only|scope/i.test(msg)) {
+        msg = msg + ' (read-only mode or insufficient token scope)';
+      }
+      const err = new Error(msg);
+      err.status = r.status;
+      throw err;
+    }
     return d;
   }
 
@@ -882,6 +890,39 @@
       ctrlSec.appendChild(row);
     }
     host.appendChild(ctrlSec);
+
+    // Portable work-package export (server-redacted arena-work-package/1, never executes text)
+    const pkgSec = text('div', null, 'facility-sec');
+    pkgSec.appendChild(text('h4', 'Work package'));
+    const pkgRow = text('div', null, 'wf-actions');
+    pkgRow.appendChild(makeBtn('Export JSON', '', async () => {
+      setStatus('Exporting redacted package…');
+      try {
+        const res = await api('/api/workflow', {
+          method: 'POST',
+          body: JSON.stringify({ action: 'package_export', taskId: task.taskId }),
+        });
+        const raw = JSON.stringify(res.package || res, null, 2);
+        if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && URL.createObjectURL) {
+          const blob = new Blob([raw], { type: 'application/json' });
+          const link = document.createElement('a');
+          link.href = URL.createObjectURL(blob);
+          link.download = (task.taskId || 'task') + '.package.json';
+          link.click();
+          if (URL.revokeObjectURL) setTimeout(() => URL.revokeObjectURL(link.href), 2000);
+          setStatus('Exported redacted work package for ' + task.taskId + '.');
+        } else if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(raw);
+          setStatus('Copied redacted work package JSON.');
+        } else {
+          setStatus('Package ready (' + raw.length + ' bytes).');
+        }
+      } catch (e) {
+        setStatus('Export failed: ' + e.message);
+      }
+    }));
+    pkgSec.appendChild(pkgRow);
+    host.appendChild(pkgSec);
   }
 
   function renderAgentDetail(host, agent) {
@@ -1418,6 +1459,16 @@
     }
     if (window.addEventListener) {
       window.addEventListener('resize', () => { if (state.active) renderLinks(); });
+      window.addEventListener('keydown', (e) => {
+        if (!state.active || e.key !== 'Escape') return;
+        const form = $('facility-push-form');
+        if (form && !form.hidden) {
+          form.hidden = true;
+          const btn = $('facility-push-toggle');
+          if (btn) btn.setAttribute('aria-expanded', 'false');
+          setStatus('Closed chamber composer.');
+        }
+      });
     }
     return true;
   }

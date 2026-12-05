@@ -8,7 +8,7 @@ BRIDGE := roblox-bridge
 
 .DEFAULT_GOAL := help
 
-.PHONY: help test test-fast test-unit sandbox-test sandbox web-test prompt-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness secrets ci
+.PHONY: help test test-fast test-unit sandbox-test sandbox web-test prompt-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness secrets release-zip v7-plan ci
 
 help:	## print these targets
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -82,5 +82,11 @@ harness:	## dashboard XSS/CSP contract (needs node)
 
 secrets:	## nothing credential-shaped is tracked
 	bash tools/check_secrets.sh
+
+release-zip:	## build and SHA-256-verify the curated source distribution archive
+	$(PYTHON) -B $(BRIDGE)/tools/build_release.py --verify-after
+
+v7-plan:	## offline V7 release-gate preview (B1–B6 requirements + local B7 Luau 0.748 check)
+	$(PYTHON) -B jobs/live_acceptance.py --v7-plan
 
 ci: luau lint verify kit docs-check harness secrets test	## every gate, in CI order

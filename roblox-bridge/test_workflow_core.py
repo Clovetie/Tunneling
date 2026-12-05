@@ -813,5 +813,105 @@ class TestFacilityBackendHardening(WorkflowBusFixture):
         self.assertIn("subtaskId", wf_props)
         self.assertFalse(is_tool_call_read_only("workflow_board", {"action": "complete_subtask"}))
 
+    def test_persistence_mode_0600_expiry_durability_and_subtask_reap_counter(self):
+        path = Path(self.tmp) / "bus.json"
+        task = self.bus.create_task("Durable expiry", subtasks=["Leg 1", "Leg 2"])
+        self.bus.claim_task(task["id"], self.builder["id"], lease_seconds=30)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(Path(self.tmp).glob("*.tmp")), [])
+        # Expire both primary and subtask leases and trigger via a failing renew; disk must persist expiry immediately.
+        self.bus.tasks[task["id"]]["lease"]["expiresAt"] = 1
+        self.bus.tasks[task["id"]]["participants"][self.builder["id"]]["lease"]["expiresAt"] = 1
+        with self.assertRaises(ValueError):
+            self.bus.renew_task(task["id"], self.builder["id"])
+        reloaded = AgentBus(path)
+        self.assertEqual(reloaded.tasks[task["id"]]["status"], "todo")
+        expired_events = [e for e in reloaded.feed(since=0, limit=100)["events"] if e.get("kind") == "task.lease_expired"]
+        sub_expired = [e for e in reloaded.feed(since=0, limit=100)["events"] if e.get("kind") == "task.subtask_lease_expired"]
+        self.assertEqual(len(expired_events), 1)
+        self.assertEqual(len(sub_expired), 1)
+        # Collaborator visible in list_tasks(assignee=...) and subtasksReaped persists.
+        reloaded.claim_task(task["id"], self.builder["id"], lease_seconds=3600)
+        reloaded.claim_task(task["id"], self.qa["id"], lease_seconds=3600)
+        qa_tasks = reloaded.list_tasks(assignee=self.qa["id"])["tasks"]
+        self.assertTrue(any(t["id"] == task["id"] for t in qa_tasks))
+        now = wf._now()
+        reloaded.agents[self.builder["id"]]["lastSeen"] = now - 5
+        reloaded.agents[self.qa["id"]]["lastSeen"] = now - 1000
+        reloaded.sweep_stale(offline_seconds=900, now=now)
+        reloaded_again = AgentBus(path)
+        self.assertEqual(reloaded_again.subtasks_reaped, 1)
+
+    def test_high_volume_concurrent_lease_contention_and_board_scaling(self):
+        import threading
+        import time
+
+        agents = [self.bus.register_agent(f"Worker-{i}", role="builder") for i in range(8)]
+        # 8 threads racing for 1 exclusive task: strictly 1 winner.
+        solo = self.bus.create_task("Contended solo")
+        barrier = threading.Barrier(len(agents))
+        winners = []
+        win_lock = threading.Lock()
+
+        def try_solo(aid):
+            barrier.wait()
+            try:
+                self.bus.claim_task(solo["id"], aid, lease_seconds=60)
+                with win_lock:
+                    winners.append(aid)
+            except ValueError:
+                pass
+
+        threads = [threading.Thread(target=try_solo, args=(a["id"],)) for a in agents]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(self.bus.tasks[solo["id"]]["assignee"], winners[0])
+
+        # 8 threads racing for 4 distinct subtasks: strictly 4 distinct active owners.
+        major = self.bus.create_task("Contended major", subtasks=[f"Part {i}" for i in range(4)])
+        barrier2 = threading.Barrier(len(agents))
+        sub_winners = []
+
+        def try_sub(aid):
+            barrier2.wait()
+            try:
+                self.bus.claim_task(major["id"], aid, lease_seconds=60)
+                with win_lock:
+                    sub_winners.append(aid)
+            except ValueError:
+                pass
+
+        threads2 = [threading.Thread(target=try_sub, args=(a["id"],)) for a in agents]
+        for th in threads2:
+            th.start()
+        for th in threads2:
+            th.join()
+        self.assertEqual(len(sub_winners), 4)
+        self.assertEqual(len(set(sub_winners)), 4)
+        assigned_subs = [s["assignee"] for s in self.bus.tasks[major["id"]]["subtasks"]]
+        self.assertEqual(len(set(assigned_subs)), 4)
+        self.assertNotIn(None, assigned_subs)
+
+        # 200-task board build, search & pagination stays fast and bounded.
+        mem_bus = AgentBus(persist=False)
+        for i in range(6):
+            mem_bus.register_agent(f"Scale-{i}", role="builder")
+        for i in range(200):
+            mem_bus.create_task(
+                f"Chamber {i:03d}",
+                detail="needle-alpha" if i % 10 == 0 else "routine",
+                subtasks=[f"step-{i}-a", f"step-{i}-b"] if i % 5 == 0 else None,
+            )
+        t0 = time.perf_counter()
+        page = wf.build_board(mem_bus, query="needle-alpha", limit=5, offset=5)
+        elapsed = time.perf_counter() - t0
+        self.assertEqual(page["pagination"]["filteredTotal"], 20)
+        self.assertEqual(page["pagination"]["returned"], 5)
+        self.assertEqual(page["pagination"]["nextOffset"], 10)
+        self.assertLess(elapsed, 2.0)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -20,6 +20,7 @@ or driven through the `agent_bus` MCP tool.
 
 import json
 import os
+import tempfile
 import threading
 import time
 import uuid
@@ -99,7 +100,9 @@ class AgentBus:
         self.created = _now()
         self.agents_reaped = 0
         self.tasks_reaped = 0
+        self.subtasks_reaped = 0
         self.last_sweep_at = None
+        self.last_save_error = None
         self._load()
 
     # -- persistence ---------------------------------------------------------
@@ -124,11 +127,13 @@ class AgentBus:
             counters = raw.get("counters") or {}
             self.agents_reaped = int(counters.get("agentsReaped") or 0)
             self.tasks_reaped = int(counters.get("tasksReaped") or 0)
+            self.subtasks_reaped = int(counters.get("subtasksReaped") or 0)
             self.last_sweep_at = counters.get("lastSweepAt")
 
     def _save(self):
         if not self.persist:
             return
+        tmp_name = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
@@ -144,14 +149,32 @@ class AgentBus:
                 "counters": {
                     "agentsReaped": self.agents_reaped,
                     "tasksReaped": self.tasks_reaped,
+                    "subtasksReaped": self.subtasks_reaped,
                     "lastSweepAt": self.last_sweep_at,
                 },
             }
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp, self.path)
-        except OSError:
-            pass
+            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=self.path.name + ".", suffix=".tmp", dir=str(self.path.parent))
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(encoded)
+                os.chmod(tmp_name, 0o600)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp_name, self.path)
+            tmp_name = None
+            self.last_save_error = None
+        except OSError as exc:
+            self.last_save_error = str(exc)
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     # -- internals -----------------------------------------------------------
 
@@ -186,8 +209,9 @@ class AgentBus:
         if not keeps and task.get("assignees"):
             task["assignees"] = [aid for aid in task["assignees"] if aid != agent_id]
 
-    def _expire_leases_unlocked(self):
+    def _expire_leases_unlocked(self, *, persist: bool = True) -> bool:
         now = _now()
+        changed = False
         for task in self.tasks.values():
             for aid, participant in list(task.get("participants", {}).items()):
                 lease = participant.get("lease") or {}
@@ -201,6 +225,7 @@ class AgentBus:
                     self._emit_unlocked("task.subtask_lease_expired", {
                         "taskId": task["id"], "subtaskId": expired_subtask_id, "previousAssignee": aid,
                     })
+                    changed = True
             lease = task.get("lease") or {}
             if task.get("status") == "in_progress" and lease.get("expiresAt") and lease["expiresAt"] <= now:
                 prev_owner = task.get("assignee")
@@ -211,6 +236,10 @@ class AgentBus:
                 task["leaseExpiries"] = int(task.get("leaseExpiries", 0)) + 1
                 self._prune_assignee_unlocked(task, prev_owner)
                 self._emit_unlocked("task.lease_expired", {"taskId": task["id"], "previousAssignee": prev_owner})
+                changed = True
+        if changed and persist:
+            self._save()
+        return changed
 
     # -- agents / presence ---------------------------------------------------
 
@@ -673,7 +702,12 @@ class AgentBus:
         if not include_done:
             rows = [t for t in rows if t["status"] not in ("done", "cancelled")]
         if assignee:
-            rows = [t for t in rows if t.get("assignee") == assignee or t.get("createdBy") == assignee]
+            rows = [
+                t for t in rows
+                if t.get("assignee") == assignee
+                or assignee in (t.get("assignees") or ())
+                or t.get("createdBy") == assignee
+            ]
         if tag:
             rows = [t for t in rows if tag in (t.get("tags") or [])]
         rows.sort(key=lambda t: (
@@ -1103,6 +1137,7 @@ class AgentBus:
 
             self.agents_reaped += len({r["previousAssignee"] for r in released})
             self.tasks_reaped += len(released)
+            self.subtasks_reaped += len(subtasks_released)
             self.last_sweep_at = now
             if released:
                 names = sorted({a["name"] for a in stale_agents})

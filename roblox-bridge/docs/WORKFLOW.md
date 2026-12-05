@@ -2,7 +2,7 @@
 
 _Applies to bridge `6.5.0`. Model: `roblox-bridge/workflow_core.py`. UI:
 `roblox-bridge/static/workflow_canvas.js` (Tab 9) and `roblox-bridge/static/facility.js` (Tab 10).
-Tests: `roblox-bridge/test_workflow_core.py` (43 tests), plus the canvas and Facility checks in
+Tests: `roblox-bridge/test_workflow_core.py` (45 tests), plus the canvas and Facility checks in
 `roblox-bridge/tools/dashboard_harness.js` (27 checks)._
 
 The canvas answers one question — *what is every agent doing right now, and what
