@@ -619,6 +619,397 @@ class TestServerJobLifecycle(unittest.TestCase):
         self.assertIsInstance(final.get("auditSeq"), int)
 
 
+class TestServerDmJobHardening(unittest.TestCase):
+    """Offline, deterministic coverage for the V7 server-DM hardening (PR #8).
+
+    PR #8 changed the MCP/server behaviour but left the *MCP-side* paths
+    untested. These tests pin:
+
+      * the `peer_busy` vs `no_peer`/`no_client_peer` distinction in
+        BridgeClient.submit_job (the "misleading queued timeout" fix),
+      * the execute_luau / submit_job timeout math: the plugin's bounded
+        `_timeout` probe, the +5s MCP dispatch margin, and the capped
+        (30..120s) job-watchdog margin,
+      * the reaper / playtest-eviction guarantees that keep a long (>=10s)
+        server job alive while its synchronous peer cannot heartbeat,
+      * 5-run repeatability of a 10s server probe and job<->audit correlation.
+
+    NOTE: nothing here drives a live Roblox Studio peer or the real tunnel.
+    The 10-second runtime wait is *simulated* at the job/peer-state layer;
+    the live Studio/tunnel acceptance items from the handoff remain outstanding.
+    """
+
+    # -- MCP-side: peer_busy vs no_peer surface (the "misleading queued timeout") --
+
+    def _fake_dispatch_client(self, peer_rows, sink):
+        def dispatch(action, payload):
+            if action == "peers":
+                return {"peers": peer_rows}
+            if action == "submit_job":
+                sink["body"] = payload
+                sink["count"] = sink.get("count", 0) + 1
+                return {"status": "done", "id": "job-x", "result": {"returned": "{}"}}
+            return {}
+        return BridgeClient(direct_dispatch=dispatch)
+
+    def test_submit_job_says_peer_busy_not_no_peer_for_busy_server_peer(self):
+        sink = {}
+        client = self._fake_dispatch_client(
+            [{"peerId": "p1", "dm": "server", "online": True, "busy": True, "ageSeconds": 8.0}],
+            sink,
+        )
+        res = client.submit_job("run_luau", {"code": "x"}, wait=15, dm="server")
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["reason"], "peer_busy")
+        self.assertEqual(res["error"], "A matching DataModel peer is executing another job.")
+        # A busy peer must never be mislabelled as disconnected, and no job is posted.
+        self.assertEqual(sink.get("count", 0), 0)
+
+    def test_submit_job_says_no_peer_when_no_server_peer(self):
+        sink = {}
+        client = self._fake_dispatch_client([], sink)
+        res = client.submit_job("run_luau", {"code": "x"}, wait=15, dm="server")
+        self.assertEqual(res["status"], "error")
+        self.assertEqual(res["reason"], "no_peer")
+        self.assertEqual(sink.get("count", 0), 0)
+
+    def test_submit_job_distinguishes_busy_client_peer_from_absent_client(self):
+        sink = {}
+        client = self._fake_dispatch_client(
+            [{"peerId": "c1", "dm": "client", "online": True, "busy": True, "ageSeconds": 8.0}],
+            sink,
+        )
+        busy = client.submit_job("run_luau", {"code": "x"}, wait=15, dm="client")
+        self.assertEqual(busy["reason"], "peer_busy")
+        # Now genuinely absent: fall back to the client-specific reason.
+        client.direct_dispatch = lambda action, payload: {"peers": []} if action == "peers" else {}
+        absent = client.submit_job("run_luau", {"code": "x"}, wait=15, dm="client")
+        self.assertEqual(absent["reason"], "no_client_peer")
+
+    def test_submit_job_posts_when_an_idle_server_peer_exists(self):
+        sink = {}
+        client = self._fake_dispatch_client(
+            [{"peerId": "p1", "dm": "server", "online": True, "busy": False, "ageSeconds": 1.0}],
+            sink,
+        )
+        res = client.submit_job("run_luau", {"code": "x"}, wait=15, dm="server")
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(sink["count"], 1)
+        # The job-watchdog margin is applied to server/client run_luau dispatches
+        # and floored at 30s so a short probe is always reaped after its plugin.
+        self.assertEqual(sink["body"]["timeout"], 30.0)  # min(120, max(30, 15 + 5))
+
+    def test_server_job_watchdog_margin_and_cap(self):
+        # body["timeout"] = min(120, max(30, wait + 5)): the +5 dispatch margin,
+        # floored at 30s and capped at 120s. The plugin's bounded _timeout probe
+        # therefore always fires before the server-side watchdog does.
+        cases = [
+            (15, 30.0),    # 15 + 5 = 20 -> floored to 30
+            (60, 65.0),    # 60 + 5 = 65, within cap
+            (115, 120.0),  # 115 + 5 = 120, exactly at cap
+            (200, 120.0),  # clamped to 120
+        ]
+        for wait, expected in cases:
+            sink = {}
+            client = self._fake_dispatch_client(
+                [{"peerId": "p1", "dm": "server", "online": True, "busy": False, "ageSeconds": 1.0}],
+                sink,
+            )
+            res = client.submit_job("run_luau", {"code": "x"}, wait=wait, dm="server")
+            self.assertEqual(res["status"], "done", f"wait={wait}")
+            self.assertEqual(sink["body"]["timeout"], expected, f"wait={wait} watchdog mismatch")
+
+    # -- MCP-side: execute_luau timeout math & margins --
+
+    def _capture_submit(self, client):
+        sink = {}
+        def fake_submit(*a, **k):
+            sink["args"] = (a, k)
+            return {"status": "done", "id": "j", "result": {"returned": "{}", "stdout": "", "stderr": ""}}
+        return sink, mock.patch.object(client, "submit_job", side_effect=fake_submit)
+
+    def test_execute_luau_timeout_math_and_dispatch_margin(self):
+        client = BridgeClient()
+        sink, patcher = self._capture_submit(client)
+        with patcher:
+            execute_tool(client, "execute_luau",
+                         {"code": "local t0=os.clock(); task.wait(10); return {elapsed=os.clock()-t0}",
+                          "timeout": 10, "dm": "server", "validateSyntax": False})
+        pos, kw = sink["args"]
+        self.assertEqual(kw["dm"], "server")
+        # Plugin probe gets the requested timeout; the MCP side waits timeout + 5 (capped 120).
+        self.assertEqual(pos[1]["_timeout"], 10.0)
+        self.assertEqual(kw["wait"], 15.0)
+
+    def test_execute_luau_timeout_clamped_to_120(self):
+        client = BridgeClient()
+        sink, patcher = self._capture_submit(client)
+        with patcher:
+            execute_tool(client, "execute_luau",
+                         {"code": "task.wait(1)", "timeout": 300, "dm": "server", "validateSyntax": False})
+        pos, kw = sink["args"]
+        self.assertEqual(pos[1]["_timeout"], 120.0)
+        self.assertEqual(kw["wait"], 120.0)  # min(120, 120 + 5)
+
+    # -- MCP-side: playtest (death/respawn) probes share the same margin --
+
+    def test_playtest_probes_use_probe_timeout_and_dispatch_margin(self):
+        # The death/respawn / clock-progression probes the user reported failing are
+        # submitted through run_playtest_scenario as server/client run_luau jobs. They
+        # must inherit the same bounded _timeout and +5s dispatch margin (PR #8).
+        captured = []
+        def fake_submit(*a, **k):
+            captured.append((a, k))
+            return {"status": "done", "id": "j", "result": {"returned": "{}", "stdout": "", "stderr": ""}}
+        client = BridgeClient()
+        client.peers = lambda: {"peers": [
+            {"peerId": "srv", "dm": "server", "online": True, "busy": False, "ageSeconds": 1.0,
+             "playerCount": 1, "hasClient": True},
+            {"peerId": "cli", "dm": "client", "online": True, "busy": False, "ageSeconds": 1.0},
+        ]}
+        with mock.patch.object(client, "submit_job", side_effect=fake_submit):
+            execute_tool(client, "run_playtest_scenario",
+                         {"mode": "play", "serverCode": "task.wait(2)", "clientCode": "task.wait(2)",
+                          "timeout": 30, "warmupSeconds": 0})
+        probes = [(a, k) for (a, k) in captured if a and a[0] == "run_luau"]
+        self.assertEqual(len(probes), 2, msg=[(a, k) for (a, k) in captured])
+        for (a, k) in probes:
+            self.assertEqual(a[1]["_timeout"], 30.0)
+            self.assertEqual(k["wait"], 35.0)  # min(120, 30 + 5)
+            self.assertIn(k["dm"], ("server", "client"))
+
+    # -- Server-side: a long (>=10s) job on a stale, busy peer must survive --
+
+    def _new_state(self):
+        tmp = tempfile.mkdtemp(prefix="arena-server-dm-")
+        return BridgeState(state_dir=tmp), tmp
+
+    def test_reaper_keeps_running_job_whose_peer_is_stale_and_busy(self):
+        st, tmp = self._new_state()
+        try:
+            peer = st.record_poll({"peer": ["srv"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+            job, _done = st.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=60)
+            with st.lock:
+                st.jobs[job["id"]].update({"status": "running", "claimedBy": peer["peerId"],
+                                           "claimed": time.time() - 8})
+                st.peers[peer["peerId"]]["lastPoll"] = time.time() - 8  # stale: past PEER_ONLINE_WINDOW
+            # The heartbeat is stale, but a busy peer must still read as online + busy.
+            with st.lock:
+                rows = st._active_peers_unlocked()
+            row = next(p for p in rows if p["peerId"] == peer["peerId"])
+            self.assertTrue(row["online"])
+            self.assertTrue(row["busy"])
+            self.assertEqual(row["currentJobId"], job["id"])
+            # A reaper sweep must NOT orphan-requery or time out the in-flight job.
+            st.reap_jobs()
+            with st.lock:
+                self.assertEqual(st.jobs[job["id"]]["status"], "running")
+            # And the playtest eviction must not tear the busy worker down.
+            self.assertEqual(st.evict_playtest_peers("playtest_job_completed")["evictedPeers"], 0)
+        finally:
+            st._reaper_stop.set()
+            st.tunnel.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_ten_second_server_probe_repeatability_and_audit_correlation(self):
+        for i in range(5):
+            st, tmp = self._new_state()
+            try:
+                peer = st.record_poll({"peer": ["srv"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+                job, done = st.enqueue_job(
+                    "run_luau",
+                    {"code": "local t0=os.clock(); task.wait(10); return {elapsed=os.clock()-t0}"},
+                    dm="server", timeout=30)
+                claimed = st.poll_for_job(peer, wait_seconds=0.01)
+                self.assertEqual(claimed["id"], job["id"], f"run {i}: job not claimed")
+                # Simulate the runtime returning after the (real) 10s wait.
+                st.complete_job({"id": job["id"], "ok": True,
+                                 "result": {"returned": '{"elapsed":10.0}', "stdout": "", "stderr": ""},
+                                 "peerId": peer["peerId"], "dm": "server"})
+                self.assertTrue(done.is_set(), f"run {i}: completion event not signalled")
+                final = st.direct_dispatch("get_job", {"id": job["id"]})
+                self.assertEqual(final["status"], "done", f"run {i}: expected done, got {final.get('status')}")
+                self.assertEqual(final.get("claimedBy"), peer["peerId"])
+                decoded = json.loads(final["result"]["returned"])
+                self.assertAlmostEqual(decoded["elapsed"], 10.0, places=1)
+            finally:
+                st._reaper_stop.set()
+                st.tunnel.stop()
+                shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_failed_ten_second_probe_carries_audit_sequence_to_waiter(self):
+        st, tmp = self._new_state()
+        try:
+            peer = st.record_poll({"peer": ["srv"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
+            job, done = st.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=30)
+            st.poll_for_job(peer, wait_seconds=0.01)
+            st.complete_job({"id": job["id"], "ok": False,
+                             "error": "probe_timeout: timed out waiting for runtime result; probe was cleaned up",
+                             "peerId": peer["peerId"], "dm": "server"})
+            self.assertTrue(done.is_set())
+            final = st.direct_dispatch("get_job", {"id": job["id"]})
+            self.assertEqual(final["status"], "error")
+            self.assertEqual(final["error"].split(":", 1)[0], "probe_timeout")
+            self.assertIsInstance(final.get("auditSeq"), int)
+            # The returned audit sequence must point at a real audit row.
+            seqs = [e.get("seq") for e in st.telemetry.audit.tail(50)["entries"]]
+            self.assertIn(final["auditSeq"], seqs)
+        finally:
+            st._reaper_stop.set()
+            st.tunnel.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestWorkflowLeaseContention(unittest.TestCase):
+    """Lease races at the exact expiry boundary, lapsed-owner renew/release,
+    collaborator subtask arbitration, and the heartbeat vs lease-expiry split.
+
+    All deterministic: bus_core._now is scripted instead of sleeping, so the
+    inclusive `expiresAt <= now` and `>= offline_seconds` boundaries are pinned
+    exactly rather than approximately.
+    """
+
+    def setUp(self):
+        import bus_core
+        self.bus_core = bus_core
+        self.clock = {"t": 1_000_000.0}
+        self._orig_now = bus_core._now
+        bus_core._now = lambda: self.clock["t"]
+        self.tmp = tempfile.mkdtemp(prefix="arena-lease-")
+        self.bus = AgentBus(path=os.path.join(self.tmp, "bus.json"))
+
+    def tearDown(self):
+        self.bus_core._now = self._orig_now
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _advance(self, seconds: float) -> None:
+        self.clock["t"] += seconds
+
+    def _agent(self, name: str) -> dict:
+        return self.bus.handle({"action": "register", "name": name, "role": "builder"})
+
+    def _task(self, owner_id: str, title: str = "task", subtasks=None) -> dict:
+        payload = {"action": "task_create", "title": title, "createdBy": owner_id}
+        if subtasks:
+            payload["subtasks"] = subtasks
+        return self.bus.handle(payload)
+
+    def test_claim_refused_one_tick_before_expiry_allowed_exactly_at_expiry(self):
+        a, b = self._agent("Alice"), self._agent("Bob")
+        task = self._task(a["id"])
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 600})
+        expires = self.bus.tasks[task["id"]]["lease"]["expiresAt"]
+        # One tick before the boundary the lease is still exclusive.
+        self.clock["t"] = expires - 0.001
+        with self.assertRaises(ValueError) as ctx:
+            self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": b["id"]})
+        self.assertIn("already claimed by", str(ctx.exception))
+        # At exactly expiresAt (inclusive <=) the lapse is applied first, then Bob wins.
+        self.clock["t"] = expires
+        taken = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": b["id"], "leaseSeconds": 600})
+        self.assertEqual(taken["assignee"], b["id"])
+        self.assertEqual(taken["lease"]["owner"], b["id"])
+        self.assertEqual(taken["leaseExpiries"], 1)
+        self.assertEqual(taken["lease"]["expiresAt"], expires + 600)
+        lapses = [e for e in self.bus.events if e["kind"] == "task.lease_expired"]
+        self.assertEqual(len(lapses), 1)
+        self.assertEqual(lapses[0]["data"]["previousAssignee"], a["id"])
+
+    def test_lapsed_owner_cannot_renew_or_release_but_can_reclaim(self):
+        a, b = self._agent("Alice"), self._agent("Bob")
+        task = self._task(a["id"])
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 600})
+        self._advance(601)
+        with self.assertRaises(ValueError) as renew_ctx:
+            self.bus.handle({"action": "task_renew", "taskId": task["id"], "agentId": a["id"]})
+        self.assertIn("Only a current task or participant lease owner", str(renew_ctx.exception))
+        with self.assertRaises(ValueError) as rel_ctx:
+            self.bus.handle({"action": "task_release", "taskId": task["id"], "agentId": a["id"]})
+        self.assertIn("Only the current unexpired lease owner", str(rel_ctx.exception))
+        # The lease really lapsed: Alice may simply claim again.
+        back = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 600})
+        self.assertEqual(back["assignee"], a["id"])
+        self.assertEqual(back["leaseExpiries"], 1)
+        # One more lap and the next waiter takes over.
+        self._advance(601)
+        taken = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": b["id"]})
+        self.assertEqual(taken["assignee"], b["id"])
+        self.assertEqual(taken["leaseExpiries"], 2)
+
+    def test_collaborators_get_distinct_subtasks_and_cannot_steal_active_one(self):
+        a, b, c, d, e = (self._agent(n) for n in ("Alice", "Bob", "Cara", "Dan", "Eve"))
+        task = self._task(a["id"], subtasks=["s1", "s2", "s3"])
+        sub_ids = [s["id"] for s in task["subtasks"]]
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 600})
+        second = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": b["id"], "leaseSeconds": 1200})
+        self.assertEqual(second["assignees"], [a["id"], b["id"]])
+        self.assertEqual(second["participants"][b["id"]]["activeSubtaskId"], sub_ids[1])
+        # A fresh collaborator cannot request a subtask another lease holds.
+        with self.assertRaises(ValueError) as steal:
+            self.bus.claim_task(task["id"], c["id"], 1200, sub_ids[0])
+        self.assertIn("unavailable or already assigned", str(steal.exception))
+        # ...but she may claim without one and gets the first free subtask.
+        third = self.bus.claim_task(task["id"], c["id"], 1200)
+        self.assertEqual(third["participants"][c["id"]]["activeSubtaskId"], sub_ids[2])
+        # A fourth waiter finds every subtask leased.
+        with self.assertRaises(ValueError) as full:
+            self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": d["id"]})
+        self.assertIn("unavailable or already assigned", str(full.exception))
+        # Alice's lapsed lease frees her subtask back into the pool (Bob and
+        # Cara, on longer leases, keep theirs). Expiry is lazy: it is applied
+        # by the next mutating call, so force it here before reading state.
+        self._advance(601)
+        self.bus._expire_leases_unlocked()
+        row = self.bus.tasks[task["id"]]
+        self.assertEqual(row["subtasks"][0]["status"], "todo")
+        self.assertIsNone(row["subtasks"][0]["assignee"])
+        taken = self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": e["id"], "leaseSeconds": 1200})
+        self.assertEqual(taken["participants"][e["id"]]["activeSubtaskId"], sub_ids[0])
+        self.assertEqual(taken["subtasks"][0]["assignee"], e["id"])
+
+    def test_sweep_releases_exactly_at_offline_threshold_not_before(self):
+        a = self._agent("Alice")
+        task = self._task(a["id"])
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 3600})
+        t0 = self.clock["t"]
+        # 899.5 s of silence is below the threshold: the task is kept.
+        self.clock["t"] = t0 + 899.5
+        kept = self.bus.sweep_stale(offline_seconds=900.0, now=self.clock["t"])
+        self.assertEqual(kept["tasksReaped"], 0)
+        self.assertEqual(self.bus.tasks[task["id"]]["status"], "in_progress")
+        # Exactly 900 s of silence (inclusive >=) is stale: back to the queue.
+        self.clock["t"] = t0 + 900.0
+        swept = self.bus.sweep_stale(offline_seconds=900.0, now=self.clock["t"])
+        self.assertEqual(swept["tasksReaped"], 1)
+        self.assertEqual(swept["released"][0]["taskId"], task["id"])
+        self.assertEqual(swept["released"][0]["previousAssignee"], a["id"])
+        self.assertTrue(swept["alerted"])
+        row = self.bus.tasks[task["id"]]
+        self.assertEqual(row["status"], "todo")
+        self.assertIsNone(row["lease"])
+        self.assertEqual(row["leaseExpiries"], 1)
+        self.assertTrue(any(h["action"] == "reaped" for h in row["history"]))
+
+    def test_heartbeat_blocks_sweep_but_not_lease_expiry(self):
+        a = self._agent("Alice")
+        task = self._task(a["id"])
+        self.bus.handle({"action": "task_claim", "taskId": task["id"], "agentId": a["id"], "leaseSeconds": 60})
+        t0 = self.clock["t"]
+        self.clock["t"] = t0 + 30
+        self.bus.handle({"action": "heartbeat", "agentId": a["id"]})
+        # 31 s after the heartbeat the agent is nowhere near the sweep
+        # threshold, but its 60 s lease has already lapsed: the time-based
+        # expiry path releases the task even though the agent is live.
+        self.clock["t"] = t0 + 61
+        result = self.bus.sweep_stale(offline_seconds=900.0, now=self.clock["t"])
+        self.assertEqual(result["tasksReaped"], 0)
+        self.assertEqual(result["agents"], [])
+        row = self.bus.tasks[task["id"]]
+        self.assertEqual(row["status"], "todo")
+        self.assertIsNone(row["lease"])
+        self.assertEqual(row["leaseExpiries"], 1)
+
+
 class TestLuauOfflineSafety(unittest.TestCase):
     def test_unavailable_toolchain_does_not_dispatch_to_studio(self):
         from mcp_core import MCPDispatcher
@@ -5971,9 +6362,10 @@ class TestV61SecurityHardening(unittest.TestCase):
             (neg / "static" / "dashboard.js").write_text(vulnerable, encoding="utf-8")
             shutil.copy(HERE / "static" / "index.html", neg / "static" / "index.html")
             shutil.copy(HERE / "static" / "dashboard.css", neg / "static" / "dashboard.css")
-            # v6.5: the canvas is a second script on the page; the harness refuses to
-            # load without it, so the negative control has to carry it too.
+            # v6.5: the canvas and facility scripts are loaded into the harness VM
+            # alongside dashboard.js, so the negative control carries them too.
             shutil.copy(HERE / "static" / "workflow_canvas.js", neg / "static" / "workflow_canvas.js")
+            shutil.copy(HERE / "static" / "facility.js", neg / "static" / "facility.js")
             shutil.copy(HERE / "tools" / "dashboard_harness.js", neg / "tools" / "dashboard_harness.js")
             bad = subprocess.run([node, str(neg / "tools" / "dashboard_harness.js"), "--json"],
                                  capture_output=True, text=True, timeout=120, cwd=str(neg))

@@ -36,7 +36,7 @@ WORKFLOW_VERSION = "6.5.0"
 #: Actions that only read. Everything else needs a write-scoped credential.
 READ_ACTIONS = frozenset({"board", "snapshot", "scorecard", "brief", "templates", "package_export"})
 ACTIONS = ("board", "snapshot", "scorecard", "brief", "templates", "package_export", "package_import", "push_task", "push_directive",
-           "pull_result", "claim", "assign", "review")
+           "pull_result", "claim", "complete_subtask", "assign", "review")
 
 #: Canvas lanes, in reading order. A task belongs to exactly one.
 LANES = ("queued", "active", "blocked", "review", "done")
@@ -93,19 +93,47 @@ def _agent_index(agents: list) -> dict:
     return index
 
 
+def _lookup_agent(agents: dict, key) -> dict | None:
+    if not key:
+        return None
+    return agents.get(key) or agents.get(str(key).lower())
+
+
 def _task_node(task: dict, agents: dict, now: float) -> dict:
     assignee = task.get("assignee")
     created_by = task.get("createdBy")
-    agent_for_assignee = agents.get(assignee) if assignee else None
-    agent_for_creator = agents.get(created_by) if created_by else None
+    agent_for_assignee = _lookup_agent(agents, assignee) if assignee else None
+    agent_for_creator = _lookup_agent(agents, created_by) if created_by else None
     blocked_by = list(task.get("blockedBy") or [])
     lease = task.get("lease") or {}
     expires = lease.get("expiresAt")
+    raw_subtasks = task.get("subtasks") or []
+    subtasks = []
+    sub_done = 0
+    sub_active = 0
+    for subtask in raw_subtasks:
+        st_status = subtask.get("status") or "todo"
+        if st_status == "done":
+            sub_done += 1
+        elif st_status == "in_progress":
+            sub_active += 1
+        st_assignee = subtask.get("assignee")
+        st_agent = _lookup_agent(agents, st_assignee) if st_assignee else None
+        st_lease = subtask.get("lease") or {}
+        st_exp = st_lease.get("expiresAt")
+        subtasks.append({
+            **subtask,
+            "assigneeName": ((st_agent or {}).get("name") or st_assignee) if st_assignee else None,
+            "leaseRemainingSeconds": (round(max(0.0, float(st_exp) - now), 1) if st_exp else None),
+        })
+    assignees = list(task.get("assignees") or ([assignee] if assignee else []))
+    history = task.get("history") or []
     return {
         "id": "task-" + str(task["id"]),
         "kind": "task",
         "taskId": task["id"],
         "title": task.get("title") or "",
+        "detailPreview": _preview(task.get("detail")),
         "status": task.get("status") or "todo",
         "lane": lane_of(task),
         "priority": task.get("priority") or "normal",
@@ -113,15 +141,22 @@ def _task_node(task: dict, agents: dict, now: float) -> dict:
         "assignee": assignee,
         "assigneeId": (agent_for_assignee or {}).get("id") if assignee else None,
         "assigneeName": (agent_for_assignee or {}).get("name") or assignee,
-        "assignees": list(task.get("assignees") or ([assignee] if assignee else [])),
-        "assigneeNames": [((agents.get(str(agent_id).lower()) or {}).get("name") or agent_id) for agent_id in (task.get("assignees") or ([assignee] if assignee else []))],
+        "assignees": assignees,
+        "assigneeNames": [((_lookup_agent(agents, agent_id) or {}).get("name") or agent_id) for agent_id in assignees],
         "participants": dict(task.get("participants") or {}),
-        "subtasks": [{**subtask, "assigneeName": ((agents.get(str(subtask.get("assignee")).lower()) or {}).get("name") or subtask.get("assignee")) if subtask.get("assignee") else None} for subtask in (task.get("subtasks") or [])],
+        "subtasks": subtasks,
+        "subtaskProgress": {
+            "total": len(subtasks),
+            "done": sub_done,
+            "active": sub_active,
+            "todo": max(0, len(subtasks) - sub_done - sub_active),
+        },
         "createdBy": created_by,
         "createdById": (agent_for_creator or {}).get("id") if created_by else None,
         "ageSeconds": round(max(0.0, now - float(task.get("created") or now)), 1),
         "updatedAgeSeconds": round(max(0.0, now - float(task.get("updated") or now)), 1),
         "leaseRemainingSeconds": (round(max(0.0, expires - now), 1) if expires else None),
+        "leaseExpiries": int(task.get("leaseExpiries") or 0),
         "blockedBy": blocked_by,
         "dependsOn": list(task.get("dependsOn") or []),
         "acceptanceCriteria": list(task.get("acceptanceCriteria") or []),
@@ -133,7 +168,8 @@ def _task_node(task: dict, agents: dict, now: float) -> dict:
         "hasResult": bool(task.get("result")),
         "resultPreview": _preview(task.get("result")),
         "artifacts": [str(a)[:300] for a in (task.get("artifacts") or [])][:20],
-        "historyCount": len(task.get("history") or []),
+        "historyCount": len(history),
+        "historyPreview": list(history[-8:]),
     }
 
 
@@ -173,8 +209,9 @@ def build_board(bus, *, include_done: bool = True, limit: int = 200,
     query_filter = str(query or "").strip()[:200].casefold()
     if query_filter:
         tasks = [task for task in tasks if query_filter in " ".join((
-            str(task.get("title") or ""), str(task.get("detail") or ""),
+            str(task.get("id") or ""), str(task.get("title") or ""), str(task.get("detail") or ""),
             str(task.get("assignee") or ""), " ".join(map(str, task.get("tags") or [])),
+            " ".join(str(s.get("title") or "") for s in (task.get("subtasks") or [])),
             " ".join(map(str, task.get("acceptanceCriteria") or [])), str(task.get("result") or ""),
         )).casefold()]
     filtered_total = len(tasks)
@@ -187,19 +224,34 @@ def build_board(bus, *, include_done: bool = True, limit: int = 200,
     task_nodes = [_task_node(t, agents_by_key, now) for t in tasks]
     tasks_by_assignee = {}
     for node in task_nodes:
+        linked = set()
         if node["assigneeId"]:
-            tasks_by_assignee.setdefault(node["assigneeId"], []).append(node)
+            linked.add(node["assigneeId"])
+        for pid, pinfo in (node.get("participants") or {}).items():
+            if isinstance(pinfo, dict) and (pinfo.get("lease") or pinfo.get("status") == "in_progress"):
+                resolved_agent = _lookup_agent(agents_by_key, pid)
+                linked.add((resolved_agent or {}).get("id") or pid)
+        for aid in linked:
+            tasks_by_assignee.setdefault(aid, []).append(node)
     agent_nodes = [_agent_node(a, tasks_by_assignee) for a in agents]
 
     known_task_ids = {t["taskId"] for t in task_nodes}
+    known_agent_ids = {a["agentId"] for a in agent_nodes}
     edges = []
     for task in task_nodes:
-        if task["assigneeId"] and task["assigneeId"] in {a["agentId"] for a in agent_nodes}:
+        if task["assigneeId"] and task["assigneeId"] in known_agent_ids:
             edges.append({"id": f"assigned:{task['taskId']}", "kind": "assigned",
                           "from": "agent-" + task["assigneeId"], "to": task["id"],
                           "label": "assigned to"})
+        for pid, pinfo in sorted((task.get("participants") or {}).items()):
+            if pid == task["assigneeId"] or pid not in known_agent_ids:
+                continue
+            if isinstance(pinfo, dict) and (pinfo.get("lease") or pinfo.get("status") == "in_progress"):
+                edges.append({"id": f"collaborating:{task['taskId']}:{pid}", "kind": "assigned",
+                              "from": "agent-" + pid, "to": task["id"],
+                              "label": "subtask"})
         if (task["createdById"] and task["createdById"] != task["assigneeId"]
-                and task["createdById"] in {a["agentId"] for a in agent_nodes}):
+                and task["createdById"] in known_agent_ids):
             edges.append({"id": f"created:{task['taskId']}", "kind": "created",
                           "from": "agent-" + task["createdById"], "to": task["id"],
                           "label": "created"})
@@ -227,7 +279,7 @@ def build_board(bus, *, include_done: bool = True, limit: int = 200,
     }
     counts["open"] = counts["queued"] + counts["active"] + counts["blocked"]
 
-    feed = bus.feed(since=0, limit=14)
+    feed = bus.feed(since=0, limit=30)
     activity = [{
         "seq": event.get("seq"),
         "ts": event.get("ts"),
@@ -393,6 +445,9 @@ def render_brief(board: dict, scores: dict = None, *, fmt: str = "markdown",
                     extra.append(_html(task["priority"]))
                 if task.get("leaseRemainingSeconds") is not None:
                     extra.append("lease " + _html(f"{int(task['leaseRemainingSeconds']) // 60}m"))
+                prog = task.get("subtaskProgress") or {}
+                if prog.get("total"):
+                    extra.append(_html(f"{prog.get('done', 0)}/{prog['total']} subtasks"))
                 if task.get("blockedBy"):
                     extra.append("waits on " + _html(", ".join(task["blockedBy"])))
                 if task.get("pulledAt"):
@@ -411,6 +466,9 @@ def render_brief(board: dict, scores: dict = None, *, fmt: str = "markdown",
                     extra.append(str(task["priority"]))
                 if task.get("leaseRemainingSeconds") is not None:
                     extra.append(f"lease {int(task['leaseRemainingSeconds']) // 60}m")
+                prog = task.get("subtaskProgress") or {}
+                if prog.get("total"):
+                    extra.append(f"{prog.get('done', 0)}/{prog['total']} subtasks")
                 if task.get("blockedBy"):
                     extra.append("waits on " + ", ".join(task["blockedBy"]))
                 if task.get("pulledAt"):
@@ -631,6 +689,7 @@ def push_task(bus, payload: dict) -> dict:
         depends_on=payload.get("dependsOn"),
         estimate_minutes=payload.get("estimateMinutes"),
         acceptance_criteria=criteria,
+        subtasks=payload.get("subtasks"),
     )
     if template_name:
         task["template"] = template_name
@@ -682,7 +741,19 @@ def claim(bus, payload: dict) -> dict:
     if not task_id or not agent:
         raise ValueError("taskId and agentId are required to claim a task")
     return {"ok": True, "action": "claim",
-            "task": bus.claim_task(task_id, agent, payload.get("leaseSeconds"))}
+            "task": bus.claim_task(task_id, agent, payload.get("leaseSeconds"),
+                                   subtask_id=payload.get("subtaskId"))}
+
+
+def complete_subtask(bus, payload: dict) -> dict:
+    task_id = str(payload.get("taskId") or payload.get("id") or "").strip()
+    subtask_id = str(payload.get("subtaskId") or "").strip()
+    agent = payload.get("agentId") or payload.get("agent")
+    if not task_id or not subtask_id or not agent:
+        raise ValueError("taskId, subtaskId and agentId are required to complete a subtask")
+    return {"ok": True, "action": "complete_subtask",
+            "task": bus.complete_subtask(task_id, subtask_id, agent,
+                                         result=str(payload.get("result") or ""))}
 
 
 def assign(bus, payload: dict) -> dict:
@@ -741,6 +812,8 @@ def handle(bus, payload: dict) -> dict:
         return pull_result(bus, payload)
     if action == "claim":
         return claim(bus, payload)
+    if action == "complete_subtask":
+        return complete_subtask(bus, payload)
     if action == "assign":
         return assign(bus, payload)
     if action == "review":

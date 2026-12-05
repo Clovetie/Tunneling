@@ -241,8 +241,8 @@ def main() -> int:
 
     sub.add_parser("health")
     sub.add_parser("doctor", help="diagnose bridge access and peer registry without sending Studio jobs or showing credentials")
-    p = sub.add_parser("bus-backup", help="versioned bus-state backup or validated dry-run restore (local files only)")
-    p.add_argument("action", choices=["export", "import", "rollback"])
+    p = sub.add_parser("bus-backup", help="versioned bus-state backup, verification, or validated dry-run restore (local files only)")
+    p.add_argument("action", choices=["export", "import", "verify", "rollback"])
     p.add_argument("file", nargs="?", help="backup filename (basename only) under bridge_state/backups/; omit for rollback")
     p.add_argument("--apply", action="store_true", help="perform import; default import is validation-only dry run")
     sub.add_parser("guide", help="print the ten most useful commands, generated from this parser")
@@ -644,6 +644,8 @@ def main() -> int:
         try:
             if args.action == "export":
                 result = state_backup.create_backup(state_dir / "bus.json", backup_path)
+            elif args.action == "verify":
+                result = state_backup.verify_backup(backup_path)
             elif args.action == "import":
                 result = state_backup.restore_backup(backup_path, state_dir / "bus.json", dry_run=not args.apply)
             else:

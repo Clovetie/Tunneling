@@ -88,20 +88,33 @@ def main() -> int:
         registered[agent["name"]] = row
         print(f"[agent] {row['name']:<18} {row['id']}  role={row['role']}")
 
-    known_titles = {t.get("title") for t in existing_tasks}
+    known_titles = {t.get("title"): t.get("id") for t in existing_tasks if t.get("title")}
     created = 0
     for task in seed.get("tasks", []):
         if task.get("title") in known_titles:
             print(f"[task ] skip (exists) {task['title']}")
             continue
-        row = call({
+        dep_ids = [
+            known_titles.get(dep, dep)
+            for dep in (task.get("dependsOn") or [])
+            if dep in known_titles or str(dep).startswith("task-")
+        ]
+        payload = {
             "action": "task_create",
             "title": task["title"],
             "detail": task.get("detail", ""),
             "agentId": "seed",
             "priority": task.get("priority", "normal"),
             "tags": task.get("tags", []),
-        })
+        }
+        if dep_ids:
+            payload["dependsOn"] = dep_ids
+        if task.get("subtasks"):
+            payload["subtasks"] = task["subtasks"]
+        if task.get("acceptanceCriteria"):
+            payload["acceptanceCriteria"] = task["acceptanceCriteria"]
+        row = call(payload)
+        known_titles[row["title"]] = row["id"]
         created += 1
         print(f"[task ] {row['id']}  {row['priority']:<8} {row['title']}")
         if task.get("result") or task.get("status") in ("done", "cancelled"):
@@ -132,7 +145,43 @@ def main() -> int:
         posted += 1
         print(f"[msg  ] {row['id']}  {row['subject']}")
 
-    print(f"\nseeded {len(registered)} agents, {created} new tasks, {posted} messages")
+    intents = 0
+    for intent in (seed.get("publicIntents", []) if (created or not existing_tasks) else []):
+        sender = registered.get(intent.get("agent", ""))
+        if not sender:
+            continue
+        payload = {
+            "action": "public_intent",
+            "agentId": sender["id"],
+            "text": intent.get("text", ""),
+        }
+        task_ref = known_titles.get(intent.get("taskTitle", ""), intent.get("taskId"))
+        if task_ref:
+            payload["taskId"] = task_ref
+        row = call(payload)
+        intents += 1
+        print(f"[intnt] {row['id']}  {sender['name']}: {intent.get('text', '')[:60]}")
+
+    directives = 0
+    for item in (seed.get("directives", []) if (created or not existing_tasks) else []):
+        target = registered.get(item.get("toAgent", ""))
+        payload = {
+            "action": "chat_send",
+            "sender": item.get("sender", "Operator"),
+            "role": "operator",
+            "text": item.get("text", ""),
+            "pin": bool(item.get("pin", False)),
+        }
+        if target:
+            payload["toAgent"] = target["id"]
+        row = call(payload)
+        directives += 1
+        print(f"[dir  ] {row['id']}  to={item.get('toAgent') or 'broadcast'}")
+
+    print(
+        f"\nseeded {len(registered)} agents, {created} new tasks, "
+        f"{posted} messages, {intents} intents, {directives} directives"
+    )
     return 0
 
 
