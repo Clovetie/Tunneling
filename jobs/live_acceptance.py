@@ -321,7 +321,7 @@ def run_v7_gate(
         peer_rows = []
 
     if check_no_peer:
-        res = mcp_call_raw(base, token, "execute_luau", {"dm": "server", "source": "return 1", "timeout": 30}, timeout=45)
+        res = mcp_call_raw(base, token, "execute_luau", {"dm": "server", "code": "return 1", "timeout": 30}, timeout=45)
         fields = _extract_probe_fields(res.get("data"))
         raw_text = json.dumps(res).lower()
         ok = res.get("isError") and "no_peer" in raw_text
@@ -357,7 +357,7 @@ def run_v7_gate(
         try:
             b2_raw = mcp_call(
                 base, token, "execute_luau",
-                {"dm": "server", "timeout": probe_timeout, "source": TEN_SEC_PROBE_LUAU},
+                {"dm": "server", "timeout": probe_timeout, "code": TEN_SEC_PROBE_LUAU},
                 timeout=http_wait,
             )
             f2 = _extract_probe_fields(b2_raw)
@@ -376,14 +376,14 @@ def run_v7_gate(
         try:
             clk = mcp_call(
                 base, token, "execute_luau",
-                {"dm": "server", "timeout": probe_timeout, "source": CLOCK_PROBE_LUAU},
+                {"dm": "server", "timeout": probe_timeout, "code": CLOCK_PROBE_LUAU},
                 timeout=http_wait,
             )
             fc = _extract_probe_fields(clk)
             clk_ok = isinstance(fc["value"].get("elapsed"), (int, float)) and fc["value"]["elapsed"] >= 1.5
             rsp = mcp_call(
                 base, token, "execute_luau",
-                {"dm": "server", "timeout": probe_timeout, "source": RESPAWN_PROBE_LUAU},
+                {"dm": "server", "timeout": probe_timeout, "code": RESPAWN_PROBE_LUAU},
                 timeout=http_wait,
             )
             fr = _extract_probe_fields(rsp)
@@ -414,7 +414,7 @@ def run_v7_gate(
             try:
                 out = mcp_call(
                     base, token, "execute_luau",
-                    {"dm": "server", "timeout": probe_timeout, "source": TEN_SEC_PROBE_LUAU},
+                    {"dm": "server", "timeout": probe_timeout, "code": TEN_SEC_PROBE_LUAU},
                     timeout=http_wait,
                 )
                 fi = _extract_probe_fields(out)
@@ -441,7 +441,7 @@ def run_v7_gate(
         try:
             to_res = mcp_call_raw(
                 base, token, "execute_luau",
-                {"dm": "server", "timeout": 3, "source": TIMEOUT_PROBE_LUAU},
+                {"dm": "server", "timeout": 3, "code": TIMEOUT_PROBE_LUAU},
                 timeout=35,
             )
             ft = _extract_probe_fields(to_res.get("data"))
@@ -470,7 +470,7 @@ def run_v7_gate(
             if edit_peers:
                 ed = mcp_call(
                     base, token, "execute_luau",
-                    {"dm": "edit", "timeout": 30, "source": EDIT_DM_PROBE_LUAU},
+                    {"dm": "edit", "timeout": 30, "code": EDIT_DM_PROBE_LUAU},
                     timeout=45,
                 )
                 fe = _extract_probe_fields(ed)
