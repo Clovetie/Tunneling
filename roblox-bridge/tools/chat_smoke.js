@@ -119,7 +119,7 @@ const ids = [
   'user-panel', 'chat-channel-name', 'chat-channel-topic', 'channel-hash', 'search-btn', 'pins-btn',
   'dm-btn', 'members-btn', 'new-server-btn', 'message-list', 'member-list', 'reply-bar', 'reply-name',
   'reply-cancel', 'composer', 'composer-input', 'send-as', 'composer-hint', 'modal-backdrop', 'modal',
-  'auth-gate', 'auth-token', 'auth-submit', 'auth-error', 'auth-hint', 'toasts', 'send-btn',
+  'toasts', 'send-btn',
   'console-link', 'dm-btn', 'channel-hash',
 ];
 for (const id of ids) {
@@ -127,7 +127,7 @@ for (const id of ids) {
   node.id = id;
   if (id === 'app') node.classList.add('is-loading');
   // Mirror the `hidden` attributes chat.html ships with.
-  if (['auth-gate', 'modal-backdrop', 'reply-bar', 'auth-error', 'auth-hint'].includes(id)) node.hidden = true;
+  if (['modal-backdrop', 'reply-bar'].includes(id)) node.hidden = true;
   registry.set(id, node);
 }
 
@@ -244,23 +244,13 @@ setTimeout(async () => {
   const members = document.getElementById('member-list');
   const sendAs = document.getElementById('send-as');
 
-  const gate = document.getElementById('auth-gate');
-  if (!gate.hidden && process.env.CHAT_SMOKE_PASTE) {
-    // Reported failure: the gate appears, the operator pastes the *correct*
-    // token, and the app still will not open. Drive the real handler.
-    console.log('PASTE shown; submitting the token\n');
-    document.getElementById('auth-token').value = process.env.CHAT_SMOKE_PASTE;
-    const btn = document.getElementById('auth-submit');
-    (btn.listeners.click || []).forEach((fn) => fn({ preventDefault() {}, target: btn }));
-    await new Promise((r) => setTimeout(r, 1800));
-    check('a pasted correct token unlocks the app', gate.hidden,
-      document.getElementById('auth-error').textContent || 'gate still visible');
-  } else if (!gate.hidden) {
-    check('the app finished loading (auth gate not shown)', false,
-      document.getElementById('auth-error').textContent || 'gate visible; set CHAT_SMOKE_PASTE to test it');
-  }
+  // v7.0.4: the client has no token gate at all. It must load and render, and a
+  // bridge that refuses its requests must produce a toast — never a dead overlay.
+  // The element is gone from chat.html, so this must be null.
+  check('the app ships no token gate at all', document.getElementById('auth-gate') === null);
   check('the app finished loading',
-    !app.classList.contains('is-loading') && gate.hidden);
+    !app.classList.contains('is-loading'));
+
   check('the server rail renders one button per server',
     rail.byClass('rail-btn').length >= 2, rail.text().slice(0, 120));
   check('channels render with their kind classes',

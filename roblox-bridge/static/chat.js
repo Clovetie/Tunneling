@@ -103,44 +103,9 @@
     return api(path, { method: 'POST', body: JSON.stringify(body || {}) });
   }
 
-  function showAuthGate(message, hint) {
-    var gate = $('auth-gate');
-    gate.hidden = false;
-    $('auth-error').textContent = message || '';
-    $('auth-error').hidden = !message;
-    var hintNode = $('auth-hint');
-    if (hintNode) {
-      hintNode.textContent = hint || '';
-      hintNode.hidden = !hint;
-    }
-  }
-
-  var ORIGIN_HINT = "This bridge refused the page's origin, not your token. It is "
-    + 'reached through a proxy (a tunnel or preview URL) that rewrites the Host header. '
-    + 'Restart it with --trust-proxy-host (or BRIDGE_TRUST_PROXY_HOST=1), or add this '
-    + "page's origin to BRIDGE_ALLOWED_ORIGINS. Your token is fine.";
-
-  function hideAuthGate() { $('auth-gate').hidden = true; }
-
-  function submitAuth() {
-    var value = ($('auth-token').value || '').trim();
-    if (!value) return;
-    setToken(value);
-    state.lastError = null;
-    // Unlocking happens once, here — `refresh()` is also the 3s poll, so
-    // subscribing on every successful call would stack extra timers/streams.
-    refresh().then(function (ok) {
-      if (ok) {
-        hideAuthGate();
-        $('app').classList.remove('is-loading');
-        startEvents();
-      } else if (state.lastError && state.lastError.origin) {
-        showAuthGate(state.lastError.message, ORIGIN_HINT);
-      } else {
-        showAuthGate('That token was rejected. Check bridge.token and try again.');
-      }
-    });
-  }
+  // There is no token gate in this client. The bridge decides whether a request
+  // is allowed; if one is refused, the reason is shown as a toast and the
+  // interface stays exactly where it is. Nothing here can block the page.
 
   /* --------------------------------------------------------------- data */
 
@@ -158,11 +123,12 @@
       .then(function (data) { applySnapshot(data); return true; })
       .catch(function (err) {
         state.lastError = err;
-        if (err.origin) showAuthGate(err.message, ORIGIN_HINT);
-        else if (err.auth && state.embedded) {
-          showAuthGate('The bridge rejected this session. Sign in again on the dashboard tab.');
-        } else if (err.auth) showAuthGate('The bridge rejected the saved token. Paste bridge.token again.');
-        else toast(err.message || 'chat refresh failed', true);
+        if (err.origin) {
+          toast('This bridge refused the page origin. Restart it with --preview.', true);
+        } else {
+          toast((err.message || 'chat refresh failed') +
+                (err.auth ? ' — the bridge wants a credential this page does not have.' : ''), true);
+        }
         return false;
       });
   }
@@ -1106,10 +1072,6 @@
     $('new-channel-btn').addEventListener('click', openChannelModal);
     $('join-leave-btn').addEventListener('click', joinLeave);
     $('reply-cancel').addEventListener('click', cancelReply);
-    $('auth-submit').addEventListener('click', submitAuth);
-    $('auth-token').addEventListener('keydown', function (ev) {
-      if (ev.key === 'Enter') { ev.preventDefault(); submitAuth(); }
-    });
     $('message-list').addEventListener('scroll', function () {
       var list = this;
       state.stickToBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
@@ -1123,10 +1085,8 @@
     // dashboard). It is stripped from the address bar immediately and never
     // re-sent; the dashboard itself uses the postMessage handshake below.
     var urlToken = params.get('token');
-    // `?embed=1`: this document is a pane inside the Control Center. It must never
-    // show the gate — the operator is already logged into the dashboard that is
-    // framing it — and it must not grow its own chrome (the rail header, the
-    // "open a tab" affordances) inside the dashboard.
+    // `?embed=1`: this document is a pane inside the Control Center, so it keeps
+    // its chrome out of the way. (There is no gate in this client at all.)
     state.embedded = params.get('embed') === '1' || window.self !== window.top;
     if (state.embedded) document.body.classList.add('is-embedded');
     if (urlToken) {
@@ -1169,37 +1129,24 @@
   }
 
   function continueBoot() {
-    fetch('/api/local-boot', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (bootData) {
-      // Only an admin caller (the owner token, or a minted admin token) is
-      // handed the credential; loopback alone is not one (v6.1.0).
-      if (bootData && bootData.token) setToken(bootData.token);
-      if (getToken()) return afterToken();
-      // v7.0.1: a bridge started with no token (`--no-auth`, or a preview
-      // deployment) has nothing to paste. Asking for one anyway left the page
-      // stuck on the gate even though every route answered 200 — which is what
-      // "I put the token in and it still would not let me in" looked like.
-      // The gate is only meaningful when a credential actually exists.
-      if (bootData && (bootData.tokenRequired === false || bootData.authDisabled)) return afterToken();
-      // An embedded pane cannot fix a missing credential by asking for one: the
-      // dashboard already gave us everything it had. Say what is wrong instead of
-      // showing a gate nobody can satisfy from inside the frame.
-      if (state.embedded) {
-        return showAuthGate('The dashboard has no token this bridge accepts. Sign in on the dashboard first.');
-      }
-      showAuthGate();
-    }).catch(function () { showAuthGate(); });
+    // Whatever credential this page can find, use it; if there is none, just
+    // render. The bridge answers or refuses each request on its own, and a
+    // refusal becomes a toast (see refresh()). There is no gate to get stuck on:
+    // the interface always loads, and a tokenless bridge always works.
+    fetch('/api/local-boot', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (bootData) {
+        if (bootData && bootData.token) setToken(bootData.token);
+      })
+      .catch(function () {})
+      .then(afterToken);
   }
 
   function afterToken() {
+    // `refresh()` reports its own failures; nothing here can block the page.
+    $('app').classList.remove('is-loading');
     refresh().then(function (ok) {
-      $('app').classList.remove('is-loading');
-      if (!ok) {
-        // refresh() already explained the failure; only fall back to the bare
-        // gate when it did not (e.g. a 401 with no usable message).
-        if (!state.lastError) showAuthGate();
-        return;
-      }
-      hideAuthGate();
+      if (!ok) return;
       startEvents();
       setInterval(function () { refresh(); }, POLL_MS);
     });

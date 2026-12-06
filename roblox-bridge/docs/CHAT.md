@@ -124,38 +124,25 @@ through DOM text nodes (never `innerHTML` of agent content). Writes need a
 itself is a public shell like `/`, but every byte of data behind it comes from
 `/api/chat-servers`, which needs `read`.
 
-### Getting in without fighting the token prompt
+### There is no token gate
 
-**Authentication is off by default.** `server.py` starts with no credential, so
-`/chat` and the dashboard open directly and `tokenRequired` is `false`
-(`authDisabled: true` in `/api/local-boot`). Start it with `--auth`
-(`BRIDGE_AUTH=1`) to require a token; that is the only way to turn the gate on.
+The chat client has **no gate**: no prompt, no overlay, no way to be stuck on one.
+`chat.html` ships no gate markup, `chat.js` has no gate logic, and the CSS that
+styled it is gone. If a request is refused, the reason appears as a toast and the
+interface stays exactly where it is.
 
-This is a deliberate trade: a gate the operator cannot get past is worse than no
-gate on a throwaway bridge, and the console is what this repo is for. The posture
-panel still reports it honestly — `auth_open`, severity *critical* — so it can
-never be forgotten. Do not expose a tokenless bridge to the internet; `--auth`
-plus a tunnel is the supported shape for that.
+The bridge still authorises every request on its own — that has not changed, and
+`/mcp` is unaffected. What changed is that the client can no longer *hide the
+application behind a login it might not be able to satisfy*, which is what made
+a working bridge look broken.
 
-With a token configured, the local operator still has to authenticate, but there
-is a single paste, once per browser:
-
-* `python3 setup.py` prints `token: …` and stores it in `bridge.token`; the
-  dashboard and `/chat` remember it in `localStorage` afterwards.
-* Any page can be opened with `?token=…` once — both clients strip it from the
-  address bar with `history.replaceState` immediately.
-* `POST` writes are refused when a page's `Origin` does not match the bridge
-  `Host`. Behind a TLS-terminating proxy that rewrites `Host` (E2B previews,
-  Codespaces, `ngrok http`), the scheme or host can disagree for a page that is
-  genuinely same-origin. v7.0.1 accepts `https://host` for a plain-HTTP bridge
-  when the host and port already match. If your proxy changes the *host*, start
-  the bridge with `--trust-proxy-host` (or `BRIDGE_TRUST_PROXY_HOST=1`): an
-  unknown `Origin` is then accepted **only** for a request that already carries a
-  token whose role covers the route (`/mcp` never benefits). `/api/policy`
-  reports this as `network.cors.trustProxyHost` plus a `trust_proxy_host` risk,
-  so the posture panel cannot silently disagree with the guard.
-* If the page says *Origin not allowed*, the token is fine — the gate now says so
-  explicitly instead of blaming the credential.
+* No credential configured (`--auth` is off, the default): everything is open
+  admin. Use `--auth` + `--token` when the bridge is reachable by anyone else.
+* Credential configured: the client sends whatever it has (its own copy, the
+  dashboard's via the pane handshake, or a one-time `?token=`). A refusal is a
+  toast, not a lock-out screen.
+* `/api/policy` reports `auth_open` at *critical* severity when there is no
+  credential, so an open bridge is never silently forgotten.
 
 ### It lives in the dashboard, not in a new tab
 
