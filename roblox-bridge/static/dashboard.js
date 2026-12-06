@@ -1795,6 +1795,33 @@ async function initBoot(){
     }
   } catch(_){}
   if(!getToken()) setToken(readStoredToken());
+  // No credential yet? Ask for a one-shot bootstrap ticket. The server only mints
+  // one for a loopback navigation of this console, and only redeems it once, so
+  // this cannot become "the local page has the owner token": an anonymous caller
+  // never sees it, and a tunnel/LAN page is refused outright.
+  if(!getToken()){
+    try {
+      const r = await fetch('/api/local-bootstrap', {
+        method: 'POST', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      if(r.ok){
+        const boot = await r.json();
+        if(boot.ticket){
+          const rr = await fetch('/api/local-bootstrap', {
+            method: 'POST', cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ticket: boot.ticket }),
+          });
+          if(rr.ok){
+            const got = await rr.json();
+            if(got.token){ setToken(got.token); storeToken(got.token); }
+          }
+        }
+      }
+    } catch(_){}
+  }
   try {
     // v6.1.0 (P0-S2): the boot endpoint no longer hands the owner token to an
     // unauthenticated caller, so send whatever this browser already has. An

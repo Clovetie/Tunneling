@@ -343,6 +343,13 @@ class BridgeState:
         # ever appearing in a URL. ticket -> {"exp": float, "principal": str}
         self._sse_tickets = {}
         self._sse_ticket_lock = threading.Lock()
+        # v7.0.6: one-shot, loopback-only tickets that let the *local* console
+        # collect the credential it owns without an open bridge and without the
+        # operator pasting bridge.token by hand. Single use, 60 s, never valid for
+        # a tunnel/LAN request, and never accepted in place of a credential on any
+        # other route.
+        self._boot_tickets = {}
+        self._boot_ticket_lock = threading.Lock()
         self.tunnel = TunnelManager(
             port=int(os.environ.get("BRIDGE_PORT", 8077)),
             binary=tunnel_binary,
@@ -1824,6 +1831,39 @@ class BridgeState:
             return self.evict_playtest_peers(reason=(body or {}).get("reason") or "direct_evict")
         raise ValueError(f"Unknown internal op: {op}")
 
+    # -- local console bootstrap tickets -------------------------------------
+
+    BOOT_TICKET_TTL = 60.0
+
+    def issue_boot_ticket(self) -> str:
+        """Mint a one-shot ticket for the local console. Invalidated on redeem."""
+        self.sweep_boot_tickets()
+        ticket = secrets.token_urlsafe(24)
+        now = _now()
+        with self._boot_ticket_lock:
+            self._boot_tickets[ticket] = {"exp": now + self.BOOT_TICKET_TTL, "created": now}
+        return ticket
+
+    def redeem_boot_ticket(self, ticket: str):
+        """Consume a ticket. Returns the owner credential, or None."""
+        if not ticket:
+            return None
+        now = _now()
+        with self._boot_ticket_lock:
+            row = self._boot_tickets.pop(ticket, None)
+            for key, val in list(self._boot_tickets.items()):
+                if val["exp"] <= now:
+                    self._boot_tickets.pop(key, None)
+        if not row or row["exp"] <= now:
+            return None
+        return self.token or None
+
+    def sweep_boot_tickets(self):
+        cutoff = _now()
+        with self._boot_ticket_lock:
+            for key in [k for k, v in self._boot_tickets.items() if v["exp"] <= cutoff]:
+                self._boot_tickets.pop(key, None)
+
     # -- tunnel control ------------------------------------------------------
 
     def tunnel_action(self, payload: dict) -> dict:
@@ -2260,6 +2300,72 @@ def make_http_handler(state: BridgeState):
             if record is None or (rate and not rate.get("allowed")):
                 return False
             return TokenStore.role_allows(record.role, required)
+
+        def _console_is_local(self) -> bool:
+            """Is this request the operator's own browser, on this machine?
+
+            Stricter than `_is_local_convenience_request`: a ticket only exists to
+            move the credential from `bridge.token` into the operator's browser, so
+            it must not be handed to a cross-site subresource, a proxied request, or
+            a navigation for any other Host. Returns a Host check as well, because
+            `_is_loopback()` alone does not look at the Host a proxy rewrote.
+            """
+            if not self._is_loopback():
+                return False
+            if self.headers.get("Sec-Fetch-Site", "").lower() not in ("", "none", "same-origin"):
+                return False
+            if self.headers.get("Sec-Fetch-Dest", "").lower() not in ("", "document"):
+                return False
+            try:
+                host = urlsplit("http://" + (self.headers.get("Host") or ""))
+            except ValueError:
+                return False
+            return (host.hostname in ("localhost", "127.0.0.1", "::1")
+                    and (host.port or 80) == self.server.server_port
+                    and not host.username and not host.password
+                    and not host.path and not host.query and not host.fragment)
+
+        def _handle_local_bootstrap(self):
+            """`POST /api/local-bootstrap` — mint a ticket; `POST` with one — redeem it.
+
+            The mint is the only step that needs to be local; the redeem is proved by
+            possession of a value that was just minted for this machine, so a page on
+            another origin cannot race for it (it has no way to read the response).
+            """
+            try:
+                payload = self._body()
+            except BodyLimitError as exc:
+                return self._send(exc.status_code, {"error": exc.message})
+            except (ValueError, UnicodeDecodeError):
+                return self._send(400, {"error": "invalid JSON body"})
+            if not isinstance(payload, dict):
+                return self._send(400, {"error": "expected a JSON object"})
+            if payload.get("ticket"):
+                # Locality is required on both halves: a ticket is unguessable and
+                # single-use, but there is no reason for a tunnel/LAN request to
+                # redeem one, so the narrower rule is the one to state.
+                if not self._console_is_local():
+                    return self._send(403, {
+                        "error": "the console bootstrap is only available from 127.0.0.1",
+                    })
+                token = state.redeem_boot_ticket(str(payload["ticket"]))
+                if not token:
+                    return self._send(401, {"error": "unknown or expired bootstrap ticket"})
+                return self._send(200, {"token": token, "tokenRequired": True})
+            if not state.token:
+                return self._send(200, {"tokenRequired": False, "authDisabled": True})
+            if not self._console_is_local():
+                return self._send(403, {
+                    "error": "the console bootstrap is only available from 127.0.0.1; "
+                             "open the console on the machine running the bridge, or paste "
+                             "the token from bridge.token",
+                })
+            ticket = state.issue_boot_ticket()
+            return self._send(200, {
+                "ticket": ticket,
+                "expiresIn": int(BridgeState.BOOT_TICKET_TTL),
+                "tokenRequired": True,
+            })
 
         def _is_local_convenience_request(self) -> bool:
             """Only the local dashboard/CLI gets token bootstrap or anonymous reads.
@@ -3412,6 +3518,15 @@ def make_http_handler(state: BridgeState):
             url = urlparse(self.path)
             qs = parse_qs(url.query)
             path = url.path.rstrip("/") or "/"
+            # Local console bootstrap: one-shot, loopback-only tickets that let the
+            # operator's own browser collect the credential it owns. Handled before
+            # `_check_origin` because it carries its own, stricter check (loopback
+            # peer, document navigation, same-origin/none, exact Host:port) and
+            # because a *tunnel* page must be told "no" here rather than be
+            # redirected into a generic origin error.
+            if path == "/api/local-bootstrap":
+                return self._handle_local_bootstrap()
+
             # A proxy-rewritten Host is only forgiven for a credential that can
             # actually perform this POST, so a read-only token cannot be used to
             # write from an unknown origin.
@@ -4483,6 +4598,34 @@ def create_http_server(
     return httpd, state
 
 
+def _run_without_credential(args) -> bool:
+    """True when the configured bridge must run with no credential at all.
+
+    Precedence, in order:
+
+    * `--no-auth` / `--no-generate-token` / `BRIDGE_NO_AUTH=1` — explicit opt-out.
+    * A credential the caller actually supplied: `--token`, `BRIDGE_TOKEN`, or an
+      existing `bridge.token`. Supplying one is itself the decision to use it, and
+      dropping it broke `setup.py --tunnel` (the tunnel then refused to publish,
+      because publishing an unauthenticated bridge is forbidden).
+    * `--auth` / `BRIDGE_AUTH=1` — opt-in with nothing supplied: mint `bridge.token`
+      on first run rather than refusing to start.
+    * Otherwise open, local-only.
+    """
+    if bool(getattr(args, "no_auth", False)) or bool(getattr(args, "no_generate_token", False)):
+        return True
+    if (getattr(args, "token", None) or "").strip():
+        return False
+    if os.environ.get("BRIDGE_TOKEN", "").strip():
+        return False
+    try:
+        if TOKEN_FILE.is_file() and TOKEN_FILE.read_text(encoding="utf-8").strip():
+            return False
+    except OSError:
+        pass
+    return not bool(getattr(args, "auth", False))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=int(os.environ.get("BRIDGE_PORT", 8077)))
@@ -4621,11 +4764,16 @@ def main():
         confirm_allowance_seconds=args.confirm_allowance,
         confirm_wait_seconds=args.confirm_wait,
         auto_task_ms=args.auto_task_ms,
-        # v7.0.2: authentication is opt-in. A gate the operator cannot get past is
-        # worse than no gate on a throwaway bridge, and the console is what this
-        # repo is for. `--auth` brings it back; the posture panel still reports the
-        # open state (`auth_open`, critical) so it can never be forgotten.
-        no_auth=not bool(args.auth) or bool(args.no_auth) or bool(args.no_generate_token),
+        # v7.0.2 made authentication opt-in, but `not bool(args.auth)` alone meant
+        # that a credential the caller *explicitly supplied* was thrown away:
+        # `--token X` (and `setup.py --tunnel`, which always passes one) still
+        # started an open bridge. The tunnel gate then refused to publish
+        # (tunnel_action: "refusing to expose the bridge publicly without a
+        # token"), and `setup.py --tunnel` printed no cloudflare URL at all.
+        # Supplying a credential IS opting in; `--no-auth` is still the explicit
+        # way out; and with no credential and no `--auth` the bridge stays open
+        # local-only, as v7.0.2 intended.
+        no_auth=_run_without_credential(args),
         generate_token=not args.no_generate_token,
         trust_proxy_host=args.trust_proxy_host,
         frame_ancestors=args.frame_ancestors,
