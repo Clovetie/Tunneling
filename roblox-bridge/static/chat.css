@@ -501,6 +501,18 @@ a { color: var(--link); }
 
 /* auth gate */
 /* (the old token-gate styles are gone: this client has no gate) */
+/* `hidden` is an attribute, and any rule that sets `display` beats the browser's
+   `[hidden] { display: none }` — so `.modal-backdrop { display:flex }` kept a
+   full-screen click-eater over the whole interface whenever it was "hidden".
+   Restore the attribute's meaning for every element, and let an explicit
+   `[hidden]` win over the component rules. */
+[hidden] { display: none !important; }
+/* A pane embedded in the dashboard owns only its box: NEVER let a stray fixed
+   overlay cover the host page. Positioned against `.app`, the modal still covers
+   the whole pane, which is exactly as far as it should reach. */
+body.is-embedded .app { position: relative; overflow: hidden; }
+body.is-embedded .modal-backdrop,
+body.is-embedded .toasts { position: absolute; }
 
 /* toasts */
 .toasts { position: fixed; right: 16px; bottom: 16px; display: grid; gap: 8px; z-index: 300; }

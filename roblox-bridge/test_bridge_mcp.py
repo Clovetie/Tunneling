@@ -7299,6 +7299,44 @@ class TestV703ChatInDashboard(unittest.TestCase):
         # A refusal must still be *reported*, not silently swallowed.
         self.assertIn("toast(err.message", js)
 
+    def test_no_stylesheet_can_paint_a_hidden_overlay(self):
+        """v7.0.5: `hidden` is a UA rule, so any component rule that sets
+        `display` outranks it.
+
+        That is how a full-screen `.modal-backdrop` (position:fixed; inset:0)
+        stayed painted over the whole app while carrying `hidden` — the operator
+        could see the UI but every click landed on the backdrop. It is not a
+        z-index bug and no amount of JS toggling fixes it. Both sheets must keep
+        one unconditional `!important` guard, and no other rule in either sheet
+        may outrank it with its own `!important` display.
+        """
+        for name in ("chat.css", "dashboard.css"):
+            css = (HERE / "static" / name).read_text(encoding="utf-8")
+            guards = re.findall(r"\[hidden\]\s*\{[^}]*display\s*:\s*none\s*!important", css)
+            self.assertTrue(guards, f"{name} has no `[hidden] {{ display:none !important }}` guard")
+            others = [ln for ln in css.splitlines()
+                      if "!important" in ln and "display" in ln and "[hidden]" not in ln]
+            self.assertEqual(others, [], f"{name} outranks its own hidden guard: {others}")
+        # Every element the dashboard toggles via `hidden` must have a class that
+        # sets a display mode — i.e. every one of them would have been visible
+        # without the guard. This keeps the guard from being deleted as "unused".
+        html = (HERE / "static" / "index.html").read_text(encoding="utf-8")
+        css = (HERE / "static" / "dashboard.css").read_text(encoding="utf-8")
+        shown = []
+        for tag in re.findall(r"<[^>]*\bhidden\b[^>]*>", html):
+            if "aria-hidden" in tag:
+                continue
+            cls = re.search(r'class="([^"]*)"', tag)
+            for c in (cls.group(1).split() if cls else []):
+                if re.search(r"\." + re.escape(c) + r"\s*(?:,[^{]*)?\{[^}]*display\s*:\s*(?!none)", css):
+                    shown.append(c)
+        self.assertTrue(shown, "expected at least one `hidden` element with a display rule")
+        # The full-screen backdrop is the specific hazard: inside an embedded
+        # pane it must be contained by its own box, never the host document.
+        chat_css = (HERE / "static" / "chat.css").read_text(encoding="utf-8")
+        self.assertIn("body.is-embedded .modal-backdrop", chat_css,
+                      "an embedded pane must not paint a fixed overlay over the host")
+
     def test_the_page_loads_even_when_the_bridge_refuses_it(self):
         """The failure mode we replaced: a dead overlay over a working bridge. The
         strip must always clear, whatever the API answers."""

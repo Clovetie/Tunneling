@@ -26,8 +26,11 @@ const ACT_ADAPTER = {
   reloadChatPane: () => reloadChatPane(),
 };
 function copyPrompt(idx){
-  const list = window.__PROMPTS || [];
-  return copyText(list[Number(idx)] || '');
+  const body = (window.__PROMPTS || [])[Number(idx)] || '';
+  setArenaFocus(idx);
+  const box = document.getElementById('arena-prompt-box');
+  if(box) box.value = body;
+  return copyText(body);
 }
 
 function showUiStageMeta(text){
@@ -244,13 +247,77 @@ function toast(msg){
 }
 
 async function copyText(txt){
-  try { await navigator.clipboard.writeText(txt); }
-  catch(_){
-    const ta = document.createElement('textarea');
-    ta.value = txt; document.body.appendChild(ta); ta.select();
-    document.execCommand('copy'); document.body.removeChild(ta);
+  const text = String(txt == null ? '' : txt);
+  if(!text.trim()){
+    toast('Nothing to copy here yet — the prompt is still building.');
+    return false;
   }
-  toast('Copied to clipboard');
+  // `navigator.clipboard` is unavailable in a non-secure context and is refused
+  // in some embedded frames, so the fallback is not optional: without it the
+  // button appeared to do nothing at all.
+  let ok = false;
+  try {
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch(_){ ok = false; }
+  if(!ok){
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, text.length);
+      ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch(_){ ok = false; }
+  }
+  if(ok){
+    toast('Copied to clipboard — ' + text.length.toLocaleString() + ' characters.');
+  } else {
+    toast('Copy was blocked by the browser — the prompt is in the Copy to Arena box. Select it and press Ctrl+C.');
+  }
+  return ok;
+}
+
+/* Which prompt the sticky "Copy to Arena" button will hand over. Everything the
+   operator copies becomes the current one, so the button follows the card they
+   are reading instead of being pinned to prompt 1. */
+let ARENA_FOCUS = 0;
+let LAST_PROMPTS = [];
+
+function setArenaFocus(idx, title){
+  ARENA_FOCUS = Number(idx) || 0;
+  const label = document.getElementById('arena-current');
+  if(label) label.textContent = LAST_PROMPTS.length
+    ? `Prompt ${ARENA_FOCUS + 1} of ${LAST_PROMPTS.length}${title ? ' — ' + title : ''}`
+    : 'No prompt loaded yet';
+}
+
+/* The explicit "hand this to Arena" affordance: copy the prompt, keep the exact
+   text in a readonly box on the page, and let the operator open Arena from a
+   plain link. The box is the point — a clipboard call can be refused by the
+   browser, and then the operator needs something they can select by hand. */
+function copyPromptToArena(idx){
+  const list = (window.__PROMPTS && window.__PROMPTS.length)
+    ? window.__PROMPTS
+    : (typeof renderPrompts === 'function' ? (renderPrompts(), window.__PROMPTS || []) : LAST_PROMPTS);
+  const want = (idx === undefined || idx === null) ? ARENA_FOCUS : Number(idx);
+  const body = list[want] || list[0] || '';
+  if(!body){
+    toast('The prompt is still building — try again in a second.');
+    return;
+  }
+  setArenaFocus(want);
+  window.__ARENA_PROMPT = body;
+  const box = document.getElementById('arena-prompt-box');
+  if(box) box.value = body;
+  copyText(body);
 }
 
 function copyById(id){ copyText(document.getElementById(id).textContent); }
@@ -773,6 +840,8 @@ Workflow:
 
   const grid = document.getElementById('prompt-grid');
   window.__PROMPTS = prompts.map(p => p.body);
+  LAST_PROMPTS = window.__PROMPTS;
+  setArenaFocus(ARENA_FOCUS, prompts[ARENA_FOCUS] ? prompts[ARENA_FOCUS].title : '');
   grid.innerHTML = prompts.map((p, idx) => `
     <div class="prompt-card">
       <div class="prompt-head">

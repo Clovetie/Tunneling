@@ -55,6 +55,11 @@ server-DM probes with zero `no_peer` races, truthful audit-correlated failures
 - **`arena_studio.py tunnel history`** — CLI passthrough for the new action.
 - **`BRIDGE_TUNNEL_HEALTH_INTERVAL`** — probe cadence override in seconds
   (2–600, default 20); invalid values fall back to the default.
+- Test suite grows from 308 to 309 tests: a cascade regression test that fails if either
+  stylesheet loses its `[hidden]` guard or gains an `!important` display that outranks
+  it, plus two dashboard-harness checks (29 total: no live full-page overlay over the
+  dashboard, and the handoff panel mirrors empty/loaded/stale state) and three chat-UI
+  checks (guard present, nothing outranks it, embedded overlays contained).
 
 ### Changed
 - **Tunnel reconnect backoff** is now decorrelated with ±25% jitter so bridges
@@ -66,6 +71,24 @@ server-DM probes with zero `no_peer` races, truthful audit-correlated failures
 - The immediate post-connect probe and the periodic prober no longer
   double-count failures: `_probe_once` now stamps `_last_health`, so the
   supervisor will not re-probe inside the same interval.
+- **The dashboard could not be clicked.** `hidden` is a UA rule (`display:none`), so any
+  component rule that sets `display` outranks it. `chat.css` styled `.modal-backdrop` as
+  `position:fixed; inset:0; display:flex` — a full-screen element that stayed painted
+  while carrying `hidden` and swallowed every pointer event over the pane. Both sheets
+  (`chat.css`, `dashboard.css`) now carry one unconditional
+  `[hidden] { display:none !important }` guard; in the dashboard the same flaw was
+  painting the workflow composer open over the canvas, echoing stale workflow inspect
+  bodies, and pinning the "no agents yet" empty state on top of live cards. An embedded
+  chat pane also keeps its own fixed overlays inside its box (`body.is-embedded`), so it
+  cannot cover the host dashboard.
+- **The prompt handoff had no visible affordance.** The Prompts tab now carries an
+  explicit *Copy to Arena* panel: a button that copies the selected prompt, a plain link
+  that opens Arena in a new tab, a label naming which prompt is loaded, and a readonly
+  text box holding the exact text. The box is the fallback — `navigator.clipboard` is
+  unavailable outside a secure context and refused in some frames, and the old code
+  swallowed that failure, so *Copy Prompt* could appear to do nothing. Copying follows
+  the card you clicked instead of always handing over prompt 1, and a blocked or empty
+  copy now says so.
 
 ## 6.5.0 — Workflow canvas, push/pull agent control, image → mesh → skinned rig
 

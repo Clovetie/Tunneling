@@ -403,6 +403,16 @@
 .wf-check{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);text-transform:none;
         letter-spacing:0}
 .wf-tray{padding:12px 14px;display:flex;flex-direction:column;gap:9px}
+/* The `hidden` attribute is a UA rule (`display:none`), and ANY component rule
+   that sets `display` outranks it — that is not a quirk, it is how the cascade
+   works. This sheet is full of `display:flex/grid` rules for elements that are
+   toggled via `hidden` (.wf-inspect-body, .wf-composer, .wf-directive,
+   .facility-kind-tag, .wf-empty …), so without this guard those panes were
+   painted unconditionally: the workflow composer sat open over the canvas and
+   the "no agents yet" empty state never went away. Guard `hidden` once, with
+   `!important`, and no caller has to remember a per-class rule. */
+[hidden] { display: none !important; }
+
 .wf-tray[hidden]{display:none}
 .wf-tray-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
 .wf-tray-head h3{margin:0;font-size:12.5px;display:flex;align-items:center;gap:7px}

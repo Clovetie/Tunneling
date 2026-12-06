@@ -431,12 +431,24 @@
       <div class="prompt-head" style="align-items:center;flex-wrap:wrap">
         <div>
           <h2 style="margin-bottom:2px">Next-Agent Handoff &amp; Generic Starter Prompts</h2>
-          <div class="sub">Auto-customized with your live Place name, local paths, and optional tunnel URL. Click <strong>Copy Prompt</strong> and paste straight into your next AI session.</div>
+          <div class="sub">Auto-customized with your live Place name, local paths, and optional tunnel URL. Click <strong>Copy Prompt</strong> and paste straight into your next AI session &mdash; or use <strong>Copy to Arena</strong> for a one-click handoff you can paste straight into Arena.</div>
         </div>
         <div style="min-width:300px">
           <input id="tunnel-url" placeholder="Optional public tunnel URL (e.g. https://some-random-words.trycloudflare.com)" data-act="renderPrompts" data-act-on="input">
         </div>
       </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div class="row" style="align-items:center;gap:8px;flex-wrap:wrap">
+        <strong>Copy to Arena</strong>
+        <span class="sub" style="flex:1;min-width:220px">Copies the handoff prompt so you can paste it into Arena; <em>Open Arena</em> takes you there. If the clipboard is blocked the full text lands in the box below &mdash; select it and press Ctrl+C.</span>
+        <span class="pill small" id="arena-current">No prompt loaded yet</span>
+        <button class="sm primary" type="button" data-act="copyPromptToArena">Copy to Arena</button>
+        <a class="sm" href="https://arena.ai" target="_blank" rel="noopener" title="Open Arena in a new tab">Open Arena &#8599;</a>
+      </div>
+      <textarea id="arena-prompt-box" readonly placeholder="Pick a prompt below, then press Copy to Arena"
+        style="width:100%;min-height:84px;margin-top:10px;font-family:var(--mono,monospace);font-size:12px"></textarea>
     </div>
 
     <div class="two-col" id="prompt-grid"></div>

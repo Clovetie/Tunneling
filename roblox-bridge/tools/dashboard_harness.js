@@ -249,6 +249,14 @@ function assert(cond, msg) { if (!cond) throw new Error(msg || 'assertion failed
 
 const { sandbox: ctx, bootstrap } = loadDashboard();
 
+/* The dashboard's own *classic* scripts, in document order, after the shell.
+   (index.html also loads a module script for the viewport.) */
+const pageHtml = fs.readFileSync(path.join(STATIC, 'index.html'), 'utf8');
+const pageCss = [...pageHtml.matchAll(/<link[^>]*\bhref="([^"?]+\.css)[^"]*"/g)]
+  .map(m => path.basename(m[1]));
+const pageScripts = [...pageHtml.matchAll(/<script[^>]*\bsrc="([^"?]+\.js)[^"]*"[^>]*>/g)]
+  .map(m => path.basename(m[1]));
+
 // The workflow canvas is a second classic script on the same page, loaded after
 // dashboard.js. Evaluate it in the same realm so its `window.WorkflowCanvas`
 // export is reachable, exactly as the browser would see it.
@@ -272,9 +280,13 @@ vm.runInContext(`
   globalThis.LAST_TUNNEL_RESET_FOR_TEST = () => { LAST_TUNNEL = { state: 'unknown', publicUrl: '' };
     const box = document.getElementById('tunnel-url'); if (box) box.value = ''; };
   globalThis.LAST_TUNNEL_SET_FOR_TEST = (state, url) => { LAST_TUNNEL = { state, publicUrl: url }; };
+  // LAST_PROMPTS is likewise module-level; seed it without duplicating
+  // renderPrompts()'s six hand-written bodies in the harness.
+  globalThis.__setPrompts = (list) => { window.__PROMPTS = list; LAST_PROMPTS = list; };
 `, sandbox, { filename: 'dashboard-test-hooks.js' });
 ctx.LAST_TUNNEL_RESET_FOR_TEST = sandbox.LAST_TUNNEL_RESET_FOR_TEST;
 ctx.LAST_TUNNEL_SET_FOR_TEST = sandbox.LAST_TUNNEL_SET_FOR_TEST;
+ctx.__setPrompts = sandbox.__setPrompts;
 const esc = ctx.esc;
 const actData = ctx.actData;
 const studioCard = ctx.studioCard;
@@ -357,6 +369,69 @@ check('actData emits JSON arguments that cannot become code', () => {
   assert(!/on\w+=/.test(out), `actData emitted a handler attribute: ${out}`);
   assert(actData('plain') === 'data-act="plain"', 'actData with no args must omit data-args');
   return 'round-trip preserved';
+});
+
+check('no stylesheet can cover the dashboard with a live full-page overlay', () => {
+  /* v7.0.5: this is the bug the operator hit — "a html element (probably a
+     backdrop) doesnt let me interact with the interface". A `position:fixed;
+     inset:0` element that is *painted* swallows every pointer event, and a
+     component rule that sets `display` beats the UA `[hidden]` rule, so the
+     element was always painted no matter what the markup said. Fixed-position
+     decoration is fine (pointer-events:none, or a background layer at z-index<0);
+     a live full-page rectangle is never fine on the host document. */
+  const overlays = [];
+  for (const file of pageCss) {
+    const css = fs.readFileSync(path.join(STATIC, file), 'utf8');
+    for (const block of css.split('}')) {
+      if (!/position:\s*fixed/.test(block)) continue;
+      const covers = /(?:inset:\s*0|top:\s*0[^;]*;?\s*(?:left|right):\s*0)/.test(block);
+      if (!covers) continue;
+      if (/pointer-events:\s*none/.test(block)) continue;   // decoration
+      if (/aspect-ratio/.test(block)) continue;             // portrait canvas, not a box
+      overlays.push(`${file}: ${block.trim().slice(0, 110)}`);
+    }
+  }
+  assert(overlays.length === 0, `live full-page overlay(s) found -> ${overlays.join(' | ')}`);
+  return `${pageCss.length} stylesheet(s): no live inset:0 layer over the dashboard`;
+});
+
+check('the Arena handoff panel always has text to give the operator', () => {
+  // The affordance is only useful if it survives a refused clipboard call, so
+  // `copyPromptToArena` must ALSO place the prompt in a readonly box. Drive it
+  // through the real DOM stub: no prompt loaded, prompt loaded, stale index.
+  const box = ctx.document.getElementById('arena-prompt-box');
+  assert(box, 'no #arena-prompt-box in the markup — nothing to select when copy is blocked');
+
+  // 1. Before anything has rendered it must build the prompts (or say there is
+  //    nothing yet) — never hand over the string "undefined" or a blank box.
+  ctx.copyPromptToArena();
+  assert(!/^(undefined|null)?$/.test(box.value),
+         `handed over an empty/undefined prompt: ${JSON.stringify(box.value).slice(0, 120)}`);
+
+  // 2. With prompts rendered, the box mirrors the selected prompt verbatim.
+  ctx.__setPrompts(['PROMPT_A', 'PROMPT_B']);
+  ctx.copyPromptToArena(1);
+  assert(box.value === 'PROMPT_B', `box did not mirror prompt 1: ${box.value}`);
+  assert(ctx.__ARENA_PROMPT === 'PROMPT_B', 'the panel did not expose the text it copied');
+
+  // 3. No argument means "the one the operator is reading", not a hard-coded 0.
+  ctx.copyPromptToArena(0);
+  ctx.copyPromptToArena();
+  assert(box.value === 'PROMPT_A', `the button ignored the focused prompt: ${box.value}`);
+
+  // 4. An index past the end must fall back, never blank the panel.
+  ctx.copyPromptToArena(99);
+  assert(box.value === 'PROMPT_A', `an out-of-range index blanked the panel: ${box.value}`);
+
+  // 5. The panel is reachable: the markup carries a labelled trigger and a
+  //    plain link, and the trigger is not an <a> (anchor clicks skip data-act).
+  const panel = indexHtml.slice(indexHtml.indexOf('data-act="copyPromptToArena"') - 900,
+                               indexHtml.indexOf('arena-prompt-box'));
+  assert(/<button[^>]*data-act="copyPromptToArena"/.test(indexHtml),
+         'no button triggers the handoff (an <a data-act> would open the tab and never copy)');
+  assert(/href="https:\/\/arena\.ai"/.test(panel), 'no plain link to Arena near the panel');
+  assert(/id="arena-current"/.test(indexHtml), 'the panel does not say which prompt it holds');
+  return 'empty/loaded/stale states mirrored verbatim; button + link present';
 });
 
 check('static/index.html has no inline handlers and no inline script', () => {
