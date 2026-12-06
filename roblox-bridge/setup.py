@@ -513,6 +513,7 @@ def main():
             import urllib.request
             announced = None
             unavailable_reported = False
+            pending_reported = False
             url = f"http://127.0.0.1:{args.port}/api/tunnel"
             while True:
                 time.sleep(2.0)
@@ -542,6 +543,15 @@ def main():
                     for line in (info.get("logTail") or [])[-4:]:
                         say(f"    {line}", DIM)
                     say("  The bridge keeps running locally on 127.0.0.1.", DIM)
+                # A supervisor that is neither online nor failed is still worth
+                # reporting: silence here is what made "the cloudflare link does
+                # not show up anymore" impossible to diagnose from the terminal.
+                if not public and state not in ("error", "blocked", "unavailable") and not pending_reported:
+                    pending_reported = True
+                    say(f"\n  Tunnel: {state} — no public URL yet (this can take a few seconds).", YELLOW)
+                    say(f"    binary:  {info.get('binary') or 'not found on PATH'}", DIM)
+                    for line in (info.get("logTail") or [])[-3:]:
+                        say(f"    {line}", DIM)
                 if state == "unavailable" and not unavailable_reported:
                     unavailable_reported = True
                     say("\n  No tunnel binary found. Install one of:", YELLOW)

@@ -6122,6 +6122,10 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("/api/bus", "GET", None),
         ("/api/workflow", "GET", None),
         ("/api/chat", "GET", None),
+        # v7.0.6: the local console's one-shot credential handoff. It must be in
+        # this table so the sweep proves it never discloses the owner token to an
+        # anonymous/limited caller (it mints a ticket, not a credential).
+        ("/api/local-bootstrap", "POST", {}),
         ("/api/chat-servers", "GET", None),
         ("/chat", "GET", None),
         ("/api/confirmations", "GET", None),
@@ -7136,10 +7140,14 @@ class TestV702NoLockOut(unittest.TestCase):
     def test_authentication_is_opt_in(self):
         """`--auth` turns it on; nothing turns it on implicitly."""
         src = (HERE / "server.py").read_text(encoding="utf-8")
-        # The flag exists, and the default is off: `not args.auth`.
+        # The flag exists, and the default is off: with nothing supplied, the
+        # bridge is open. v7.0.6 keeps that *and* honours a supplied credential:
+        # `--token X` (which every `setup.py --tunnel` passes) must not be
+        # discarded, or the tunnel gate refuses to publish and no URL appears.
         self.assertIn('"--auth"', src)
         self.assertIn("BRIDGE_AUTH", src)
-        self.assertIn("no_auth=not bool(args.auth)", src)
+        self.assertIn("no_auth=_run_without_credential(args)", src)
+        self.assertIn('if (getattr(args, "token", None) or "").strip():', src)
         # With no token the console reports it directly, so no client has to guess.
         tmp = tempfile.mkdtemp(prefix="arena-noauth-")
         httpd, state = create_http_server(host="127.0.0.1", port=0, token="",
@@ -7298,6 +7306,141 @@ class TestV703ChatInDashboard(unittest.TestCase):
         self.assertNotIn(".auth-gate", css, "the gate styles have nothing left to style")
         # A refusal must still be *reported*, not silently swallowed.
         self.assertIn("toast(err.message", js)
+
+    def test_a_supplied_token_is_never_discarded(self):
+        """v7.0.2 made auth opt-in, and `not bool(args.auth)` threw away a token the
+        caller *supplied*: `--token X` and `setup.py --tunnel` (which always passes
+        one) both started an open bridge. `tunnel_action` then refused to publish
+        an unauthenticated bridge, so `setup.py --tunnel` printed no cloudflared
+        URL at all — "it doesnt show up anymore".
+
+        The resolution order is the contract: an explicit opt-out wins, then a
+        supplied credential, then `--auth` (mint one), then open.
+        """
+        import argparse
+        import server as srv_mod
+        resolve = srv_mod._run_without_credential
+
+        def args(**kw):
+            base = {"no_auth": False, "no_generate_token": False, "token": None, "auth": False}
+            base.update(kw)
+            return argparse.Namespace(**base)
+
+        saved_tok = os.environ.pop("BRIDGE_TOKEN", None)
+        try:
+            self.assertFalse(resolve(args(token="explicit")),
+                             "an explicit --token must be honoured, not discarded")
+            self.assertTrue(resolve(args(no_auth=True, token="explicit")),
+                            "--no-auth is an explicit opt-out and must win")
+            self.assertTrue(resolve(args(no_generate_token=True, token="x")))
+            self.assertFalse(resolve(args(auth=True)), "--auth with nothing supplied mints one")
+            # Nothing supplied and no --auth: open, local-only (v7.0.2's intent).
+            import unittest.mock as mock
+            with mock.patch.object(srv_mod, "TOKEN_FILE", Path(tempfile.mkdtemp()) / "absent.token"):
+                self.assertTrue(resolve(args()))
+        finally:
+            if saved_tok is not None:
+                os.environ["BRIDGE_TOKEN"] = saved_tok
+
+        # And the wiring actually uses it.
+        src = (HERE / "server.py").read_text(encoding="utf-8")
+        self.assertIn("no_auth=_run_without_credential(args)", src)
+
+    def test_a_token_configured_bridge_publishes_its_tunnel(self):
+        """The reported symptom, end to end: no token on the state meant the tunnel
+        gate refused (`Refusing to expose the bridge publicly without a token`),
+        and the terminal never printed a URL."""
+        tmp = tempfile.mkdtemp(prefix="arena-tun-")
+        httpd, state = create_http_server(host="127.0.0.1", port=0, token="tok_test_value",
+                                         state_dir=tmp, no_auth=False)
+        try:
+            self.assertTrue(state.token, "the supplied token must be on the state")
+            status = state.tunnel_action({"action": "start"})
+            self.assertNotEqual(status.get("state"), "blocked",
+                                f"a tokened bridge must be allowed to publish: {status.get('lastError')}")
+        finally:
+            httpd.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_the_local_console_collects_its_own_credential_without_a_paste(self):
+        """`setup.py --tunnel` configures a token, so the local console used to need
+        `bridge.token` copied out of a file and pasted in — on the machine that owns
+        it. A one-shot ticket fixes that without making the bridge open and without
+        ever showing the owner credential to an anonymous caller."""
+        import http.client
+        tmp = tempfile.mkdtemp(prefix="arena-boot-")
+        httpd, state = create_http_server(host="127.0.0.1", port=0, token="tok_boot_value",
+                                         state_dir=tmp, no_auth=False)
+        try:
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+            def post(payload, headers=None, host=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                hdrs = {"Host": host or f"127.0.0.1:{port}",
+                        "Content-Type": "application/json"}
+                hdrs.update(headers or {})
+                conn.request("POST", "/api/local-bootstrap", body=json.dumps(payload), headers=hdrs)
+                resp = conn.getresponse()
+                body = resp.read().decode("utf-8", "replace")
+                conn.close()
+                try:
+                    return resp.status, json.loads(body)
+                except ValueError:
+                    return resp.status, body
+
+            local = {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "document"}
+
+            # Nothing at all is handed out to a tunnel/LAN-shaped request.
+            for why, headers, host in (
+                ("cross-site", {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "document"}, None),
+                ("tunnel Host", {}, "abc.trycloudflare.com"),
+                ("proxied peer", {"X-Forwarded-For": "203.0.113.9"}, None),
+                ("subresource", {"Sec-Fetch-Dest": "empty"}, None),
+            ):
+                status, body = post({}, headers, host)
+                self.assertEqual(status, 403, f"{why} must not mint a ticket: {body}")
+                self.assertNotIn("ticket", json.dumps(body))
+
+            # The real console flow: mint a ticket, redeem it exactly once.
+            status, minted = post({}, local)
+            self.assertEqual(status, 200, minted)
+            ticket = minted.get("ticket")
+            self.assertTrue(ticket, f"the local console must get a ticket: {minted}")
+            self.assertNotIn("tok_boot_value", json.dumps(minted), "the mint must not carry the credential")
+            status, redeemed = post({"ticket": ticket})
+            self.assertEqual(status, 200, redeemed)
+            self.assertEqual(redeemed.get("token"), "tok_boot_value")
+            status, again = post({"ticket": ticket})
+            self.assertEqual(status, 401, f"a ticket must be single-use: {again}")
+
+            # Redeeming from a non-local request is refused even with a live ticket.
+            status, t3 = post({}, local)
+            self.assertEqual(post({"ticket": t3["ticket"]}, {"Sec-Fetch-Site": "cross-site"})[0], 403,
+                             "a ticket must not redeem off-machine")
+            self.assertEqual(post({"ticket": t3["ticket"]}, {}, "abc.trycloudflare.com")[0], 403)
+            # …and it is still usable from where it was minted.
+            self.assertEqual(post({"ticket": t3["ticket"]})[0], 200)
+
+            # A bogus or expired ticket is refused, and expiry is enforced.
+            self.assertEqual(post({"ticket": "not-a-ticket"})[0], 401)
+            status, t2 = post({}, local)
+            with state._boot_ticket_lock:
+                state._boot_tickets[t2["ticket"]]["exp"] = 0.0
+            self.assertEqual(post({"ticket": t2["ticket"]})[0], 401, "an expired ticket must not redeem")
+
+            # The invariant that matters: an anonymous caller still gets no owner
+            # credential from the console payload, even from loopback.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("GET", "/api/local-boot", headers={"Host": f"127.0.0.1:{port}"})
+            boot = json.loads(conn.getresponse().read().decode("utf-8"))
+            conn.close()
+            self.assertEqual(boot["token"], "", "an anonymous caller must never see the owner token")
+            self.assertTrue(boot["tokenRequired"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_no_stylesheet_can_paint_a_hidden_overlay(self):
         """v7.0.5: `hidden` is a UA rule, so any component rule that sets

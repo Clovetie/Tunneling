@@ -55,11 +55,20 @@ server-DM probes with zero `no_peer` races, truthful audit-correlated failures
 - **`arena_studio.py tunnel history`** — CLI passthrough for the new action.
 - **`BRIDGE_TUNNEL_HEALTH_INTERVAL`** — probe cadence override in seconds
   (2–600, default 20); invalid values fall back to the default.
-- Test suite grows from 308 to 309 tests: a cascade regression test that fails if either
+- Test suite grows from 308 to 312 tests: a cascade regression test that fails if either
   stylesheet loses its `[hidden]` guard or gains an `!important` display that outranks
-  it, plus two dashboard-harness checks (29 total: no live full-page overlay over the
+  it; the tunnel/bootstrap contracts (a supplied `--token` is never discarded, a tokened
+  bridge may publish, and a bootstrap ticket is loopback-only, single-use and 60 s);
+  plus two dashboard-harness checks (29 total: no live full-page overlay over the
   dashboard, and the handoff panel mirrors empty/loaded/stale state) and three chat-UI
   checks (guard present, nothing outranks it, embedded overlays contained).
+- The local console no longer needs `bridge.token` pasted in by hand. It asks
+  `/api/local-bootstrap` for a **one-shot, loopback-only ticket** (60 s, single
+  use, minted and redeemed only for a loopback navigation of this console on this
+  exact Host:port) and trades it for its own credential. A ticket is not a
+  credential: `/api/local-boot` still returns `"token": ""` to any anonymous
+  caller, no limited caller ever sees the owner token, and a tunnel/LAN page is
+  refused outright, so it still asks the operator to paste the token.
 
 ### Changed
 - **Tunnel reconnect backoff** is now decorrelated with ±25% jitter so bridges
@@ -91,6 +100,17 @@ server-DM probes with zero `no_peer` races, truthful audit-correlated failures
   copy now says so.
 
 ## 6.5.0 — Workflow canvas, push/pull agent control, image → mesh → skinned rig
+- **`setup.py --tunnel` printed no cloudflare URL.** v7.0.2 made auth opt-in with
+  `no_auth=not bool(args.auth)`, which discarded a credential the caller had
+  *supplied*: `setup.py` always passes `--token <bridge.token>`, so the bridge
+  started "token DISABLED (open admin)", and `tunnel_action` then refused to
+  publish an unauthenticated bridge ("Refusing to expose the bridge publicly
+  without a token"). The supervisor was never started, so the terminal showed
+  `Tunnel: starting supervised cloudflared tunnel…` and then nothing — no URL, no
+  MCP endpoint, no error. Resolution is now explicit: `--no-auth` wins, then a
+  supplied credential (`--token` / `BRIDGE_TOKEN` / an existing `bridge.token`),
+  then `--auth`, then open. A supervisor state that is neither online nor failed
+  is also reported now instead of passing in silence.
 
 ### Added
 - **Workflow canvas** (dashboard tab 9, `GET`/`POST /api/workflow`, `workflow_core.py`). One
