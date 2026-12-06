@@ -7116,6 +7116,88 @@ class TestV701EmbeddedPreview(unittest.TestCase):
             shutil.rmtree(str(state.state_dir), ignore_errors=True)
 
 
+class TestV702NoLockOut(unittest.TestCase):
+    """The operator must never be locked out of their own bridge.
+
+    Two separate reasons a fix could look like it did not work: a credential that
+    exists but the browser cannot present, and a cached `chat.js` from before the
+    fix. Both are covered here.
+    """
+
+    def test_authentication_is_opt_in(self):
+        """`--auth` turns it on; nothing turns it on implicitly."""
+        src = (HERE / "server.py").read_text(encoding="utf-8")
+        # The flag exists, and the default is off: `not args.auth`.
+        self.assertIn('"--auth"', src)
+        self.assertIn("BRIDGE_AUTH", src)
+        self.assertIn("no_auth=not bool(args.auth)", src)
+        # With no token the console reports it directly, so no client has to guess.
+        tmp = tempfile.mkdtemp(prefix="arena-noauth-")
+        httpd, state = create_http_server(host="127.0.0.1", port=0, token="",
+                                         state_dir=tmp, no_auth=True)
+        try:
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/local-boot", timeout=10) as r:
+                boot = json.load(r)
+            self.assertFalse(boot["tokenRequired"])
+            self.assertTrue(boot["authDisabled"])
+            self.assertEqual(boot["role"], "admin")
+            # …and the client really does skip the gate for it.
+            js = (HERE / "static" / "chat.js").read_text(encoding="utf-8")
+            self.assertIn("bootData.authDisabled", js)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_changed_asset_gets_a_new_url(self):
+        """`?v=` used to be the release number for a whole hour. A cached copy of
+        the previous `chat.js` then survived a fix — indistinguishable, from the
+        server side, from "the fix did nothing"."""
+        html = bridge_server.chat_html()
+        imported = re.findall(r"/static/[a-z]+\.(?:js|css)\?v=([0-9a-f]+)", html)
+        self.assertTrue(imported, f"no fingerprinted asset link in /chat: {html[:200]}")
+        self.assertNotIn("__BRIDGE_ASSET_HASH__", html, "placeholder left in the page")
+        for ref in re.findall(r"/static/([a-z]+\.(?:js|css))\?v=([0-9a-f]+)", html):
+            name, token = ref
+            self.assertEqual(token, bridge_server._asset_fingerprint(name),
+                             f"{name} is linked with a stale hash")
+        # The dashboard too, since it is the default document on `/`.
+        index = bridge_server.static_asset("index.html")[0]
+        self.assertNotIn("__BRIDGE_ASSET_HASH__", index)
+        self.assertTrue(re.search(r"/static/dashboard\.js\?v=[0-9a-f]{12}", index))
+
+    def test_only_fingerprinted_urls_are_immutable(self):
+        """A year-long cache is only safe when the URL is content addressed."""
+        self.assertTrue(bridge_server._static_immutable("/static/chat.js?v=4db56e239a3e"))
+        # The release number is NOT content addressed: it must revalidate.
+        self.assertFalse(bridge_server._static_immutable("/static/chat.js?v=7.0.0"))
+        self.assertFalse(bridge_server._static_immutable("/static/chat.js"))
+        self.assertFalse(bridge_server._static_immutable("/static/chat.js?v=abc"))
+
+    def test_the_served_headers_match_that_rule(self):
+        tmp = tempfile.mkdtemp(prefix="arena-cache-")
+        httpd, state = create_http_server(host="127.0.0.1", port=0, token="",
+                                         state_dir=tmp, no_auth=True)
+        try:
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            def cache_of(path):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as r:
+                    return r.headers.get("Cache-Control", "")
+            stamp = bridge_server._asset_fingerprint("chat.js")
+            self.assertIn("immutable", cache_of(f"/static/chat.js?v={stamp}"))
+            self.assertIn("must-revalidate", cache_of("/static/chat.js"))
+            # Documents are never cached.
+            self.assertIn("no-store", cache_of("/chat"))
+            self.assertIn("no-store", cache_of("/"))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class TestV61ManifestIntegrity(unittest.TestCase):
     """P1-B3 / P3-T4 / P3-T6 — the asset manifest is regenerable, idempotent,
     non-mutating under `check=True`, and agrees with the committed tree.

@@ -1690,7 +1690,8 @@ async function initBoot(){
       setToken(BOOT.token);
       storeToken(BOOT.token);
     }
-    if(BOOT.tokenRequired && !getToken()){
+    if(BOOT.authDisabled){ hideAuthBanner(); }
+    else if(BOOT.tokenRequired && !getToken()){
       // The banner renders through textContent, so this stays plain text: no
       // markup can be injected here, and none is needed.
       showAuthBanner(BOOT.local ? 'This bridge is protected by a token'
