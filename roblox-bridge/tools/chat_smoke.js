@@ -290,6 +290,24 @@ setTimeout(async () => {
     check('selecting a DM switches the message pane', false, 'no dm row to click');
   }
 
+  /* The pane is embedded in the dashboard. Two invariants keep it a guest there:
+     (a) a `hidden` element must never be painted (`.modal-backdrop` is a
+     position:fixed; inset:0 click-eater, and a component `display` rule beats the
+     UA `[hidden]` rule — that combination made the whole app unclickable), and
+     (b) nothing fixed inside the pane may escape its box onto the host page. */
+  {
+    const css = fs.readFileSync(path.join(__dirname, '..', 'static', 'chat.css'), 'utf8');
+    check('stylesheet guards the hidden attribute with an unconditional !important rule',
+      /\[hidden\]\s*\{[^}]*display\s*:\s*none\s*!important/.test(css),
+      'chat.css has no `[hidden] { display:none !important }`');
+    check('no other rule outranks the hidden guard',
+      css.split('\n').every((ln) => !(/!important/.test(ln) && /display/.test(ln) && !/\[hidden\]/.test(ln))),
+      'a component rule uses !important display and would repaint a hidden element');
+    check('the embedded pane contains its own overlays',
+      /body\.is-embedded\s+\.modal-backdrop/.test(css) && /body\.is-embedded\s+\.toasts/.test(css),
+      'fixed overlays would be positioned against the host document, not the pane');
+  }
+
   console.log('');
   if (failures.length) {
     console.log(`${failures.length} check(s) failed`);
