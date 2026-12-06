@@ -126,11 +126,16 @@ itself is a public shell like `/`, but every byte of data behind it comes from
 
 ### Getting in without fighting the token prompt
 
-A bridge started with **no token** (`--no-auth`, or a preview deployment) has no
-credential at all, and `/chat` opens directly — the gate only appears when a
-credential actually exists (`tokenRequired: true`). Do not read that as "auth is
-optional": `--no-auth` means every route is open admin, so only use it on a
-throwaway sandbox.
+**Authentication is off by default.** `server.py` starts with no credential, so
+`/chat` and the dashboard open directly and `tokenRequired` is `false`
+(`authDisabled: true` in `/api/local-boot`). Start it with `--auth`
+(`BRIDGE_AUTH=1`) to require a token; that is the only way to turn the gate on.
+
+This is a deliberate trade: a gate the operator cannot get past is worse than no
+gate on a throwaway bridge, and the console is what this repo is for. The posture
+panel still reports it honestly — `auth_open`, severity *critical* — so it can
+never be forgotten. Do not expose a tokenless bridge to the internet; `--auth`
+plus a tunnel is the supported shape for that.
 
 With a token configured, the local operator still has to authenticate, but there
 is a single paste, once per browser:
@@ -176,5 +181,14 @@ python3 server.py --no-auth --preview          # preview hosts may frame it
   the posture of every bridge running in it. The default stays unframable.
 
 Tests:
+### Static assets are content-addressed
+
+`/chat` and `/` link `/static/chat.js?v=<hash of its bytes>`, not `?v=<release>`.
+Fingerprinted URLs are served `immutable` for a year, so an edit is a *different
+URL* and a browser cannot keep running yesterday's client; an unfingerprinted URL
+revalidates every time. Before this, `?v=7.0.0` was cached for an hour, so a fix
+could be deployed and still not reach the page — which looks exactly like the fix
+not working.
+
 Tests: `make chat-test` (or `python3 -B roblox-bridge/test_chat_servers.py`) and
 `make chat-harness` for the UI.

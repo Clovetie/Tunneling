@@ -23,6 +23,7 @@ Simultaneously serves:
 
 import argparse
 import gzip
+import hashlib
 import ipaddress
 from collections import deque
 from http import HTTPStatus
@@ -30,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import threading
 import time
@@ -2742,8 +2744,15 @@ def make_http_handler(state: BridgeState):
                 if not asset:
                     return self._send(404, {"error": "asset not found"})
                 body, ctype = asset
+                if _static_immutable(self.path):   # keep the query: it carries the hash
+                    # `?v=<content hash>`: this exact URL can never change, so a
+                    # year is safe and a deploy always lands.
+                    return self._send(200, body, ctype,
+                                      extra_headers={"Cache-Control": "public, max-age=31536000, immutable"})
+                # Unfingerprinted URL (a bookmark, or an older page): revalidate on
+                # every use. `no-cache` still allows a 304, so it is cheap.
                 return self._send(200, body, ctype,
-                                  extra_headers={"Cache-Control": "public, max-age=3600"})
+                                  extra_headers={"Cache-Control": "public, max-age=0, must-revalidate"})
 
             if path.startswith("/api/kit/image/"):
                 from image_pipeline import find_kit_root
@@ -3023,6 +3032,9 @@ def make_http_handler(state: BridgeState):
                         # auth banner can say "paste the token from bridge.token"
                         # instead of looking broken.
                         "tokenWithheld": bool(state.token) and not disclose,
+                        # v7.0.2: with no credential configured the console is open, and
+                        # saying so lets any client skip the gate instead of guessing.
+                        "authDisabled": not bool(state.token),
                         "authenticated": err is None,
                         "role": (ctx or {}).get("role") if err is None else None,
                         "bridgeDir": str(HERE) if is_local else "",
@@ -4082,17 +4094,70 @@ _CHAT_CACHE: dict = {"key": None, "html": None}
 
 def chat_html() -> str:
     """Compose the standalone Discord-style Agent Chat document (`GET /chat`)."""
-    try:
-        key = round((STATIC_DIR / "chat.html").stat().st_mtime, 3)
-    except OSError:
-        key = None
-    if _CHAT_CACHE["key"] == key and _CHAT_CACHE["html"]:
-        return _CHAT_CACHE["html"]
-    page = (STATIC_DIR / "chat.html").read_text(encoding="utf-8")
-    page = page.replace("__BRIDGE_VERSION__", VERSION)
-    _CHAT_CACHE["key"] = key
-    _CHAT_CACHE["html"] = page
+    page = _substitute_asset_links((STATIC_DIR / "chat.html").read_text(encoding="utf-8"),
+                                   cache=_CHAT_CACHE, cache_key="chat.html")
     return page
+
+
+def _substitute_asset_links(page: str, cache: dict = None, cache_key: str = "") -> str:
+    """Fill `__BRIDGE_VERSION__` and `v=__BRIDGE_ASSET_HASH__` in a served page.
+
+    The hash is of the referenced file's own bytes, so editing `chat.js` changes
+    the URL the page links and a browser cannot keep running yesterday's copy.
+    """
+    entry_key = None
+    if cache is not None:
+        try:
+            entry_key = (cache_key,
+                         round((STATIC_DIR / cache_key).stat().st_mtime, 3),
+                         _asset_fingerprint("chat.js"),
+                         _asset_fingerprint("chat.css"))
+        except OSError:
+            entry_key = None
+        if entry_key is not None and cache.get("key") == entry_key and cache.get("html"):
+            return cache["html"]
+    page = page.replace("__BRIDGE_VERSION__", VERSION)
+
+    def _substitute(match):
+        # `group(1)` is the whole `/static/name?v=PLACEHOLDER` reference.
+        ref = match.group(1)
+        name = ref.split("?v=", 1)[0].rsplit("/", 1)[-1]
+        return ref.replace("__BRIDGE_ASSET_HASH__", _asset_fingerprint(name) or VERSION)
+
+    page = re.sub(r"(/[A-Za-z0-9_./-]+\?v=__BRIDGE_ASSET_HASH__)", _substitute, page)
+    # Nothing should be left; if it is, the link was not a static asset.
+    page = page.replace("__BRIDGE_ASSET_HASH__", VERSION)
+    if cache is not None and entry_key is not None:
+        cache["key"] = entry_key
+        cache["html"] = page
+    return page
+
+
+def _asset_fingerprint(name: str) -> str:
+    """Short content hash of a whitelisted static asset, or "" if unreadable."""
+    if name not in STATIC_ASSETS:
+        return ""
+    try:
+        return hashlib.sha256((STATIC_DIR / name).read_bytes()).hexdigest()[:12]
+    except OSError:
+        return ""
+
+
+def _static_immutable(url_path: str) -> bool:
+    """True when a `/static/...?v=<hash>` URL is content-addressed.
+
+    `?v=` used to carry the release *number*, and the same release was served for
+    a whole hour. A browser that had cached the previous `chat.js` kept running it
+    after a fix — which looks exactly like "the fix did not work", with no way to
+    tell from the server. The page now links a hash of the bytes, so a changed file
+    is a changed URL and cannot be served from cache.
+    """
+    query = urlparse(url_path).query
+    for part in query.split("&"):
+        if part.startswith("v="):
+            token = part[2:]
+            return len(token) >= 8 and all(c in "0123456789abcdef" for c in token.lower())
+    return False
 
 
 def static_asset(name: str):
@@ -4107,7 +4172,7 @@ def static_asset(name: str):
     except OSError:
         return None
     if _substitute:
-        body = body.replace("__BRIDGE_VERSION__", VERSION)
+        body = _substitute_asset_links(body)
     return body, content_type
 
 
@@ -4402,10 +4467,15 @@ def main():
                          "to expose on every interface — that prints a warning, and you should "
                          "prefer --tunnel instead.")
     ap.add_argument("--token", default=None, help="Shared secret (auto-reads bridge.token if present)")
+    ap.add_argument("--auth", action="store_true",
+                    default=os.environ.get("BRIDGE_AUTH", "") in ("1", "true", "yes", "on"),
+                    help="Require a token for the console and the API. OFF by default so the "
+                         "operator is never locked out of their own bridge; when on, the token "
+                         "comes from --token, BRIDGE_TOKEN, or bridge.token.")
     ap.add_argument("--no-auth", action="store_true",
                     default=os.environ.get("BRIDGE_NO_AUTH", "") in ("1", "true", "yes"),
-                    help="DANGEROUS: run without any credential. Every route becomes open admin. "
-                         "Without this flag a first run generates bridge.token (mode 0600) instead.")
+                    help="Explicitly run without a credential (the default; kept so existing "
+                         "scripts and docs keep working).")
     ap.add_argument("--trust-proxy-host", action="store_true",
                     default=os.environ.get("BRIDGE_TRUST_PROXY_HOST", "") in ("1", "true", "yes", "on"),
                     help="Accept a browser Origin that differs from this Host (codespaces/E2B/ngrok preview "
@@ -4424,7 +4494,7 @@ def main():
                          "Example: --frame-ancestors https://8077-abc.e2b.app")
     ap.add_argument("--no-generate-token", action="store_true",
                     help="Do not auto-create bridge.token on first run; start unauthenticated "
-                         "(same effect as --no-auth) and say so.")
+                         "(same effect as the default and as --no-auth) and say so.")
     ap.add_argument(
         "--read-only",
         action="store_true",
@@ -4527,7 +4597,11 @@ def main():
         confirm_allowance_seconds=args.confirm_allowance,
         confirm_wait_seconds=args.confirm_wait,
         auto_task_ms=args.auto_task_ms,
-        no_auth=bool(args.no_auth or args.no_generate_token),
+        # v7.0.2: authentication is opt-in. A gate the operator cannot get past is
+        # worse than no gate on a throwaway bridge, and the console is what this
+        # repo is for. `--auth` brings it back; the posture panel still reports the
+        # open state (`auth_open`, critical) so it can never be forgotten.
+        no_auth=not bool(args.auth) or bool(args.no_auth) or bool(args.no_generate_token),
         generate_token=not args.no_generate_token,
         trust_proxy_host=args.trust_proxy_host,
         frame_ancestors=args.frame_ancestors,

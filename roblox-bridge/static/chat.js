@@ -1132,7 +1132,7 @@
         // stuck on the gate even though every route answered 200 — which is what
         // "I put the token in and it still would not let me in" looked like.
         // The gate is only meaningful when a credential actually exists.
-        if (bootData && bootData.tokenRequired === false) return afterToken();
+        if (bootData && (bootData.tokenRequired === false || bootData.authDisabled)) return afterToken();
         showAuthGate();
       }).catch(function () { showAuthGate(); });
       return;
