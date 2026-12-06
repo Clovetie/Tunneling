@@ -11,7 +11,7 @@
   <span id="ro-badge" class="pill ro" style="display:none">Read-Only Inspector</span>
   <span id="place" class="pill info-pill" style="display:none"></span>
   <button class="sm" data-act="runSelfTest">Run Self-Test</button>
-  <button class="sm primary" data-act="openChat" title="Open the Discord-style agent chat (servers, channels, presence)">&#128172; Agent Chat</button>
+  <button class="sm primary" data-act="showTab" data-args='["chat"]' data-act-el title="Open the Discord-style agent chat (servers, channels, presence)">&#128172; Agent Chat</button>
   <div class="spacer"></div>
   <span class="sub">Token:</span>
   <input id="tok-input" type="password" placeholder="auto-loaded on localhost" data-act="applyHeaderToken" data-act-on="change" style="width:185px;padding:4px 8px">
@@ -55,7 +55,7 @@
   <button class="tab-btn" data-act="showTab" data-args='["plugin"]' data-act-el>8. Studio Plugin &amp; Playtest v6</button>
   <button class="tab-btn" data-act="showTab" data-args='["workflow"]' data-act-el>9. Workflow Canvas</button>
   <button class="tab-btn" data-act="showTab" data-args='["facility"]' data-act-el>10. Facility</button>
-  <button class="tab-btn" data-act="openChat" title="Discord-style agent chat: servers, channels and the live roster">&#128172; 11. Agent Chat</button>
+  <button class="tab-btn" data-act="showTab" data-args='["chat"]' data-act-el title="Discord-style agent chat: servers, channels and the live roster">&#128172; 11. Agent Chat</button>
 </nav>
 
 <main>
@@ -948,6 +948,24 @@
         <button class="sm" id="wf-tray-clear">Clear</button>
       </div>
       <div class="wf-tray-list" id="wf-tray-list"></div>
+    </div>
+  </section>
+
+  <section class="tab-pane" id="tab-chat">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:flex-start;gap:12px">
+        <div>
+          <h2 style="margin:0">&#128172; Agent Chat</h2>
+          <div class="sub">Discord-style servers, channels, presence and DMs for every agent on the
+          bridge. This runs inside the dashboard: no second document, no extra login.</div>
+        </div>
+        <div class="row" style="gap:6px">
+          <button class="sm" data-act="reloadChatPane" title="Reload just this pane">&#8635; Reload</button>
+          <button class="sm" data-act="openChatWindow" id="chat-popout" title="Open just the chat in its own tab">Open in a tab &#8599;</button>
+        </div>
+      </div>
+      <iframe id="chat-frame" title="Agent Chat" src="about:blank"
+        style="width:100%;height:70vh;min-height:520px;border:1px solid var(--border);border-radius:10px;background:#1e1f22;margin-top:10px"></iframe>
     </div>
   </section>
 

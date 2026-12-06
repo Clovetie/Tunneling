@@ -60,6 +60,7 @@
     activeChannelId: null,
     activeDmId: null,          // when set, the main pane shows a mailbox thread
     lastError: null,           // most recent failed request, for the auth gate
+    embedded: false,           // true inside the dashboard's chat pane
     lastRead: {},
     replyTo: null,
     sendAs: read(SEND_AS_KEY) || 'operator',
@@ -158,7 +159,9 @@
       .catch(function (err) {
         state.lastError = err;
         if (err.origin) showAuthGate(err.message, ORIGIN_HINT);
-        else if (err.auth) showAuthGate('The bridge rejected the saved token. Paste bridge.token again.');
+        else if (err.auth && state.embedded) {
+          showAuthGate('The bridge rejected this session. Sign in again on the dashboard tab.');
+        } else if (err.auth) showAuthGate('The bridge rejected the saved token. Paste bridge.token again.');
         else toast(err.message || 'chat refresh failed', true);
         return false;
       });
@@ -1115,29 +1118,76 @@
 
   function boot() {
     bind();
-    var urlToken = new URLSearchParams(location.search).get('token');
+    var params = new URLSearchParams(location.search);
+    // Accept a one-time `?token=` (an operator pasting a link, or an older
+    // dashboard). It is stripped from the address bar immediately and never
+    // re-sent; the dashboard itself uses the postMessage handshake below.
+    var urlToken = params.get('token');
+    // `?embed=1`: this document is a pane inside the Control Center. It must never
+    // show the gate — the operator is already logged into the dashboard that is
+    // framing it — and it must not grow its own chrome (the rail header, the
+    // "open a tab" affordances) inside the dashboard.
+    state.embedded = params.get('embed') === '1' || window.self !== window.top;
+    if (state.embedded) document.body.classList.add('is-embedded');
     if (urlToken) {
       setToken(urlToken);
       var clean = location.pathname + location.hash;
       window.history.replaceState({}, document.title, clean);
     }
-    if (!getToken()) {
-      fetch('/api/local-boot', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (bootData) {
-        // Only an admin caller (the owner token, or a minted admin token) is
-        // handed the credential; loopback alone is not one (v6.1.0).
-        if (bootData && bootData.token) setToken(bootData.token);
-        if (getToken()) return afterToken();
-        // v7.0.1: a bridge started with no token (`--no-auth`, or a preview
-        // deployment) has nothing to paste. Asking for one anyway left the page
-        // stuck on the gate even though every route answered 200 — which is what
-        // "I put the token in and it still would not let me in" looked like.
-        // The gate is only meaningful when a credential actually exists.
-        if (bootData && (bootData.tokenRequired === false || bootData.authDisabled)) return afterToken();
-        showAuthGate();
-      }).catch(function () { showAuthGate(); });
+    if (!getToken() && state.embedded) {
+      // Ask the dashboard that framed us for its credential. A browser never
+      // leaks a token through a URL this way, and `event.origin` is checked on
+      // both sides, so only our own page can answer.
+      requestHostToken(function (token) {
+        if (token) setToken(token);
+        continueBoot();
+      });
       return;
     }
-    afterToken();
+    continueBoot();
+  }
+
+  function requestHostToken(done) {
+    var finished = false;
+    function finish(token) {
+      if (finished) return;
+      finished = true;
+      try { window.removeEventListener('message', onMessage); } catch (_) {}
+      done(token || '');
+    }
+    function onMessage(ev) {
+      if (ev.origin !== location.origin || !ev.data || ev.data.type !== '__arenaBridgeChat') return;
+      finish(ev.data.token);
+    }
+    try {
+      window.addEventListener('message', onMessage);
+      window.parent.postMessage({ type: '__arenaBridgeChat', want: 'token' }, location.origin);
+    } catch (_) { return finish(''); }
+    // No reply (an older dashboard, or a page that is not ours): fall through to
+    // the normal path rather than hanging on a spinner.
+    setTimeout(function () { finish(''); }, 1500);
+  }
+
+  function continueBoot() {
+    fetch('/api/local-boot', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (bootData) {
+      // Only an admin caller (the owner token, or a minted admin token) is
+      // handed the credential; loopback alone is not one (v6.1.0).
+      if (bootData && bootData.token) setToken(bootData.token);
+      if (getToken()) return afterToken();
+      // v7.0.1: a bridge started with no token (`--no-auth`, or a preview
+      // deployment) has nothing to paste. Asking for one anyway left the page
+      // stuck on the gate even though every route answered 200 — which is what
+      // "I put the token in and it still would not let me in" looked like.
+      // The gate is only meaningful when a credential actually exists.
+      if (bootData && (bootData.tokenRequired === false || bootData.authDisabled)) return afterToken();
+      // An embedded pane cannot fix a missing credential by asking for one: the
+      // dashboard already gave us everything it had. Say what is wrong instead of
+      // showing a gate nobody can satisfy from inside the frame.
+      if (state.embedded) {
+        return showAuthGate('The dashboard has no token this bridge accepts. Sign in on the dashboard first.');
+      }
+      showAuthGate();
+    }).catch(function () { showAuthGate(); });
   }
 
   function afterToken() {

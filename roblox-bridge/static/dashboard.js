@@ -22,6 +22,8 @@ const ACT_ADAPTER = {
   copyQuickOut: () => copyText((document.getElementById('quick-out') || {}).textContent || ''),
   copyTunnelUrl: () => copyText((document.getElementById('ops-tunnel-url') || {}).textContent || ''),
   applyActiveAtmo: () => applyAtmospherePreset(ACTIVE_ATMO_PRESET, true),
+  // The chat pane lives in tab 11; these two are the explicit escape hatches.
+  reloadChatPane: () => reloadChatPane(),
 };
 function copyPrompt(idx){
   const list = window.__PROMPTS || [];
@@ -345,9 +347,52 @@ async function runSelfTest(){
 }
 
 function openChat(){
-  // The Agent Chat is its own document (servers rail, channels, presence), not
-  // an iframe: the chat page sets `frame-ancestors 'none'` like the dashboard.
+  // Kept for links and muscle memory: the chat now lives in tab 11, in place.
+  showTab('chat');
+}
+
+// The chat pane gets the dashboard's credential over a same-origin handshake, not
+// in the URL: a token in a query string ends up in history, logs and referrers,
+// and this repo forbids that everywhere else.
+const CHAT_HANDSHAKE = '__arenaBridgeChat';
+
+function chatFrameUrl(){
+  // `?embed=1` tells chat.js it is a pane of this dashboard, so it reuses the
+  // dashboard's own session instead of re-running a fresh login. No credential in
+  // this URL — the pane asks for one when it is ready.
+  return '/chat?embed=1';
+}
+
+function loadChatPane(){
+  const frame = document.getElementById('chat-frame');
+  if(!frame) return;
+  // Load on first open, then leave it alone: reloading on every tab switch would
+  // restart the chat's polling and drop the selected channel.
+  const current = frame.getAttribute('src') || '';
+  if(!current || current === 'about:blank'){
+    frame.setAttribute('src', chatFrameUrl());
+  }
+}
+
+function answerChatHandshake(ev){
+  // Same origin only, and only the exact question. The reply is delivered
+  // directly to the pane's window, so it never touches a URL.
+  if(!ev || ev.origin !== location.origin || !ev.source) return;
+  const data = ev.data;
+  if(!data || data.type !== CHAT_HANDSHAKE || data.want !== 'token') return;
+  ev.source.postMessage({ type: CHAT_HANDSHAKE, token: getToken() || '' }, location.origin);
+}
+
+window.addEventListener('message', answerChatHandshake);
+
+function openChatWindow(){
+  // Deliberate, explicit pop-out — not the default path.
   window.open('/chat', '_blank', 'noopener');
+}
+
+function reloadChatPane(){
+  const frame = document.getElementById('chat-frame');
+  if(frame) frame.setAttribute('src', chatFrameUrl());
 }
 
 function showTab(name, btn){
@@ -358,6 +403,7 @@ function showTab(name, btn){
   pane.classList.add('active');
   if(btn) btn.classList.add('active');
   if(name === 'plugin') loadPluginDashboard();
+  if(name === 'chat') loadChatPane();
   // The workflow canvas owns its own polling; tell it when it is on screen so a
   // hidden tab stops hitting /api/workflow every few seconds.
   if(window.WorkflowCanvas && typeof window.WorkflowCanvas.activate === 'function'){

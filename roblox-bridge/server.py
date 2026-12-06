@@ -2456,7 +2456,14 @@ def make_http_handler(state: BridgeState):
                 "text/html", "application/javascript", "text/javascript", "text/css"
             ):
                 is_html = str(ctype).split(";")[0].strip().lower() == "text/html"
-                for hk, hv in security_headers_for(state, is_html).items():
+                # v7.0.2: the dashboard embeds /chat in a same-origin iframe, the
+                # same way every other tab owns its pane. `frame-ancestors 'none'`
+                # made that frame blank — the console "not loading" with a working
+                # server. Same-origin framing is not a clickjacking risk: a
+                # cross-site page still cannot frame us.
+                same_origin_frame = is_html and _is_document_path(urlparse(self.path).path)
+                for hk, hv in security_headers_for(state, is_html,
+                                                   same_origin_frame=same_origin_frame).items():
                     if hk == "X-Content-Type-Options":
                         continue
                     self.send_header(hk, hv)
@@ -4020,7 +4027,7 @@ SECURITY_HEADERS = {
     "Cross-Origin-Opener-Policy": "same-origin",
 }
 
-def security_headers_for(state, is_html: bool = False) -> dict:
+def security_headers_for(state, is_html: bool = False, same_origin_frame: bool = False) -> dict:
     """Security headers for a response, allowing an embedded preview when asked.
 
     The v6.1.0 default is not framable at all (`frame-ancestors 'none'` plus
@@ -4031,6 +4038,14 @@ def security_headers_for(state, is_html: bool = False) -> dict:
     and nothing else; static assets keep the strict header.
     """
     headers = dict(SECURITY_HEADERS)
+    if is_html and same_origin_frame and not getattr(state, "frame_ancestors", None) \
+            and not getattr(state, "frame_wildcards", None):
+        # The default for an embeddable document: our own documents may frame it,
+        # nobody else. `'self'` in `frame-ancestors` means exactly that.
+        headers["Content-Security-Policy"] = DASHBOARD_CSP.replace(
+            "frame-ancestors 'none'", "frame-ancestors 'self'")
+        headers["X-Frame-Options"] = "SAMEORIGIN"
+        return headers
     allowed = list(getattr(state, "frame_ancestors", None) or [])
     allowed += list(getattr(state, "frame_wildcards", None) or [])
     if is_html and allowed:
@@ -4141,6 +4156,15 @@ def _asset_fingerprint(name: str) -> str:
         return hashlib.sha256((STATIC_DIR / name).read_bytes()).hexdigest()[:12]
     except OSError:
         return ""
+
+
+#: Documents the dashboard may embed in a same-origin iframe. Nothing else is
+#: framable, and no cross-site page can frame any of them.
+EMBEDDABLE_DOCUMENTS = ("/chat",)
+
+
+def _is_document_path(path: str) -> bool:
+    return path in EMBEDDABLE_DOCUMENTS
 
 
 def _static_immutable(url_path: str) -> bool:
