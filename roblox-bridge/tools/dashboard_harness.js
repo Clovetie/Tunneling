@@ -136,6 +136,9 @@ const sandbox = {
   setInterval: () => 0,
   clearTimeout: () => {},
   clearInterval: () => {},
+  // v7.0.3: the chat pane handshake registers a `message` listener on the window.
+  addEventListener: () => {},
+  removeEventListener: () => {},
   // Nothing in the harness may touch the network; a stub that throws makes an
   // accidental fetch a loud failure instead of a hang.
   fetch: () => { throw new Error('dashboard_harness: fetch is not available'); },

@@ -569,3 +569,8 @@ a { color: var(--link); }
   .channel-sidebar { display: none; }
   .channel-sidebar.is-open { display: flex; position: fixed; z-index: 50; height: 100vh; }
 }
+
+/* Embedded as a dashboard pane: the surrounding page supplies the chrome, and
+   `100vh` would be the whole browser rather than the pane, so size to the frame. */
+body.is-embedded .app { height: 100vh; width: 100%; }
+body.is-embedded .app.is-loading .channel-sidebar { opacity: 1; }

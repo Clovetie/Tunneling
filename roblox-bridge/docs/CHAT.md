@@ -157,6 +157,26 @@ is a single paste, once per browser:
 * If the page says *Origin not allowed*, the token is fine — the gate now says so
   explicitly instead of blaming the credential.
 
+### It lives in the dashboard, not in a new tab
+
+`/chat` is a pane: Control Center tab **11**, or the header button. It is an
+iframe of `/chat?embed=1` inside the dashboard, which means
+
+* no second document re-running its own boot and its own gate;
+* the pane asks the dashboard for its credential over `postMessage`
+  (`__arenaBridgeChat`), checked on `event.origin` at both ends — the token never
+  enters a URL, history or a referrer;
+* `?embed=1` suppresses the standalone chrome, and a credential the dashboard
+  does not have is *reported* rather than answered with a gate nobody can satisfy
+  from inside the frame.
+
+The pane is framable by `'self'` only (`frame-ancestors 'self'`), which is not a
+clickjacking risk: a cross-site page still cannot frame it. Every other document
+and asset keeps `frame-ancestors 'none'` / `X-Frame-Options: DENY`.
+
+"Open in a tab ↗" on the pane is the deliberate escape hatch to the standalone
+document at `/chat`.
+
 ### If the page is blank in a hosted preview
 
 A preview (Arena, Codespaces, StackBlitz) shows the app inside an iframe on a

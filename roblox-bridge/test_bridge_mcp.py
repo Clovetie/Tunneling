@@ -7025,12 +7025,21 @@ class TestV701EmbeddedPreview(unittest.TestCase):
             return exc.code, dict(exc.headers)
 
     def test_default_stays_unframable(self):
-        """No opt-in: the v6.1.0 clickjacking posture is untouched."""
-        for path in ("/", "/chat"):
+        """No opt-in: the clickjacking posture is untouched.
+
+        One deliberate exception, since v7.0.3: `/chat` is framable by *us*, because
+        the dashboard shows it as a pane. Cross-site framing is still refused, and
+        every other document and asset is still `'none'` / `DENY`.
+        """
+        for path in ("/", "/static/chat.js", "/static/chat.css"):
             status, headers = self.headers(path)
             self.assertEqual(status, 200, path)
             self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"], path)
             self.assertEqual(headers.get("X-Frame-Options"), "DENY", path)
+        status, headers = self.headers("/chat")
+        self.assertEqual(status, 200)
+        self.assertIn("frame-ancestors 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn("frame-ancestors *", headers["Content-Security-Policy"])
 
     def test_opt_in_frames_only_the_named_preview_origin(self):
         self.state.frame_ancestors = ["https://8077-abc.e2b.app"]
@@ -7196,6 +7205,109 @@ class TestV702NoLockOut(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestV703ChatInDashboard(unittest.TestCase):
+    """The chat must open inside the dashboard, not in a new document.
+
+    Tab 11 called `window.open('/chat', '_blank')`: a separate document with its
+    own boot, its own storage and its own gate. That is the "it opened a new tab
+    and asked me for the token again" report. The pane is now an iframe in the
+    dashboard, and three things have to hold for it to work: the document must be
+    framable *by us*, it must never show its own gate, and it must inherit the
+    dashboard's session.
+    """
+
+    OWNER = "pane-owner-7.0.3"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="arena-pane-")
+        self.httpd, self.state = create_http_server(
+            host="127.0.0.1", port=0, token=self.OWNER, state_dir=self.tmp,
+        )
+        self.port = self.httpd.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def headers(self, path, token=None):
+        hdrs = {"Authorization": f"Bearer {token}"} if token else {}
+        req = urllib.request.Request(self.base + path, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, dict(resp.headers), resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), exc.read().decode("utf-8", "replace")
+
+    def test_the_dashboard_can_frame_the_chat_pane(self):
+        """`frame-ancestors 'none'` made the pane blank while the server was fine."""
+        status, headers, _ = self.headers("/chat")
+        self.assertEqual(status, 200)
+        csp = headers["Content-Security-Policy"]
+        self.assertIn("frame-ancestors 'self'", csp)
+        self.assertEqual(headers.get("X-Frame-Options"), "SAMEORIGIN")
+        # Nothing else became framable, and no asset did.
+        for path in ("/", "/static/chat.js", "/static/dashboard.js"):
+            _s, other, _b = self.headers(path)
+            self.assertIn("frame-ancestors 'none'", other["Content-Security-Policy"], path)
+            self.assertEqual(other.get("X-Frame-Options"), "DENY", path)
+
+    def test_a_hosted_preview_wins_over_the_same_origin_default(self):
+        """When the outer dashboard is itself framed by a preview, the pane keeps
+        that wider allowance — otherwise the inner frame is refused again."""
+        self.state.frame_wildcards = ["https://*.e2b.app"]
+        _s, headers, _ = self.headers("/chat")
+        self.assertIn("frame-ancestors https://*.e2b.app",
+                      headers["Content-Security-Policy"])
+
+    def test_tab_eleven_is_a_pane_not_a_popup(self):
+        _s, _h, html = self.headers("/")
+        self.assertIn('id="tab-chat"', html)
+        self.assertIn('id="chat-frame"', html)
+        # The chat tab and the header button both switch tabs in place.
+        chat_tabs = re.findall(r'data-act="(\w+)"[^>]*data-args=.\["chat"\]', html)
+        self.assertEqual(chat_tabs, ["showTab", "showTab"],
+                         f"the chat entry points must not open a new document: {chat_tabs}")
+        js = (HERE / "static" / "dashboard.js").read_text(encoding="utf-8")
+        self.assertIn("function loadChatPane", js)
+        self.assertIn("?embed=1", js, "the pane must tell chat.js it is embedded")
+        # A pop-out still exists, but only as an explicit button.
+        self.assertIn("openChatWindow", js)
+
+    def test_the_embedded_pane_never_shows_its_own_gate(self):
+        js = (HERE / "static" / "chat.js").read_text(encoding="utf-8")
+        self.assertIn("state.embedded", js)
+        self.assertIn("is-embedded", js)
+        # A missing credential is explained, not answered with a dead gate.
+        self.assertIn("Sign in on the dashboard", js)
+        css = (HERE / "static" / "chat.css").read_text(encoding="utf-8")
+        self.assertIn("body.is-embedded", css)
+
+    def test_the_pane_inherits_the_dashboard_session(self):
+        """The pane stores the credential the dashboard puts in its URL, then uses
+        it like any other client. A query token is NOT accepted by the API — the
+        dashboard passes it once, for the document, and chat.js keeps it."""
+        status, _h, _b = self.headers(f"/chat?embed=1&token={self.OWNER}")
+        self.assertEqual(status, 200)
+        js = (HERE / "static" / "chat.js").read_text(encoding="utf-8")
+        self.assertIn("params.get('token')", js, "the pane must read the handed-over token")
+        self.assertIn("setToken(urlToken)", js)
+        # With the credential, the pane's data is served…
+        status, _h, _b = self.headers("/api/chat-servers", token=self.OWNER)
+        self.assertEqual(status, 200)
+        # …without it, refused.
+        status, _h, _b = self.headers("/api/chat-servers")
+        self.assertEqual(status, 401)
+        # A query token on a route that does not accept one must not be honoured
+        # broadly: only the documented acceptors take it.
+        status, _h, _b = self.headers(f"/api/tokens?token={self.OWNER}")
+        self.assertIn(status, (401, 403))
 
 
 class TestV61ManifestIntegrity(unittest.TestCase):
