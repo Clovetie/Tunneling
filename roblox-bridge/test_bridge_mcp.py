@@ -7152,9 +7152,9 @@ class TestV702NoLockOut(unittest.TestCase):
             self.assertFalse(boot["tokenRequired"])
             self.assertTrue(boot["authDisabled"])
             self.assertEqual(boot["role"], "admin")
-            # …and the client really does skip the gate for it.
+            # …and a tokenless bridge is simply usable: the client has no gate.
             js = (HERE / "static" / "chat.js").read_text(encoding="utf-8")
-            self.assertIn("bootData.authDisabled", js)
+            self.assertNotIn("showAuthGate", js)
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -7280,14 +7280,31 @@ class TestV703ChatInDashboard(unittest.TestCase):
         # A pop-out still exists, but only as an explicit button.
         self.assertIn("openChatWindow", js)
 
-    def test_the_embedded_pane_never_shows_its_own_gate(self):
+    def test_the_client_has_no_token_gate_at_all(self):
+        """v7.0.4: not "the pane hides the gate" — there is no gate to hide.
+
+        The operator asked for the gate to be removed rather than restricted, and a
+        gate that keeps reappearing in a cached client is worse than the credential
+        it was protecting: the bridge still authorises every request on its own.
+        """
+        html = (HERE / "static" / "chat.html").read_text(encoding="utf-8")
         js = (HERE / "static" / "chat.js").read_text(encoding="utf-8")
-        self.assertIn("state.embedded", js)
-        self.assertIn("is-embedded", js)
-        # A missing credential is explained, not answered with a dead gate.
-        self.assertIn("Sign in on the dashboard", js)
         css = (HERE / "static" / "chat.css").read_text(encoding="utf-8")
-        self.assertIn("body.is-embedded", css)
+        for needle in ("auth-gate", "auth-token", "auth-submit"):
+            self.assertNotIn(needle, html, f"{needle} is still in the page markup")
+        for needle in ("showAuthGate", "hideAuthGate", "submitAuth", "auth-gate",
+                       "auth-token", "auth-submit"):
+            self.assertNotIn(needle, js, f"{needle} is still in the client logic")
+        self.assertNotIn(".auth-gate", css, "the gate styles have nothing left to style")
+        # A refusal must still be *reported*, not silently swallowed.
+        self.assertIn("toast(err.message", js)
+
+    def test_the_page_loads_even_when_the_bridge_refuses_it(self):
+        """The failure mode we replaced: a dead overlay over a working bridge. The
+        strip must always clear, whatever the API answers."""
+        js = (HERE / "static" / "chat.js").read_text(encoding="utf-8")
+        # `is-loading` is cleared before any request, not only on success.
+        self.assertIn("$('app').classList.remove('is-loading');\n    refresh()", js)
 
     def test_the_pane_inherits_the_dashboard_session(self):
         """The pane stores the credential the dashboard puts in its URL, then uses

@@ -500,49 +500,7 @@ a { color: var(--link); }
 .panel-item .pi-text { font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* auth gate */
-.auth-gate {
-  position: fixed;
-  inset: 0;
-  background: #1e1f22;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 200;
-}
-.auth-card {
-  background: var(--main);
-  border-radius: 10px;
-  padding: 28px;
-  width: min(420px, calc(100vw - 32px));
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.6);
-}
-.auth-card h1 { margin: 0 0 6px; font-size: 22px; }
-.auth-card p { color: var(--text-muted); font-size: 13px; margin: 0 0 14px; }
-.auth-card input {
-  width: 100%;
-  background: #1e1f22;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 10px;
-  margin-bottom: 10px;
-  outline: none;
-}
-.auth-card input:focus { border-color: var(--brand); }
-.auth-card .primary { width: 100%; padding: 10px; border: 0; border-radius: 4px; background: var(--brand); color: #fff; font-weight: 600; }
-.auth-card .primary:hover { background: var(--brand-hover); }
-.auth-error { color: var(--red); font-size: 13px; margin-top: 8px; }
-.auth-hint {
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.45;
-  margin-top: 10px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--yellow);
-  border-radius: 4px;
-  background: #26282d;
-  text-align: left;
-}
+/* (the old token-gate styles are gone: this client has no gate) */
 
 /* toasts */
 .toasts { position: fixed; right: 16px; bottom: 16px; display: grid; gap: 8px; z-index: 300; }
