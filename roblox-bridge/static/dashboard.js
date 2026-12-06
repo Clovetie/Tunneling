@@ -2396,7 +2396,10 @@ async function refreshOps(){
       (health.latencyMs != null ? ` · ${health.latencyMs}ms` : '') +
       (lat.p50Ms != null ? ` · p50 ${lat.p50Ms}ms / p95 ${lat.p95Ms}ms (n=${lat.samples})` : '') +
       (health.versionMatch === false ? ' · bridge version mismatch behind tunnel' : '') +
-      (t.lastError ? ' · ' + t.lastError : '');
+      (t.lastError ? ' · ' + t.lastError : '') +
+      // A state name is not advice. `/api/tunnel` pairs a reason with a remedy,
+      // so a tunnel that cannot publish says what to do about it right here.
+      (t.remedy && !t.publicUrl ? ' · Fix: ' + t.remedy : '');
     document.getElementById('ops-tunnel-lan').textContent = (t.lanUrls || []).length ? 'LAN: ' + t.lanUrls.join('  ·  ') : '';
     const histEl = document.getElementById('ops-tunnel-history');
     if(histEl){
