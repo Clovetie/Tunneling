@@ -219,6 +219,10 @@ class TunnelManager:
         self._proc = None
         self.flavor = None
         self.binary = None
+        # `start()` is called both by `--tunnel` and by an explicit operator action.
+        # Telling "nobody asked for a tunnel" apart from "asked, but it could not
+        # start" is what makes a no-op explainable instead of silent.
+        self.requested = False
         self.state = "stopped"
         self.public_url = self.user_public_url
         self.last_known_url = None
@@ -249,6 +253,7 @@ class TunnelManager:
         self._last_health = 0.0
         self._load_last_url()
         if auto_start:
+            self.requested = True
             self.start()
 
     # -- persistence of last known URL ---------------------------------------
@@ -357,6 +362,7 @@ class TunnelManager:
     # -- lifecycle -----------------------------------------------------------
 
     def start(self, protocol: str = None) -> dict:
+        self.requested = True
         with self.lock:
             if protocol and protocol.lower() in VALID_PROTOCOLS:
                 self.requested_protocol = protocol.lower()
@@ -745,6 +751,40 @@ class TunnelManager:
         return snapshot
 
     # -- reporting -----------------------------------------------------------
+
+    def start_block_reason(self) -> str:
+        """Why would `start()` be a no-op right now? Empty string when it is fine.
+
+        `start()` answers `stopped` for several very different situations (no
+        binary, nothing requested), and a caller that only looks at `state` cannot
+        tell "still booting" from "will never start". Naming the reason is what
+        turns a silent no-op into an actionable message.
+        """
+        if self.user_public_url:
+            return ""            # externally managed: already "online"
+        if not self.requested:
+            return "not_requested"
+        if self._thread and self._thread.is_alive():
+            return ""            # genuinely in progress
+        if self.named_token and not validate_named_token(self.named_token)[0]:
+            return "bad_named_token"
+        if not self.binary and not self._detect():
+            return "no_binary"
+        return "not_started"
+
+    def start_block_message(self, reason: str) -> str:
+        if reason == "no_binary":
+            return ("No tunnel binary found on PATH. Install cloudflared or ngrok, "
+                    "or pass --public-url for a tunnel you run yourself.")
+        if reason == "not_requested":
+            return ("No tunnel was requested. Add `--tunnel` to publish the bridge, "
+                    "or `--public-url https://<host>` to report one you run yourself.")
+        if reason == "bad_named_token":
+            ok, why = validate_named_token(self.named_token or "")
+            return (f"Invalid Cloudflare tunnel token: {why}. Run `cloudflared tunnel "
+                    "token <name>` and pass it with --tunnel-token.")
+        return ("The tunnel supervisor never started. `--tunnel` starts it; check the "
+                "bridge log for a crash between binding the port and starting it.")
 
     def status(self) -> dict:
         with self.lock:

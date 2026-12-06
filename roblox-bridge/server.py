@@ -75,6 +75,32 @@ from tunnel_manager import TunnelManager
 import webtools
 
 VERSION = "7.0.0"
+#: What to actually do about a tunnel that is not publishing, keyed by the
+#: machine-readable reason the manager reports. A state name ("blocked",
+#: "unavailable") tells the operator nothing they can act on; this does.
+TUNNEL_REMEDIES = {
+    "blocked_no_token": (
+        "The bridge will not publish an unauthenticated endpoint. Start it with a "
+        "credential: `python setup.py --tunnel` (writes bridge.token), or "
+        "`python server.py --auth --tunnel`."
+    ),
+    "no_binary": (
+        "No tunnel binary is on PATH. macOS: `brew install cloudflared`; Windows: "
+        "`winget install --id Cloudflare.cloudflared`; Debian: "
+        "`sudo apt install cloudflared`. Or skip the supervised tunnel, run "
+        "`ngrok http <port>` yourself and pass `--public-url https://<host>`."
+    ),
+    "not_requested": (
+        "No tunnel was requested. Add `--tunnel` to publish the bridge, or "
+        "`--public-url https://your-host` to report a tunnel you run yourself."
+    ),
+}
+
+
+def _tunnel_remedy(code: str) -> str:
+    return TUNNEL_REMEDIES.get(code, "")
+
+
 PEER_ONLINE_WINDOW = 5.0  # play DataModel peers are transient; do not route work to stale peers
 DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB ceiling for .rbxlx / batch image uploads
 HERE = Path(__file__).resolve().parent
@@ -1835,14 +1861,31 @@ class BridgeState:
 
     BOOT_TICKET_TTL = 60.0
 
+    MAX_BOOT_TICKETS = 8
+
     def issue_boot_ticket(self) -> str:
-        """Mint a one-shot ticket for the local console. Invalidated on redeem."""
+        """Mint a one-shot ticket for the local console. Invalidated on redeem.
+
+        Outstanding tickets are capped: every reload mints one and an abandoned tab
+        never redeems it, so without a cap a long-lived bridge would accumulate
+        them. Oldest-first eviction keeps the live one working.
+        """
         self.sweep_boot_tickets()
         ticket = secrets.token_urlsafe(24)
         now = _now()
         with self._boot_ticket_lock:
+            while len(self._boot_tickets) >= self.MAX_BOOT_TICKETS:
+                oldest = min(self._boot_tickets, key=lambda k: self._boot_tickets[k]["created"])
+                self._boot_tickets.pop(oldest, None)
             self._boot_tickets[ticket] = {"exp": now + self.BOOT_TICKET_TTL, "created": now}
         return ticket
+
+    def drop_boot_tickets(self) -> int:
+        """Forget every outstanding ticket (used when the credential changes)."""
+        with self._boot_ticket_lock:
+            count = len(self._boot_tickets)
+            self._boot_tickets.clear()
+        return count
 
     def redeem_boot_ticket(self, ticket: str):
         """Consume a ticket. Returns the owner credential, or None."""
@@ -1864,10 +1907,47 @@ class BridgeState:
             for key in [k for k, v in self._boot_tickets.items() if v["exp"] <= cutoff]:
                 self._boot_tickets.pop(key, None)
 
+    def tunnel_report(self) -> dict:
+        """`/api/tunnel` with the *reason* when nothing is publishing.
+
+        The GET used to return `tunnel.status()` verbatim, so a supervisor that
+        never started and one that was still booting were byte-identical
+        (`state: "stopped"`, `binaryAvailable: false`, no error). `setup.py`'s
+        watchdog polls this route, so that identity is exactly why the terminal
+        printed nothing. Both routes read this one function now, so the panel, the
+        CLI and the startup banner cannot disagree about why there is no URL.
+        """
+        report = self.tunnel.status()
+        if (report.get("publicUrl")
+                or report.get("state") in ("online", "degraded", "starting", "reconnecting")):
+            return report          # publishing, or genuinely on its way there
+        if not self.token:
+            reason = "blocked_no_token"
+        elif not self.tunnel.requested:
+            reason = "not_requested"
+        else:
+            reason = self.tunnel.start_block_reason() or "not_started"
+        report.setdefault("lastErrorCode", reason)
+        report.setdefault("lastError", (
+            "Refusing to expose the bridge publicly without a token. Run "
+            "`python setup.py --tunnel` or pass --token."
+            if reason == "blocked_no_token"
+            else self.tunnel.start_block_message(reason)
+        ))
+        report.setdefault("remedy", _tunnel_remedy(reason))
+        return report
+
     # -- tunnel control ------------------------------------------------------
 
     def tunnel_action(self, payload: dict) -> dict:
-        """Refuse to publish an unauthenticated bridge, then delegate."""
+        """Refuse to publish an unauthenticated bridge, then delegate.
+
+        Every answer carries a reason when nothing is publishing. `start` used to
+        reply `stopped` with an empty `lastError` for several very different
+        situations (no binary, no credential, nothing requested), so the caller had
+        nothing to print — which is exactly how "the cloudflare link does not show
+        up anymore" arrived with no error attached.
+        """
         action = ((payload or {}).get("action") or "status").lower()
         if action in ("start", "restart") and not self.token:
             status = self.tunnel.status()
@@ -1878,12 +1958,17 @@ class BridgeState:
                     "Refusing to expose the bridge publicly without a token. "
                     "Run `python setup.py` (it writes bridge.token) or start server.py with --token."
                 ),
+                "lastErrorCode": "blocked_no_token",
+                "remedy": _tunnel_remedy("blocked_no_token"),
                 "security": "blocked_no_token",
             })
             self.telemetry.events.emit("tunnel.blocked", {"reason": "no_token"}, level="warn")
             self.telemetry.audit.append("tunnel.blocked", actor="system", detail={"reason": "no_token"}, outcome="denied")
             return status
-        return self.tunnel.handle(payload)
+        self.tunnel.handle(payload)
+        # One report for every caller: the same function the GET route serves, so a
+        # start that did nothing cannot look different from a status poll.
+        return self.tunnel_report()
 
     # -- ops reporting -------------------------------------------------------
 
@@ -2312,9 +2397,20 @@ def make_http_handler(state: BridgeState):
             """
             if not self._is_loopback():
                 return False
-            if self.headers.get("Sec-Fetch-Site", "").lower() not in ("", "none", "same-origin"):
+            # `same-site` is legitimate here and easy to miss: a browser that has
+            # both `localhost` and `127.0.0.1` mapped does not treat them as the
+            # same *origin*, so navigating between them labels the request
+            # `same-site`. It still names this host in `Host:`, which is what the
+            # check below has to validate anyway. `cross-site` stays refused.
+            if self.headers.get("Sec-Fetch-Site", "").lower() not in (
+                    "", "none", "same-origin", "same-site"):
                 return False
+            # A redirect from HTTP/2 push, a prefetch, a nested frame: all of them
+            # are not "the operator opened this page". Only a document navigation
+            # (or a client that sends nothing at all) may collect a credential.
             if self.headers.get("Sec-Fetch-Dest", "").lower() not in ("", "document"):
+                return False
+            if self.headers.get("Sec-Fetch-Mode", "").lower() not in ("", "navigate"):
                 return False
             try:
                 host = urlsplit("http://" + (self.headers.get("Host") or ""))
@@ -3341,7 +3437,7 @@ def make_http_handler(state: BridgeState):
             if path == "/api/tunnel":
                 if not self._require(qs, "read"):
                     return
-                return self._send(200, state.tunnel.status())
+                return self._send(200, state.tunnel_report())
 
             if path == "/api/confirmations":
                 if not self._require(qs, "read"):

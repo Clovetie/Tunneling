@@ -7356,8 +7356,53 @@ class TestV703ChatInDashboard(unittest.TestCase):
         try:
             self.assertTrue(state.token, "the supplied token must be on the state")
             status = state.tunnel_action({"action": "start"})
-            self.assertNotEqual(status.get("state"), "blocked",
+            # It must not be refused *for lacking a credential*. (This sandbox has
+            # no cloudflared, so the honest answer here is `no_binary` — which also
+            # proves the new diagnosis names the real cause instead of `stopped`.)
+            self.assertNotEqual(status.get("security"), "blocked_no_token",
                                 f"a tokened bridge must be allowed to publish: {status.get('lastError')}")
+            self.assertIn(status.get("state"), ("starting", "online", "blocked", "unavailable"))
+            if status.get("state") == "blocked":
+                self.assertEqual(status.get("lastErrorCode"), "no_binary")
+                self.assertTrue(status.get("remedy"), "a blocked tunnel must say what to do")
+        finally:
+            httpd.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_a_tunnel_that_will_not_start_says_why(self):
+        """The reported bug's *shape*: `start` left the supervisor untouched and the
+        caller had nothing to print. Every no-op must now carry a reason and a
+        remedy, because "no cloudflare link and no error" is undiagnosable."""
+        import tunnel_manager
+        tmp = tempfile.mkdtemp(prefix="arena-tun-why-")
+        httpd, state = create_http_server(host="127.0.0.1", port=0, token="tok_why_value",
+                                         state_dir=tmp, no_auth=False)
+        try:
+            # No binary on PATH in CI: the answer must name that, not "stopped".
+            with unittest.mock.patch("shutil.which", return_value=None):
+                state.tunnel.binary = None
+                status = state.tunnel_action({"action": "start"})
+            # `unavailable` is the manager's honest answer; the *reason* and the
+            # remedy are what make it actionable, and the GET must agree.
+            self.assertEqual(status.get("state"), "unavailable", status)
+            report = state.tunnel_report()
+            self.assertEqual(report.get("lastErrorCode"), "no_binary", report)
+            self.assertIn("cloudflared", report.get("remedy", ""))
+            self.assertIn("cloudflared", report.get("lastError", ""))
+            # An explicit start is itself a request, so it must attempt, not short-circuit.
+            self.assertTrue(state.tunnel.requested)
+            # A reason always has something actionable attached.
+            for code in ("blocked_no_token", "no_binary", "not_requested"):
+                self.assertTrue(__import__("server")._tunnel_remedy(code), code)
+            # A live supervisor is not "blocked": a restart in progress must pass through.
+            mgr = tunnel_manager.TunnelManager(port=1, binary="/bin/true", state_dir=tmp)
+            mgr.binary = "/bin/true"
+            self.assertEqual(mgr.start_block_reason(), "not_requested",
+                             "a manager nobody started must say so, not claim a failed start")
+            mgr.requested = True
+            self.assertEqual(mgr.start_block_reason(), "not_started")
+            mgr.user_public_url = "https://example.test"
+            self.assertEqual(mgr.start_block_reason(), "", "an external URL needs no supervisor")
         finally:
             httpd.server_close()
             shutil.rmtree(tmp, ignore_errors=True)
@@ -7421,6 +7466,16 @@ class TestV703ChatInDashboard(unittest.TestCase):
             self.assertEqual(post({"ticket": t3["ticket"]}, {}, "abc.trycloudflare.com")[0], 403)
             # …and it is still usable from where it was minted.
             self.assertEqual(post({"ticket": t3["ticket"]})[0], 200)
+
+            # Outstanding tickets are capped: reloads must not accumulate them, and
+            # the newest one has to keep working when the cap is hit.
+            for _ in range(20):
+                post({}, local)
+            with state._boot_ticket_lock:
+                self.assertLessEqual(len(state._boot_tickets), state.MAX_BOOT_TICKETS)
+            status, newest = post({}, local)
+            self.assertEqual(post({"ticket": newest["ticket"]})[0], 200,
+                             "eviction must not take the ticket just handed out")
 
             # A bogus or expired ticket is refused, and expiry is enforced.
             self.assertEqual(post({"ticket": "not-a-ticket"})[0], 401)

@@ -54,6 +54,22 @@ python server.py --tunnel --tunnel-flavor cloudflared --tunnel-protocol auto --p
 
 What the supervisor does:
 
+**If no URL appears, the terminal now says why.** `GET /api/tunnel` pairs the state
+with `lastErrorCode` (`not_requested`, `no_binary`, `blocked_no_token`,
+`bad_named_token`) and a `remedy` string, and the Ops panel shows the same text. A
+tunnel is also refused outright when the bridge has no credential — publishing an
+unauthenticated endpoint is not a supported configuration — so the fix for
+`blocked_no_token` is to supply one (`--token`, `BRIDGE_TOKEN`, an existing
+`bridge.token`, or `setup.py`, which writes one).
+
+That means the local console is protected too, so it collects the credential it
+owns through a **one-shot, loopback ticket** rather than asking you to paste it:
+`POST /api/local-bootstrap` mints one (60 s, single use, at most 8 outstanding,
+minted and redeemed only for a loopback navigation of this console on this exact
+`Host:port`) and redeeming it returns `bridge.token`. A ticket is not a credential:
+`/api/local-boot` still answers `"token": ""` to an anonymous caller, and a
+tunnel/LAN page is refused and asks for the token instead.
+
 | Behaviour | Detail |
 |---|---|
 | Auto-detect | `cloudflared`, then `ngrok` on `PATH` (install hints surface in the UI/API if absent) |
@@ -537,7 +553,7 @@ Override with `--state-dir` or `BRIDGE_STATE_DIR`.
 ## 9. Tests
 
 ```bash
-python3 -B roblox-bridge/test_bridge_mcp.py          # 312 tests, ~368 s
+python3 -B roblox-bridge/test_bridge_mcp.py          # 313 tests, ~368 s
 bash roblox-bridge/tools/check_globals.sh roblox-bridge   # undefined Luau globals
 python3 -B tools/verify_licences.py                  # kit asset licence manifest
 python3 roblox-bridge/image_pipeline.py --check      # committed asset manifest

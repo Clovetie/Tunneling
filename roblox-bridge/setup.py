@@ -36,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -515,13 +516,35 @@ def main():
             unavailable_reported = False
             pending_reported = False
             url = f"http://127.0.0.1:{args.port}/api/tunnel"
+            # A poll that can only ever `continue` is another silent failure: a
+            # bridge that refuses this token (or never finished booting) would look
+            # exactly like a tunnel that is merely slow.
+            failures = 0
+            last_reason = None
             while True:
                 time.sleep(2.0)
                 try:
                     req = urllib.request.Request(url, headers={"X-Arena-Token": token})
                     with urllib.request.urlopen(req, timeout=5) as resp:
                         info = json.loads(resp.read().decode("utf-8"))
-                except Exception:
+                    failures = 0
+                except urllib.error.HTTPError as exc:
+                    if exc.code in (401, 403) and not pending_reported:
+                        pending_reported = True
+                        say(f"\n  Cannot read tunnel status: the bridge refused this token "
+                            f"(HTTP {exc.code}).", YELLOW)
+                        say("    The bridge and this script disagree about the credential; "
+                            "re-run `python setup.py --rotate`.", DIM)
+                    continue
+                except Exception as exc:      # noqa: BLE001 - keep polling, but say something
+                    failures += 1
+                    reason = type(exc).__name__
+                    if failures == 5 and reason != last_reason and not pending_reported:
+                        pending_reported = True
+                        last_reason = reason
+                        say(f"\n  Still cannot read tunnel status after 10 s ({reason}).", YELLOW)
+                        say(f"    {url} — is the bridge still starting? It keeps running "
+                            "locally either way.", DIM)
                     continue
                 state = info.get("state")
                 public = info.get("publicUrl")
@@ -542,6 +565,8 @@ def main():
                     say(f"    {info.get('lastError') or 'no error reported'}", DIM)
                     for line in (info.get("logTail") or [])[-4:]:
                         say(f"    {line}", DIM)
+                    if info.get("remedy"):
+                        say(f"  Fix: {info['remedy']}", YELLOW)
                     say("  The bridge keeps running locally on 127.0.0.1.", DIM)
                 # A supervisor that is neither online nor failed is still worth
                 # reporting: silence here is what made "the cloudflare link does
