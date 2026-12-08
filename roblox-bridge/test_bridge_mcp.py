@@ -7394,6 +7394,14 @@ class TestV703ChatInDashboard(unittest.TestCase):
             # A reason always has something actionable attached.
             for code in ("blocked_no_token", "no_binary", "not_requested"):
                 self.assertTrue(__import__("server")._tunnel_remedy(code), code)
+            # A named tunnel reaches the edge with no URL to scrape; that must be
+            # reported as a specific reason, not "no public URL yet" forever.
+            named = tunnel_manager.TunnelManager(port=1, state_dir=tmp,
+                                                named_token="A" * 64)
+            named.state = "online"
+            self.assertEqual(named.status().get("publicUrl"), None)
+            self.assertTrue(named.status().get("named"))
+
             # A live supervisor is not "blocked": a restart in progress must pass through.
             mgr = tunnel_manager.TunnelManager(port=1, binary="/bin/true", state_dir=tmp)
             mgr.binary = "/bin/true"
