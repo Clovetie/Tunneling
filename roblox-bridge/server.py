@@ -90,6 +90,11 @@ TUNNEL_REMEDIES = {
         "`sudo apt install cloudflared`. Or skip the supervised tunnel, run "
         "`ngrok http <port>` yourself and pass `--public-url https://<host>`."
     ),
+    "named_no_url": (
+        "A named tunnel is connected, but the bridge cannot read its hostname from "
+        "Cloudflare. Pass `--tunnel-name <hostname>` or `--public-url "
+        "https://<hostname>` so it can advertise and probe the public URL."
+    ),
     "not_requested": (
         "No tunnel was requested. Add `--tunnel` to publish the bridge, or "
         "`--public-url https://your-host` to report a tunnel you run yourself."
@@ -1880,13 +1885,6 @@ class BridgeState:
             self._boot_tickets[ticket] = {"exp": now + self.BOOT_TICKET_TTL, "created": now}
         return ticket
 
-    def drop_boot_tickets(self) -> int:
-        """Forget every outstanding ticket (used when the credential changes)."""
-        with self._boot_ticket_lock:
-            count = len(self._boot_tickets)
-            self._boot_tickets.clear()
-        return count
-
     def redeem_boot_ticket(self, ticket: str):
         """Consume a ticket. Returns the owner credential, or None."""
         if not ticket:
@@ -1918,9 +1916,23 @@ class BridgeState:
         CLI and the startup banner cannot disagree about why there is no URL.
         """
         report = self.tunnel.status()
-        if (report.get("publicUrl")
-                or report.get("state") in ("online", "degraded", "starting", "reconnecting")):
-            return report          # publishing, or genuinely on its way there
+        if report.get("publicUrl"):
+            return report          # publishing
+        if report.get("state") in ("online", "degraded"):
+            # A *named* tunnel connects to the edge without telling us its
+            # hostname (the route lives in Cloudflare), so there is no URL to
+            # scrape and saying "no public URL yet" forever would be a lie.
+            # The manager already knows the hint; surface it as the reason.
+            if report.get("named") and not report.get("lastError"):
+                report.setdefault("lastErrorCode", "named_no_url")
+                report.setdefault(
+                    "lastError",
+                    report.get("namedUrlHint") or "Named tunnel is connected; no public URL is known.",
+                )
+                report.setdefault("remedy", _tunnel_remedy("named_no_url"))
+            return report
+        if report.get("state") in ("starting", "reconnecting"):
+            return report          # genuinely on its way there
         if not self.token:
             reason = "blocked_no_token"
         elif not self.tunnel.requested:
