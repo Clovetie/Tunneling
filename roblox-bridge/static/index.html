@@ -56,6 +56,7 @@
   <button class="tab-btn" data-act="showTab" data-args='["workflow"]' data-act-el>9. Workflow Canvas</button>
   <button class="tab-btn" data-act="showTab" data-args='["facility"]' data-act-el>10. Facility</button>
   <button class="tab-btn" data-act="showTab" data-args='["chat"]' data-act-el title="Discord-style agent chat: servers, channels and the live roster">&#128172; 11. Agent Chat</button>
+  <button class="tab-btn" data-act="showTab" data-args='["virtual"]' data-act-el title="Create, preflight, preview and export local place drafts before a separately gated Open Cloud upload">12. Virtual Draft Studio</button>
 </nav>
 
 <main>
@@ -101,6 +102,12 @@
             <button class="sm" data-act="toggle3DHud" id="btn-hud-toggle">HUD: OFF</button>
             <button class="sm primary" data-act="toggle3DLabels" id="btn-labels-toggle">Labels: ON</button>
             <button class="sm primary" data-act="toggle3DGrid" id="btn-grid-toggle">Grid: ON</button>
+            <label class="sub" for="vp3d-quality">Quality</label>
+            <select id="vp3d-quality" data-act="refresh3DViewport" data-act-on="change" aria-label="3D viewport render quality" style="width:auto;min-width:108px">
+              <option value="draft">Draft · fast</option>
+              <option value="balanced" selected>Balanced</option>
+              <option value="high">High · full</option>
+            </select>
           </div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
@@ -763,7 +770,7 @@
     <div class="prompt-card" style="margin-bottom:14px">
       <div class="prompt-head">
         <div>
-          <h3>V6 Systems, Web UI Importer, Mesh-First &amp; De-Slop Quick-Launcher (100 Total MCP Tools)</h3>
+          <h3>V6 Systems, Web UI Importer, Mesh-First &amp; De-Slop Quick-Launcher (113 Total MCP Tools)</h3>
           <div class="sub">Test-drive the V6 tools (<code>import_ui_from_web</code>, <code>export_ui_to_web</code>, <code>de_slop_audit</code>, <code>spawn_kit_mesh</code>, <code>kitbash_mesh_prop</code>, <code>build_vfx_emitter</code>, <code>build_combat_hitbox</code>, <code>configure_camera_rig</code>, <code>generate_sfx_soundbank</code>, <code>operator_chat</code>, <code>audit_network_security</code>, <code>build_cutscene_sequence</code>, <code>generate_ui_theme_pack</code>, <code>manage_plugin_and_playtest</code>) + 33 reusable Luau modules.</div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -1152,6 +1159,104 @@
             <div id="facility-status" class="muted small" role="status" aria-live="polite"></div>
           </div>
         </aside>
+      </div>
+    </div>
+  </section>
+
+  <section class="tab-pane" id="tab-virtual">
+    <div class="prompt-card" style="margin-bottom:14px">
+      <div class="prompt-head" style="flex-wrap:wrap;gap:8px">
+        <div>
+          <h2>Virtual Draft Studio <span class="pill ro">offline preflight</span></h2>
+          <div class="sub">Create and revise a local place draft, inspect it, run static checks, preview the scene and export RBXLX. This is <strong>not</strong> Roblox Studio: it does not run a Luau VM, physics, replication, network ownership or a live playtest.</div>
+        </div>
+        <button class="sm" data-act="refreshVirtualStages">Refresh drafts</button>
+      </div>
+    </div>
+
+    <div class="two-col" style="margin-bottom:14px">
+      <div class="prompt-card">
+        <h3>Draft workspace</h3>
+        <div class="sub">Create a new draft or replace the selected draft’s Workspace hierarchy; a tree-only update preserves other services. Use <strong>Inspect / load Workspace</strong> before editing an existing draft. Supply <code>{"services":...}</code> to replace the full service map. Updating invalidates any earlier simulation/export receipt.</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0">
+          <input id="vs-name" value="New Place Draft" aria-label="Draft name" placeholder="Draft name" style="flex:1;min-width:160px">
+          <select id="vs-stage" data-act="onSelectVirtualStage" data-act-on="change" aria-label="Select a local draft" style="flex:2;min-width:220px">
+            <option value="">No draft selected</option>
+          </select>
+        </div>
+        <textarea id="vs-tree" aria-label="Draft hierarchy JSON" spellcheck="false" style="min-height:250px">{
+  "name": "Workspace",
+  "className": "Workspace",
+  "children": [
+    {"name":"Baseplate","className":"Part","properties":{"Size":[64,2,64],"Position":[0,-1,0],"Anchored":true,"Color":{"__t":"Color3","v":[0.18,0.38,0.28]}}},
+    {"name":"SpawnLocation","className":"SpawnLocation","properties":{"Size":[8,1,8],"Position":[0,0.5,16],"Anchored":true}}
+  ]
+}</textarea>
+        <div class="sub" style="margin:6px 0">Paste one Workspace root, an array of Workspace children, or <code>{"tree":&hellip;}</code> / <code>{"services":&hellip;}</code>. Script source is preserved only when supplied explicitly.</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="primary sm" data-act="createVirtualStage">Create draft</button>
+          <button class="sm" data-act="updateVirtualStage">Update selected draft</button>
+          <button class="sm" data-act="inspectVirtualStage">Inspect / load Workspace</button>
+        </div>
+      </div>
+
+      <div class="prompt-card">
+        <h3>Static preflight &amp; offline preview</h3>
+        <div class="sub">Preflight reuses the scene auditor, viewport-based responsive UI audit and available Luau checkers. “Passed” means those static checks found no blocking issue; it is not an engine simulation.</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
+          <button class="sm primary" data-act="simulateVirtualStage">Run preflight</button>
+          <button class="sm" data-act="renderVirtualStage">Render preview</button>
+          <button class="sm" data-act="exportVirtualStage">Export RBXLX</button>
+          <button class="sm danger" data-act="deleteVirtualStage">Delete draft</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+          <select id="vs-preset" aria-label="Virtual Studio camera preset" style="width:auto">
+            <option value="perspective">Perspective</option><option value="iso_ne">Iso NE</option><option value="iso_nw">Iso NW</option><option value="top_blueprint">Top Blueprint</option><option value="front">Front</option>
+          </select>
+          <select id="vs-quality" aria-label="Virtual Studio render quality" style="width:auto">
+            <option value="draft">Draft</option><option value="balanced" selected>Balanced</option><option value="high">High</option>
+          </select>
+        </div>
+        <div style="background:#070a10;border:1px solid var(--border);border-radius:8px;overflow:hidden;text-align:center">
+          <img id="vs-preview" alt="Offline preview of the selected staged place" style="display:none;width:100%;max-height:360px;object-fit:contain">
+        </div>
+        <pre id="vs-report" style="max-height:260px;margin-top:8px">Select or create a draft, then run a preflight or render.</pre>
+      </div>
+    </div>
+
+    <div class="two-col" style="margin-bottom:14px">
+      <div class="prompt-card">
+        <h3>Reviewed Open Cloud upload</h3>
+        <div class="sub"><strong>Published</strong> uploads a version intended to become live. The bridge requires a passing preflight for the exact content hash and a second explicit acknowledgement. Prefer Saved first; open the RBXLX in Roblox Studio and run a private playtest before any live release.</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
+          <input id="vs-universe" type="number" min="1" step="1" aria-label="Roblox Universe ID" placeholder="Universe ID" style="flex:1;min-width:140px">
+          <input id="vs-place" type="number" min="1" step="1" aria-label="Roblox Place ID" placeholder="Place ID" style="flex:1;min-width:140px">
+          <select id="vs-version-type" aria-label="Open Cloud version type" style="width:auto"><option value="Saved">Saved (not live)</option><option value="Published">Published (live)</option></select>
+        </div>
+        <label class="wf-check" style="margin-bottom:8px"><input id="vs-confirm-upload" type="checkbox"> I reviewed the passing preflight and explicitly authorize uploading this staged place.</label>
+        <button class="sm danger" data-act="publishVirtualStage">Upload reviewed stage</button>
+        <pre id="vs-publish-report" style="max-height:180px;margin-top:8px">Publishing also requires ROBLOX_OPEN_CLOUD_API_KEY on the bridge host.</pre>
+      </div>
+
+      <div class="prompt-card">
+        <h3>Animation Workbench</h3>
+        <div class="sub">Build a small code-driven Motor6D clip and sample a pose at a chosen time. This generates a Luau ModuleScript using <code>Motor6D.Transform</code> — it is <strong>not</strong> an uploaded Roblox Animation asset and must be checked against the intended rig.</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
+          <select id="anim-preset" data-act="onChangeAnimationPreset" data-act-on="change" aria-label="Animation clip preset" style="width:auto">
+            <option value="idle_breathe">Idle breathe</option><option value="walk_cycle">Walk cycle</option><option value="wave">Wave</option><option value="jump">Jump</option><option value="custom">Custom tracks</option>
+          </select>
+          <input id="anim-name" value="WorkbenchClip" aria-label="Animation clip name" placeholder="Clip name" style="flex:1;min-width:140px">
+          <input id="anim-time" type="number" min="0" max="120" step="0.05" value="0" aria-label="Animation preview time in seconds" style="width:125px">
+        </div>
+        <textarea id="anim-tracks" aria-label="Custom animation tracks JSON" spellcheck="false" style="display:none;min-height:130px">[{"joint":"RightShoulder","keyframes":[{"time":0,"rotation":[0,0,18]},{"time":0.5,"rotation":[0,0,120]},{"time":1,"rotation":[0,0,18]}]}]</textarea>
+        <label class="wf-check" style="margin:7px 0"><input id="anim-install" type="checkbox"> Also write the generated ModuleScript to ReplicatedStorage in connected Studio (may require human approval).</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+          <button class="sm primary" data-act="buildAnimationClip">Build / sample clip</button>
+          <button class="sm" data-act="copyAnimationModule">Copy ModuleScript</button>
+        </div>
+        <div id="anim-summary" class="sub">A peer-free draft is the default.</div>
+        <pre id="anim-pose" style="max-height:150px">Sampled pose data will appear here.</pre>
+        <textarea id="anim-module" readonly aria-label="Generated animation ModuleScript" style="min-height:210px"></textarea>
       </div>
     </div>
   </section>

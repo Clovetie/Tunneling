@@ -235,7 +235,8 @@ CONFIRM_GATED_TOOLS = (
     "insert_asset", "import_image", "import_images_batch", "import_audio",
     "import_rbxmx", "import_place_rbxlx", "install_dropin_system", "install_template",
     "install_kit_module", "spawn_prefab", "drift_and_sync", "manage_snapshots",
-    "open_cloud_action", "start_stop_play", "run_studio_tests", "simulate_input",
+    "open_cloud_action", "publish_staged_place", "build_rig_animation",
+    "start_stop_play", "run_studio_tests", "simulate_input",
     "undo_redo",
     # v6.1.0 (P5-M1): installs a scratch container of specs into the place, so it writes.
     "run_testez_suite",
@@ -2016,7 +2017,7 @@ TOOL_SPECS = [
     },
     {
         "name": "insert_asset",
-        "description": "Insert a Roblox asset by numeric assetId into parent. Scans all inserted descendants for embedded scripts and strips them automatically by default (stripScripts=true) to guard against malicious free-model scripts.",
+        "description": "Insert a Roblox asset by numeric assetId into parent. Scans inserted descendants and strips Script/LocalScript/ModuleScript containers by default (stripScripts=true). This is only a script-removal safeguard: it does not verify the creator, provenance, licence/permission, dependencies, or non-script content. Review external assets in a non-live staging hierarchy before reuse; an asset ID is not a safety or rights check.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2024,12 +2025,12 @@ TOOL_SPECS = [
                 "parent": {"type": "string", "default": "Workspace"},
                 "name": {"type": "string"},
                 "position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "stripScripts": {"type": "boolean", "default": True, "description": "Strip embedded Script/LocalScript/ModuleScript instances from inserted asset for safety."},
+                "stripScripts": {"type": "boolean", "default": True, "description": "Remove embedded Script/LocalScript/ModuleScript descendants only. This does not verify rights or sanitize non-script content; keep enabled for untrusted assets."},
                 "peerId": PEER_PROP,
             },
             "required": ["assetId"],
         },
-        "annotations": _ann("Insert Roblox Asset Safely", read_only=False, destructive=False, idempotent=False),
+        "annotations": _ann("Insert Roblox Asset (Strip Scripts by Default)", read_only=False, destructive=False, idempotent=False),
     },
 
     # --- Group H: Local Luau Toolchain, Drift Audit, Package Sync & Snapshots ---
@@ -2501,6 +2502,7 @@ TOOL_SPECS = [
                 "returnInline": {"type": "boolean", "default": True, "description": "Include the PNG as a native MCP image block."},
                 "width": {"type": "integer", "default": 800, "minimum": 240, "maximum": 1280},
                 "height": {"type": "integer", "default": 450, "minimum": 160, "maximum": 800},
+                "quality": {"type": "string", "enum": ["draft", "balanced", "high"], "default": "high", "description": "Software render quality: draft is half-resolution and caps the nearest 1,200 parts; balanced is 75% resolution and caps 2,500 parts; high keeps full resolution and all parts. Off-screen parts are culled in all modes."},
                 "mode": {"type": "string", "enum": ["software", "native"], "default": "software", "description": "Use deterministic 3D+HUD software rasterizer ('software', works headless/minimized everywhere) or OS desktop capture ('native' fallback to software)."},
                 "saveFile": {"type": "string", "description": "Optional path to save the rendered PNG on disk."},
                 "peerId": PEER_PROP,
@@ -2517,7 +2519,7 @@ TOOL_SPECS = [
     {
         "name": "render_offline",
         "description": "Render live Workspace geometry or a previously exported hierarchy tree into a deterministic PNG. Supply tree/lighting/gui for offline no-peer rendering; supports explicit camera, orthographic projection and HUD toggle.",
-        "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "default": "Workspace"}, "tree": {"type": "object", "description": "Previously exported hierarchy tree; when supplied, no Studio peer is required."}, "lighting": {"type": "object"}, "gui": {"type": "array", "items": {"type": "object"}}, "width": {"type": "integer", "default": 800, "minimum": 240, "maximum": 1280}, "height": {"type": "integer", "default": 450, "minimum": 160, "maximum": 800}, "camera": {"type": "object"}, "includeHud": {"type": "boolean", "default": False}, "saveFile": {"type": "string"}, "dm": DM_PROP, "peerId": PEER_PROP}},
+        "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "default": "Workspace"}, "tree": {"type": "object", "description": "Previously exported hierarchy tree; when supplied, no Studio peer is required."}, "lighting": {"type": "object"}, "gui": {"type": "array", "items": {"type": "object"}}, "width": {"type": "integer", "default": 800, "minimum": 240, "maximum": 1280}, "height": {"type": "integer", "default": 450, "minimum": 160, "maximum": 800}, "quality": {"type": "string", "enum": ["draft", "balanced", "high"], "default": "high"}, "camera": {"type": "object"}, "includeHud": {"type": "boolean", "default": False}, "saveFile": {"type": "string"}, "dm": DM_PROP, "peerId": PEER_PROP}},
         "annotations": _ann("Render Offline Scene PNG", read_only=False, destructive=False, idempotent=True),
     },
     {
@@ -2750,6 +2752,7 @@ TOOL_SPECS = [
                 "universeId": {"type": "integer", "description": "Target Roblox Universe ID."},
                 "placeId": {"type": "integer", "description": "Target Place ID (for `publish_place`)."},
                 "placeFile": {"type": "string", "description": "Local `.rbxlx` or `.rbxl` file path to upload for `publish_place`."},
+                "expectedSha256": {"type": "string", "description": "Optional 64-character SHA-256 digest; a changed place artifact is refused before upload."},
                 "versionType": {"type": "string", "enum": ["Saved", "Published"], "default": "Saved"},
                 "datastoreName": {"type": "string", "description": "DataStore name."},
                 "entryKey": {"type": "string", "description": "DataStore entry key."},
@@ -3444,6 +3447,99 @@ TOOL_SPECS = [
         "annotations": _ann("Build Keyframed 3D Cutscene Camera Sequence", read_only=False, destructive=False, idempotent=True),
     },
     {
+        "name": "build_rig_animation",
+        "description": (
+            "Author and preview a Motor6D keyframe clip (`idle_breathe`, `walk_cycle`, `wave`, `jump`, or custom tracks), "
+            "with bounded keyframe data and generated Luau `Sample`/`Apply` helpers. The default is a peer-free draft; "
+            "set `installInStudio=true` to write the ModuleScript into ReplicatedStorage. This is code-driven "
+            "Motor6D.Transform animation, not a Roblox Animation asset upload."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "maxLength": 48, "description": "Clip identifier; sanitized to a Luau-safe ModuleScript name."},
+                "preset": {"type": "string", "enum": ["idle_breathe", "walk_cycle", "wave", "jump", "custom"], "default": "idle_breathe"},
+                "tracks": {
+                    "type": "array",
+                    "maxItems": 24,
+                    "description": "For preset='custom': tracks of {joint, keyframes:[{time, position:[x,y,z], rotation:[rx,ry,rz]}]}. Rotations are degrees.",
+                    "items": {"type": "object", "properties": {
+                        "joint": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "keyframes": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "object", "properties": {
+                            "time": {"type": "number", "minimum": 0, "maximum": 120},
+                            "position": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                            "rotation": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
+                        }, "required": ["time"]}}
+                    }, "required": ["joint", "keyframes"]}
+                },
+                "looped": {"type": "boolean"},
+                "priority": {"type": "string", "enum": ["Core", "Idle", "Movement", "Action", "Action2", "Action3", "Action4"], "default": "Action"},
+                "previewTime": {"type": "number", "minimum": 0, "maximum": 120, "default": 0},
+                "installInStudio": {"type": "boolean", "default": False, "description": "When true, requires an edit peer and writes Animation_<name> into ReplicatedStorage."},
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Build and Preview a Motor6D Animation Clip", read_only=False, destructive=True, idempotent=True),
+    },
+    {
+        "name": "virtual_studio",
+        "description": (
+            "Manage persistent offline place drafts: create or update from a Workspace `tree` or complete `services` map, list/inspect, "
+            "run deterministic static preflight checks (scene heuristics, available Luau checks, responsive UI audit), "
+            "render an offline 3D preview, export a standalone `.rbxlx`, or delete a draft. No Roblox engine, physics solver, "
+            "replication or Luau VM runs here. Publishing to Open Cloud is a separate `publish_staged_place` tool."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "update", "list", "inspect", "simulate", "render", "export", "delete"], "default": "list"},
+                "name": {"type": "string", "maxLength": 80, "description": "Draft name for create."},
+                "tree": {"type": ["object", "array"], "description": "A Workspace service root, one staged hierarchy root, or an array of Workspace children. For update, replaces the staged Workspace."},
+                "services": {"type": "object", "description": "Complete staged place map keyed by Roblox service name; must include Workspace."},
+                "stageId": {"type": "string", "maxLength": 72},
+                "service": {"type": "string", "enum": ["Workspace", "Players", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer", "SoundService"]},
+                "includeSource": {"type": "boolean", "default": False},
+                "scriptLimit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                "timeBudgetSeconds": {"type": "number", "minimum": 1, "maximum": 60, "default": 20},
+                "preset": {"type": "string", "enum": ["perspective", "iso_ne", "iso_nw", "top_blueprint", "front"], "default": "perspective"},
+                "quality": {"type": "string", "enum": ["draft", "balanced", "high"], "default": "balanced"},
+                "width": {"type": "integer", "minimum": 240, "maximum": 1280, "default": 680},
+                "height": {"type": "integer", "minimum": 160, "maximum": 800, "default": 360},
+                "includeHud": {"type": "boolean", "default": True},
+                "showLabels": {"type": "boolean", "default": True},
+                "showGrid": {"type": "boolean", "default": True},
+                "yaw": {"type": "number", "default": 0},
+                "pitch": {"type": "number", "default": 0},
+                "zoom": {"type": "number", "default": 1},
+                "outputFile": {"type": "string", "description": "Optional `.rbxlx` destination inside an allowed import root; otherwise stored under bridge_state/virtual_studio/."},
+            },
+            "required": ["action"],
+        },
+        "annotations": _ann("Create, Simulate and Export Virtual Studio Drafts", read_only=False, destructive=False, idempotent=False),
+    },
+    {
+        "name": "publish_staged_place",
+        "description": (
+            "Upload a passing, hash-pinned Virtual Studio stage to Roblox Open Cloud. Requires a fresh passing simulation for "
+            "the exact `expectedHash`, explicit `confirmPublish=true`, target Universe/Place IDs, and "
+            "ROBLOX_OPEN_CLOUD_API_KEY configured on the bridge host. `versionType='Saved'` uploads a saved version; "
+            "`Published` explicitly promotes that version live. Always open the exported RBXLX in Studio and playtest privately first."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stageId": {"type": "string", "minLength": 1, "maxLength": 72},
+                "expectedHash": {"type": "string", "minLength": 64, "maxLength": 64, "description": "Exact SHA-256 contentHash reviewed after simulation."},
+                "universeId": {"type": "integer", "minimum": 1},
+                "placeId": {"type": "integer", "minimum": 1},
+                "versionType": {"type": "string", "enum": ["Saved", "Published"], "default": "Saved"},
+                "confirmPublish": {"type": "boolean", "default": False, "description": "Required acknowledgement that the place file will be uploaded to Roblox Open Cloud."},
+            },
+            "required": ["stageId", "expectedHash", "universeId", "placeId", "confirmPublish"],
+        },
+        "annotations": _ann("Publish a Reviewed Virtual Studio Stage to Roblox Open Cloud", read_only=False, destructive=True, idempotent=False),
+    },
+    {
         "name": "generate_ui_theme_pack",
         "description": (
             "Generate a cohesive, multi-device responsive Roblox `ScreenGui` theme pack (`HorrorBloodMoon`, "
@@ -3849,7 +3945,8 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     # push/pull/claim/assign/review; classification is per action (workflow_core).
     "workflow_board", "workflow_brief",
     "generate_dungeon_layout", "build_gameplay_mechanic", "configure_atmosphere_fx", "synthesize_sound_effect",
-    "manage_plugin_and_playtest", "build_cutscene_sequence", "generate_ui_theme_pack",
+            "manage_plugin_and_playtest", "build_cutscene_sequence", "build_rig_animation",
+            "virtual_studio", "generate_ui_theme_pack",
     "import_ui_from_web", "build_vfx_emitter", "de_slop_audit", "spawn_kit_mesh", "operator_chat",
     # A web fetch is a reader with GET/HEAD and a writer with everything else, so a
     # read-only Inspector token may use the default method only.
@@ -3957,6 +4054,10 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "build_cutscene_sequence" and not args.get("buildInStudio"):
         return True
+    if name == "build_rig_animation":
+        return not args.get("installInStudio", False)
+    if name == "virtual_studio":
+        return args.get("action", "list") in ("list", "inspect", "render")
     if name == "generate_ui_theme_pack" and not args.get("installInStudio"):
         return True
     if name == "import_ui_from_web" and not args.get("installInStudio"):
@@ -4024,6 +4125,69 @@ def validate_action_arguments(name: str, args: dict) -> str:
 
     This is deliberately targeted, not a complete JSON Schema implementation.
     """
+    if name == "build_rig_animation":
+        try:
+            import animation_workbench
+            animation_workbench.validate_animation_args(args)
+        except (TypeError, ValueError) as exc:
+            return str(exc)
+    if name == "capture_viewport":
+        limits = {"yaw": (-3600.0, 3600.0), "pitch": (-180.0, 180.0), "zoom": (0.25, 3.5)}
+        for key, (low, high) in limits.items():
+            value = args.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                    not math.isfinite(float(value)) or not low <= float(value) <= high):
+                return f"{key} must be a finite number between {low:g} and {high:g}."
+    if name == "virtual_studio":
+        action = args.get("action", "list")
+        if action in ("create", "update"):
+            if action == "create" and (not isinstance(args.get("name"), str) or not args["name"].strip()):
+                return "create requires a non-empty name."
+            if (args.get("tree") is None) == (args.get("services") is None):
+                return f"{action} requires exactly one of tree or services."
+            if action == "update":
+                stage_id = args.get("stageId")
+                if not isinstance(stage_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,72}", stage_id):
+                    return "update requires a valid stageId."
+            try:
+                import virtual_studio
+                virtual_studio.normalize_services(services=args.get("services"), tree=args.get("tree"))
+            except (TypeError, ValueError, RecursionError) as exc:
+                return str(exc)
+        elif action != "list":
+            stage_id = args.get("stageId")
+            if not isinstance(stage_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,72}", stage_id):
+                return f"{action} requires a valid stageId."
+        if action == "export" and args.get("outputFile"):
+            try:
+                safe_import_path(args["outputFile"], must_exist=False, suffixes=(".rbxlx",))
+            except (TypeError, ValueError) as exc:
+                return str(exc)
+        if action == "render":
+            limits = {"yaw": (-3600.0, 3600.0), "pitch": (-180.0, 180.0), "zoom": (0.25, 3.5)}
+            for key, (low, high) in limits.items():
+                value = args.get(key)
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                        not math.isfinite(float(value)) or not low <= float(value) <= high):
+                    return f"{key} must be a finite number between {low:g} and {high:g}."
+        if action == "simulate":
+            limit = args.get("scriptLimit", 50)
+            budget = args.get("timeBudgetSeconds", 20)
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                return "scriptLimit must be an integer between 1 and 200."
+            if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(float(budget)) or not 1 <= float(budget) <= 60:
+                return "timeBudgetSeconds must be between 1 and 60."
+    if name == "publish_staged_place":
+        if not isinstance(args.get("stageId"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,72}", args["stageId"]):
+            return "publish_staged_place requires a valid stageId."
+        if not isinstance(args.get("expectedHash"), str) or not re.fullmatch(r"[a-f0-9]{64}", args["expectedHash"]):
+            return "expectedHash must be a lowercase 64-character SHA-256 value."
+        for key in ("universeId", "placeId"):
+            value = args.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                return f"{key} must be a positive integer."
+        if args.get("confirmPublish") is not True:
+            return "confirmPublish=true is required to upload a staged place."
     if name in ("delete_instance", "mass_set_properties", "reparent_or_rename"):
         paths = args.get("paths")
         if not isinstance(paths, list) or not paths:
@@ -4429,14 +4593,18 @@ def wait_for_helper(client: BridgeClient, args: dict, peer_id: str = None) -> di
     return {"ok": False, "reason": "timeout", "condition": condition, "peer": dm, "warnings": []}
 
 
-#: Tools whose end-to-end evidence lives in a sibling suite rather than the Studio
-#: mock: the web trio needs a network stub, and the two mesh pipelines run entirely
-#: offline. A tool listed here is only credited when the named suite exists, names the
-#: tool, and passes on its own — never by declaration alone.
+#: Tools whose end-to-end evidence lives in a focused suite rather than the broad
+#: Studio mock: some require a network stub, while the offline draft/animation
+#: workflows have their own focused class. A tool is only credited when the suite
+#: exists, names the tool, and passes on its own — never by declaration alone.
+#: Each mapping stores the covered tools and optional unittest targets; an empty
+#: target list runs the full sibling module.
 SELF_TEST_DELEGATE_SUITES = {
-    "test_webtools.py": ("web_fetch", "web_search", "web_download"),
-    "test_meshgen.py": ("generate_mesh",),
-    "test_imagemesh.py": ("image_to_mesh",),
+    "test_webtools.py": (("web_fetch", "web_search", "web_download"), ()),
+    "test_meshgen.py": (("generate_mesh",), ()),
+    "test_imagemesh.py": (("image_to_mesh",), ()),
+    "test_bridge_mcp.py": (("build_rig_animation", "virtual_studio", "publish_staged_place"),
+                           ("TestAnimationAndVirtualStudio",)),
 }
 
 
@@ -4503,11 +4671,13 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
                             "durationSec": metric.get("durationSec", 0.0),
                             "testedBy": ("isolated_mock_regression_suite" if measured else
                                          "no_end_to_end_fixture_executed")})
-    missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
+    unmeasured = {row["tool"] for row in tool_matrix if row["status"] == "not_measured"}
 
     delegate_runs = {}
-    for suite_name, tools in SELF_TEST_DELEGATE_SUITES.items():
-        pending = [tool for tool in tools if tool in missing]
+    for suite_name, (tools, test_targets) in SELF_TEST_DELEGATE_SUITES.items():
+        # A focused suite may fill a coverage gap, but must never erase a failure
+        # measured by the main regression process.
+        pending = [tool for tool in tools if tool in unmeasured]
         if not pending:
             continue
         suite_path = test_file.parent / suite_name
@@ -4517,25 +4687,31 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
         if any(tool not in suite_text for tool in pending):
             continue
         if suite_name not in delegate_runs:
+            delegate_started = time.monotonic()
             try:
+                unittest_targets = [f"{suite_path.stem}.{target}" for target in test_targets]
+                if not unittest_targets:
+                    unittest_targets = [suite_path.stem]
                 delegate = subprocess.run(
-                    [sys.executable, "-B", "-m", "unittest", suite_path.stem],
+                    [sys.executable, "-B", "-m", "unittest", *unittest_targets],
                     cwd=str(suite_path.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, timeout=max(30, min(int(timeout), 900)))
-                delegate_runs[suite_name] = delegate.returncode == 0
+                delegate_runs[suite_name] = (delegate.returncode == 0,
+                                             round(time.monotonic() - delegate_started, 4))
             except Exception:  # noqa: BLE001 - a broken delegate is a failed check, not a crash
-                delegate_runs[suite_name] = False
-        if not delegate_runs[suite_name]:
+                delegate_runs[suite_name] = (False, round(time.monotonic() - delegate_started, 4))
+        delegate_passed, delegate_duration = delegate_runs[suite_name]
+        if not delegate_passed:
             continue
         for row in tool_matrix:
-            if row["tool"] in pending:
+            if row["tool"] in pending and row["status"] == "not_measured":
                 row["status"] = "pass"
                 row["testedBy"] = suite_name
+                row["durationSec"] = delegate_duration
                 # One exercised pass, evidenced by that suite: the matrix's
                 # `calls > 0` contract stays meaningful without pretending this
                 # process made the call.
                 row["calls"] = 1
-    missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
     failed_tools = [row["tool"] for row in tool_matrix if row["status"] == "fail"]
     unmeasured_tools = [row["tool"] for row in tool_matrix if row["status"] == "not_measured"]
     passed = suite_ok and not failed_tools and smoke["status"] != "fail"
@@ -5507,6 +5683,15 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
     if name == "build_cutscene_sequence":
         return build_cutscene_sequence_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "build_rig_animation":
+        return build_rig_animation_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "virtual_studio":
+        return virtual_studio_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "publish_staged_place":
+        return publish_staged_place_helper(args=args)
 
     if name == "generate_ui_theme_pack":
         return generate_ui_theme_pack_helper(client=client, args=args, peer_id=peer_id)
@@ -8305,6 +8490,7 @@ def capture_viewport_helper(client: BridgeClient, args: dict, peer_id: str = Non
         yaw_offset_deg=yaw_offset,
         pitch_offset_deg=pitch_offset,
         zoom=zoom,
+        quality=args.get("quality", "high"),
     )
     if args.get("saveFile"):
         sp = safe_import_path(args["saveFile"], must_exist=False,
@@ -8378,7 +8564,8 @@ def render_offline_helper(client: BridgeClient, args: dict, peer_id: str = None,
         gui_nodes = tree.get("children", []) if tree.get("className") in ("StarterGui", "PlayerGui") else [tree]
         world = {"name": "Workspace", "className": "Workspace", "children": []}
         png, meta = render_scene_png(world, gui_tree=gui_nodes, width=width, height=height,
-                                     include_hud=True, show_labels=False, show_grid=False)
+                                     include_hud=True, show_labels=False, show_grid=False,
+                                     quality=args.get("quality", "high"))
         has_live_bounds = _has_absolute_measurements(gui_nodes)
         meta["measuredFrom"] = "client" if dm == "client" and has_live_bounds else "derived"
         meta.setdefault("safeArea", [])
@@ -8423,6 +8610,7 @@ def render_offline_helper(client: BridgeClient, args: dict, peer_id: str = None,
             explicit_look_at=tuple(camera["target"]) if camera.get("target") else None,
             explicit_ortho=bool(camera.get("ortho", False)), fov_deg=float(camera.get("fov", 70)),
             include_hud=bool(args.get("includeHud", False)), show_labels=False,
+            quality=args.get("quality", "high"),
         )
         meta["source"] = source
         meta["measuredFrom"] = "client" if source == "exported_tree" and _has_absolute_measurements(gui_nodes) else "derived"
@@ -8891,12 +9079,29 @@ def open_cloud_action_helper(args: dict) -> dict:
         pid = int(args["placeId"])
         # v6.1.0 (P0-S4): this read any local file the bridge user could open and
         # uploaded it to Roblox's API — an exfiltration primitive dressed as a
-        # publish step (`placeFile:"~/.ssh/id_rsa"`). Import roots only, and the
-        # extension is now checked instead of merely sniffed.
-        pfile = safe_import_path(args["placeFile"], suffixes=(".rbxlx", ".rbxl"))
-        if not pfile.is_file():
-            raise FileNotFoundError(f"Place file not found: {pfile}")
-        raw = pfile.read_bytes()
+        # publish step (`placeFile:"~/.ssh/id_rsa"`). Ordinary calls stay confined
+        # to import roots. The staged publisher supplies a private byte snapshot so
+        # its generated artifact can live in a configured state directory without
+        # reopening a mutable path during the upload.
+        generated_bytes = args.get("_generatedPlaceBytes")
+        if generated_bytes is not None:
+            if not isinstance(generated_bytes, bytes):
+                raise ValueError("generated place artifact must be a byte snapshot")
+            pfile = Path(args["placeFile"])
+            if pfile.suffix.lower() != ".rbxlx":
+                raise ValueError("generated staged-place artifacts must use the .rbxlx format")
+            raw = generated_bytes
+        else:
+            pfile = safe_import_path(args["placeFile"], suffixes=(".rbxlx", ".rbxl"))
+            if not pfile.is_file():
+                raise FileNotFoundError(f"Place file not found: {pfile}")
+            raw = pfile.read_bytes()
+        expected_sha256 = args.get("expectedSha256")
+        if expected_sha256 is not None:
+            if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+                raise ValueError("expectedSha256 must be a 64-character lowercase SHA-256 digest")
+            if hashlib.sha256(raw).hexdigest() != expected_sha256:
+                raise ValueError("place artifact SHA-256 changed; no upload was attempted")
         vtype = args.get("versionType") or "Saved"
         ctype = "application/xml" if pfile.suffix.lower() == ".rbxlx" else "application/octet-stream"
         url = f"https://apis.roblox.com/universes/v1/{uid}/places/{pid}/versions?versionType={quote(vtype)}"
@@ -10816,6 +11021,162 @@ def build_cutscene_sequence_helper(client: BridgeClient, args: dict, peer_id: st
         "rigTree": rig_tree,
         "moduleSource": module_source,
         "builtInStudio": built_in_studio,
+    }
+
+
+def build_rig_animation_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """Create a bounded Motor6D clip, validating its Luau before any Studio write."""
+    import animation_workbench
+
+    result = animation_workbench.build_animation(args)
+    source = result["moduleSource"]
+    syntax = check_luau_source(source, result["moduleName"] + ".lua")
+    if args.get("installInStudio") and (not syntax.get("toolchainAvailable") or syntax.get("undefinedGlobals")):
+        syntax = _check_with_fallback(client, source, result["moduleName"] + ".lua", dm="edit", peer_id=peer_id)
+    measured = bool((syntax.get("checksPerformed") or {}).get("syntax") or syntax.get("backend") == "studio-loadstring")
+    if syntax.get("syntaxOk") is False and measured:
+        raise ValueError("generated animation module failed Luau syntax validation: " + "; ".join(syntax.get("compileErrors") or []))
+    if args.get("installInStudio") and syntax.get("undefinedGlobals"):
+        names = sorted({str(item.get("symbol")) for item in syntax["undefinedGlobals"] if isinstance(item, dict)})
+        raise ValueError("generated animation module has undefined globals: " + ", ".join(names))
+
+    warnings = list(result.get("warnings") or [])
+    if not measured:
+        warnings.append("Luau syntax validation was unavailable; generated source was not proven to compile.")
+    elif syntax.get("warnings"):
+        warnings.extend(str(item) for item in syntax["warnings"])
+
+    result["syntaxCheck"] = {
+        "status": "pass" if measured and syntax.get("syntaxOk") is True else "unavailable",
+        "backend": syntax.get("backend"),
+        "checksPerformed": syntax.get("checksPerformed") or {},
+        "compileErrors": syntax.get("compileErrors") or [],
+    }
+    result["installedInStudio"] = False
+    result["studioPath"] = None
+    if args.get("installInStudio"):
+        if client is None or not client.health().get("studio_connected"):
+            raise NoPeerError("edit")
+        _unwrap_job(client.submit_job("write_script", {
+            "parent": "ReplicatedStorage",
+            "name": result["moduleName"],
+            "className": "ModuleScript",
+            "source": source,
+            "replaceInstance": True,
+        }, note=f"animation_workbench:{result['name']}", wait=30.0, dm="edit", peer_id=peer_id))
+        result["installedInStudio"] = True
+        result["studioPath"] = "ReplicatedStorage." + result["moduleName"]
+    result["warnings"] = list(dict.fromkeys(warnings))
+    result["ok"] = True
+    return result
+
+
+def virtual_studio_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """MCP wrapper for the local offline staging workspace."""
+    import base64 as _b64
+    import virtual_studio
+
+    action = args.get("action", "list")
+    if action == "create":
+        return virtual_studio.create_stage(
+            args.get("name"), services=args.get("services"), tree=args.get("tree"))
+    if action == "update":
+        return virtual_studio.update_stage(
+            args["stageId"], services=args.get("services"), tree=args.get("tree"))
+    if action == "list":
+        return virtual_studio.list_stages()
+    if action == "inspect":
+        return virtual_studio.inspect_stage(
+            args["stageId"], service=args.get("service"),
+            include_source=bool(args.get("includeSource", False)))
+    if action == "simulate":
+        return virtual_studio.simulate_stage(
+            args["stageId"], luau_check=check_luau_source,
+            script_limit=int(args.get("scriptLimit", virtual_studio.MAX_SCRIPTS_DEFAULT)),
+            time_budget_seconds=float(args.get("timeBudgetSeconds", virtual_studio.MAX_SCRIPT_TIME_DEFAULT)))
+    if action == "render":
+        png, meta = virtual_studio.render_stage(
+            args["stageId"], width=int(args.get("width", 680)),
+            height=int(args.get("height", 360)), preset=args.get("preset", "perspective"),
+            quality=args.get("quality", "balanced"),
+            include_hud=bool(args.get("includeHud", True)),
+            show_labels=bool(args.get("showLabels", True)),
+            show_grid=bool(args.get("showGrid", True)),
+            yaw=float(args.get("yaw", 0.0)), pitch=float(args.get("pitch", 0.0)),
+            zoom=float(args.get("zoom", 1.0)))
+        meta["_mcp_image_png_b64"] = _b64.b64encode(png).decode("ascii")
+        return meta
+    if action == "export":
+        output_file = None
+        if args.get("outputFile"):
+            output_file = str(safe_import_path(args["outputFile"], must_exist=False, suffixes=(".rbxlx",)))
+        return virtual_studio.export_stage(args["stageId"], output_file=output_file)
+    if action == "delete":
+        return virtual_studio.delete_stage(args["stageId"])
+    raise ValueError(f"Unsupported virtual_studio action: {action}")
+
+
+def publish_staged_place_helper(args: dict) -> dict:
+    """Re-simulate a reviewed stage, then make an explicit Open Cloud upload."""
+    import virtual_studio
+
+    stage_id = args["stageId"]
+    expected_hash = args["expectedHash"]
+    version_type = args.get("versionType", "Saved")
+    if version_type not in ("Saved", "Published"):
+        raise ValueError("versionType must be Saved or Published")
+    if not (os.environ.get("ROBLOX_OPEN_CLOUD_API_KEY") or "").strip():
+        raise ValueError("ROBLOX_OPEN_CLOUD_API_KEY is not configured on the bridge host; no file was exported or uploaded")
+    virtual_studio.publish_preflight(stage_id, expected_hash, args.get("confirmPublish"))
+    fresh = virtual_studio.simulate_stage(stage_id, luau_check=check_luau_source)
+    if not fresh.get("simulation", {}).get("passed"):
+        problems = fresh.get("simulation", {}).get("errors") or []
+        short = "; ".join(str(item.get("message") or item.get("code")) for item in problems[:4])
+        raise ValueError("fresh virtual preflight failed; place was not uploaded" + (": " + short if short else ""))
+    virtual_studio.publish_preflight(stage_id, expected_hash, True)
+    artifact_path = virtual_studio._state_root() / f"{stage_id}-{expected_hash}-{uuid.uuid4().hex[:12]}.rbxlx"
+    if artifact_path.is_symlink():
+        raise ValueError("staged publish artifact path is a symlink; place was not uploaded")
+    artifact = virtual_studio.export_stage(stage_id, output_file=str(artifact_path))
+    if artifact.get("contentHash") != expected_hash:
+        raise ValueError("stage content changed during release preparation; place was not uploaded")
+    try:
+        artifact_bytes = Path(artifact["outputFile"]).read_bytes()
+    except OSError as exc:
+        raise ValueError(f"could not read the exported place artifact; place was not uploaded: {exc}") from exc
+    artifact_sha256 = hashlib.sha256(artifact_bytes).hexdigest()
+    if (artifact.get("artifactSha256") != artifact_sha256 or
+            artifact.get("bytes") != len(artifact_bytes)):
+        raise ValueError("exported place artifact changed after serialization; place was not uploaded")
+    # Revalidate after export. Updates that happen during release preparation
+    # invalidate their receipts; edits after this check cannot change the private
+    # byte snapshot handed to Open Cloud below.
+    virtual_studio.publish_preflight(stage_id, expected_hash, True)
+    cloud = open_cloud_action_helper({
+        "action": "publish_place",
+        "universeId": args["universeId"],
+        "placeId": args["placeId"],
+        "placeFile": artifact["outputFile"],
+        "expectedSha256": artifact_sha256,
+        "_generatedPlaceBytes": artifact_bytes,
+        "versionType": version_type,
+    })
+    return {
+        "ok": 200 <= int(cloud.get("status", 0)) < 300,
+        "stageId": stage_id,
+        "contentHash": expected_hash,
+        "universeId": args["universeId"],
+        "placeId": args["placeId"],
+        "versionType": version_type,
+        "artifact": {"path": artifact["outputFile"], "bytes": artifact["bytes"],
+                     "sha256": artifact_sha256},
+        "openCloud": cloud,
+        "warnings": [
+            "This action uploads the staged place file; it does not run Roblox Studio or a production playtest.",
+            "A Published version is public/live according to the target experience's Roblox settings."
+            if version_type == "Published" else
+            "Saved creates a saved place version; it is not an automatic public release.",
+        ],
     }
 
 

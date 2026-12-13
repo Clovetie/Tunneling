@@ -178,6 +178,17 @@ class DirectMessageTestCase(unittest.TestCase):
                          ["standup at 10", "board note"])
         self.assertNotIn("all", self.dms(), "one broadcast thread, not two empty ones")
 
+    def test_canonical_board_thread_id_accepts_composer_posts(self):
+        # The snapshot's DM row id is the id the UI sends as `dmId`; it must be
+        # writable as well as readable. `all` and `board` stay one thread.
+        posted = self.bus.handle({"action": "dm_post", "dmId": "board", "text": "reply from the board",
+                                  "role": "operator"})
+        self.assertIsNone(posted["to"])
+        snap = self.bus.chat_snapshot(dm_id="board")
+        self.assertEqual([m["body"] for m in snap["messages"]], ["reply from the board"])
+        self.assertEqual(snap["activeDm"]["id"], "board")
+        self.assertNotIn("all", self.dms())
+
     def test_dm_unread_count_tracks_readby_and_clears_on_mark_read(self):
         self.bus.post_dm(to=self.beta["id"], sender="Alpha", text="one", agent_id=self.alpha["id"],
                          role="agent")

@@ -151,6 +151,25 @@ class TestRendering(unittest.TestCase):
         self.assertIn("task_claim", render("fleet_entry"))
         self.assertIn("install_kit_module", render("build_entry"))
 
+    def test_devforum_and_toolbox_guidance_separates_research_from_asset_rights(self):
+        research = render("research_entry")
+        build = render("build_entry")
+        for phrase in ("DevForum", "Toolbox", "numeric asset ID proves neither",
+                       "insert_asset", "stripScripts:true", "ServerStorage"):
+            with self.subTest(prompt="research_entry", phrase=phrase):
+                self.assertIn(phrase, research)
+        for phrase in ("rights basis", "licence or", "licensed local registry",
+                       "ServerStorage", "audit_asset_references"):
+            with self.subTest(prompt="build_entry", phrase=phrase):
+                self.assertIn(phrase, build)
+
+        insert_asset = next(spec for spec in mcp_core.TOOL_SPECS if spec["name"] == "insert_asset")
+        self.assertIn("does not verify", insert_asset["description"])
+        self.assertIn("rights check", insert_asset["description"])
+        strip = insert_asset["inputSchema"]["properties"]["stripScripts"]["description"]
+        self.assertIn("only", strip)
+        self.assertIn("does not verify rights", strip)
+
     def test_unknown_prompt_is_refused_everywhere(self):
         with self.assertRaises(KeyError):
             get_mcp_prompt("arena_entry_v2", {}, None)

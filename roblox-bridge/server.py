@@ -24,6 +24,8 @@ Simultaneously serves:
 import argparse
 import gzip
 import hashlib
+import math
+from functools import lru_cache
 import ipaddress
 from collections import deque
 from http import HTTPStatus
@@ -104,6 +106,40 @@ TUNNEL_REMEDIES = {
 
 def _tunnel_remedy(code: str) -> str:
     return TUNNEL_REMEDIES.get(code, "")
+
+
+@lru_cache(maxsize=8)
+def _cached_offline_viewport(source: str, seed: int, theme: str, preset: str,
+                            include_hud: bool, show_labels: bool, show_grid: bool,
+                            width: int, height: int, yaw: float, pitch: float,
+                            zoom: float, quality: str, is_fallback: bool) -> dict:
+    """Bounded cache for deterministic offline renders; live Studio is never cached."""
+    import base64 as _b64
+    from mcp_core import build_offline_3d_showcase_scene
+    from scene_auditor import audit_3d_hierarchy
+    from viewport_renderer import render_scene_png
+
+    ws_tree, gui_tree, lighting, label = build_offline_3d_showcase_scene(
+        source=source, seed=seed, theme=theme)
+    png_bytes, meta = render_scene_png(
+        workspace_tree=ws_tree, gui_tree=gui_tree, lighting_props=lighting,
+        width=width, height=height, camera_preset=preset,
+        include_hud=include_hud, show_labels=show_labels, show_grid=show_grid,
+        yaw_offset_deg=yaw, pitch_offset_deg=pitch, zoom=zoom, quality=quality)
+    audit = audit_3d_hierarchy(ws_tree)
+    audit["path"] = source
+    source_label = (f"{label} (Offline Preview — connect Studio for live Workspace)"
+                    if is_fallback else label)
+    return {
+        "ok": True,
+        "mode": "offline_fallback" if is_fallback else "offline_showcase",
+        "isFallback": is_fallback,
+        "source": source,
+        "sourceLabel": source_label,
+        "imageBase64": _b64.b64encode(png_bytes).decode("ascii"),
+        "meta": meta,
+        "audit": audit,
+    }
 
 
 PEER_ONLINE_WINDOW = 5.0  # play DataModel peers are transient; do not route work to stale peers
@@ -1701,6 +1737,74 @@ class BridgeState:
                 raise KeyError(f"Snapshot not found: {sid}")
         raise ValueError(f"Unknown snapshot action: {action}")
 
+    # -- agent-chat event bridge ---------------------------------------------
+
+    def emit_agent_chat_event(self, payload: dict, result):
+        """Forward persisted bus chat changes to the SSE/telemetry event stream.
+
+        AgentBus keeps its own durable event ring. The browser, however, listens
+        to the bridge's telemetry SSE stream, so successful chat actions need an
+        explicit bridge event here; relying on the three-second snapshot poll
+        made the UI look live while MCP/API posts were never actually pushed.
+        """
+        if not isinstance(payload, dict) or not isinstance(result, dict):
+            return None
+        action = str(payload.get("action") or "").strip().lower()
+        kinds = {
+            "post": "chat.message",
+            "send": "chat.message",
+            "channel_post": "chat.message",
+            "chat_post": "chat.message",
+            "dm_post": "chat.message",
+            "chat_dm_send": "chat.message",
+            "server_create": "chat.server_created",
+            "server_delete": "chat.server_deleted",
+            "server_join": "chat.server_joined",
+            "server_leave": "chat.server_left",
+            "channel_create": "chat.channel_created",
+            "channel_delete": "chat.channel_deleted",
+            "channel_pin": "chat.message_updated",
+        }
+        kind = kinds.get(action)
+        if not kind:
+            return None
+
+        if action in ("channel_post", "chat_post"):
+            data = {
+                "id": result.get("id"),
+                "serverId": result.get("serverId"),
+                "channelId": result.get("channelId"),
+                "sender": result.get("sender"),
+                "role": result.get("role"),
+                "preview": str(result.get("text") or "")[:200],
+            }
+        elif action in ("post", "send", "dm_post", "chat_dm_send"):
+            data = {
+                "id": result.get("id"),
+                "dmId": result.get("to") or "board",
+                "sender": result.get("sender") or result.get("from"),
+                "role": result.get("role") or (result.get("meta") or {}).get("role"),
+                "preview": str(result.get("body") or "")[:200],
+            }
+        elif action == "channel_pin":
+            data = {"id": result.get("id"), "channelId": result.get("channelId"),
+                    "pinned": bool(result.get("pinned"))}
+        elif action in ("server_create", "server_join", "server_leave"):
+            data = {"serverId": result.get("id"), "name": result.get("name"),
+                    "agentId": payload.get("agentId") or payload.get("agent")}
+            if action == "server_create":
+                data["createdBy"] = result.get("createdBy")
+        elif action == "server_delete":
+            data = {"serverId": result.get("deleted") or payload.get("serverId"),
+                    "actor": payload.get("actor") or payload.get("agentId") or "operator"}
+        elif action == "channel_create":
+            data = {"serverId": result.get("serverId"), "channelId": result.get("id"),
+                    "name": result.get("name"), "kind": result.get("kind")}
+        else:  # channel_delete
+            data = {"channelId": result.get("deleted") or payload.get("channelId"),
+                    "actor": payload.get("actor") or payload.get("agentId") or "operator"}
+        return self.telemetry.events.emit(kind, data)
+
     # -- direct in-process dispatch for MCP engine ---------------------------
 
     def direct_dispatch(self, op: str, body: dict):
@@ -1817,7 +1921,9 @@ class BridgeState:
             return self.publish_mcp_event(body.get("kind"), body.get("detail"),
                                           body.get("level") or "info")
         if op == "bus":
-            return self.bus.handle(body)
+            result = self.bus.handle(body)
+            self.emit_agent_chat_event(body, result)
+            return result
         if op == "workflow":
             return self.workflow_action(body)
         if op == "fleet":
@@ -3112,30 +3218,36 @@ def make_http_handler(state: BridgeState):
                 )
 
             if path == "/api/kit/viewport-preview":
-                import base64 as _b64_vp
-                from mcp_core import (
-                    audit_3d_scene_helper,
-                    build_offline_3d_showcase_scene,
-                    capture_viewport_helper,
-                )
-                from scene_auditor import audit_3d_hierarchy
-                from viewport_renderer import render_scene_png
+                from mcp_core import audit_3d_scene_helper, capture_viewport_helper
 
                 src = (qs.get("source") or ["studio:Workspace"])[0]
                 preset = (qs.get("preset") or ["perspective"])[0]
+                if len(src) > 256:
+                    return self._send(400, {"error": "source is too long"})
+                if preset not in ("perspective", "iso_ne", "iso_nw", "top_blueprint", "front"):
+                    return self._send(400, {"error": "preset must be perspective, iso_ne, iso_nw, top_blueprint or front"})
                 inc_hud = (qs.get("includeHud") or ["0"])[0] in ("1", "true", "yes")
                 show_labels = (qs.get("showLabels") or ["1"])[0] not in ("0", "false", "no")
                 show_grid = (qs.get("showGrid") or ["1"])[0] not in ("0", "false", "no")
+                quality = (qs.get("quality") or ["balanced"])[0].strip().lower()
+                if quality not in ("draft", "balanced", "high"):
+                    return self._send(400, {"error": "quality must be draft, balanced or high"})
                 w = self._int_qs(qs, "width", 680, 240, 1280)
                 h = self._int_qs(qs, "height", 360, 160, 800)
                 seed = self._int_qs(qs, "seed", 2026, 1, 999999)
                 theme = (qs.get("theme") or ["horror_mansion"])[0]
+                if len(theme) > 48:
+                    return self._send(400, {"error": "theme is too long"})
                 try:
                     yaw = float((qs.get("yaw") or ["0"])[0] or 0.0)
                     pitch = float((qs.get("pitch") or ["0"])[0] or 0.0)
                     zoom = float((qs.get("zoom") or ["1"])[0] or 1.0)
                 except (TypeError, ValueError):
-                    yaw, pitch, zoom = 0.0, 0.0, 1.0
+                    return self._send(400, {"error": "yaw, pitch and zoom must be numbers"})
+                if (not all(math.isfinite(value) for value in (yaw, pitch, zoom)) or
+                        not -3600 <= yaw <= 3600 or not -180 <= pitch <= 180 or
+                        not 0.25 <= zoom <= 3.5):
+                    return self._send(400, {"error": "camera offsets are outside the supported finite ranges"})
 
                 if src.startswith("studio:"):
                     studio_path = src.split(":", 1)[1].strip() or "Workspace"
@@ -3156,6 +3268,7 @@ def make_http_handler(state: BridgeState):
                                     "yaw": yaw,
                                     "pitch": pitch,
                                     "zoom": zoom,
+                                    "quality": quality,
                                     "returnInline": True,
                                 },
                             )
@@ -3182,40 +3295,11 @@ def make_http_handler(state: BridgeState):
                     is_fallback = False
                     eff_src = src
 
-                ws_tree, gui_tree, l_props, label = build_offline_3d_showcase_scene(
-                    source=eff_src,
-                    seed=seed,
-                    theme=theme,
+                rendered = _cached_offline_viewport(
+                    eff_src, seed, theme, preset, inc_hud, show_labels, show_grid,
+                    w, h, yaw, pitch, zoom, quality, is_fallback,
                 )
-                png_bytes, meta = render_scene_png(
-                    workspace_tree=ws_tree,
-                    gui_tree=gui_tree,
-                    lighting_props=l_props,
-                    width=w,
-                    height=h,
-                    camera_preset=preset,
-                    include_hud=inc_hud,
-                    show_labels=show_labels,
-                    show_grid=show_grid,
-                    yaw_offset_deg=yaw,
-                    pitch_offset_deg=pitch,
-                    zoom=zoom,
-                )
-                audit_rep = audit_3d_hierarchy(ws_tree)
-                audit_rep["path"] = eff_src
-                return self._send(
-                    200,
-                    {
-                        "ok": True,
-                        "mode": "offline_fallback" if is_fallback else "offline_showcase",
-                        "isFallback": is_fallback,
-                        "source": eff_src,
-                        "sourceLabel": f"{label} (Offline Preview — connect Studio for live Workspace)" if is_fallback else label,
-                        "imageBase64": _b64_vp.b64encode(png_bytes).decode("ascii"),
-                        "meta": meta,
-                        "audit": audit_rep,
-                    },
-                )
+                return self._send(200, rendered)
 
             # Loopback-only bootstrap so localhost:8077 auto-fills token, paths & tools safely
             if path == "/api/local-boot":
@@ -3990,18 +4074,7 @@ def make_http_handler(state: BridgeState):
                     return self._send(404, {"error": str(exc)})
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
-                if action == "channel_post" and isinstance(result, dict):
-                    state.telemetry.events.emit("channel.message", {
-                        "id": result.get("id"), "serverId": result.get("serverId"),
-                        "channelId": result.get("channelId"), "sender": result.get("sender"),
-                        "role": result.get("role"), "preview": (result.get("text") or "")[:200],
-                    })
-                if action in ("dm_post", "chat_dm_send") and isinstance(result, dict):
-                    state.telemetry.events.emit("channel.message", {
-                        "id": result.get("id"), "dmId": result.get("to"),
-                        "sender": result.get("sender"), "role": result.get("role"),
-                        "preview": (result.get("body") or "")[:200],
-                    })
+                state.emit_agent_chat_event(body, result)
                 state.telemetry.metrics.inc("bridge_bus_actions_total", 1, {"action": action})
                 return self._send(200, result)
 
@@ -4039,6 +4112,7 @@ def make_http_handler(state: BridgeState):
                     return self._send(404, {"error": str(exc)})
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
+                state.emit_agent_chat_event(body, result)
                 state.telemetry.metrics.inc("bridge_bus_actions_total", 1, {"action": action})
                 return self._send(200, result)
 

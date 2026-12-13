@@ -72,6 +72,41 @@ attach a real Studio peer (`CONNECT.md`) — the agent code does not change.
 command line still matches this sandbox, so a stale session file after a reboot
 cannot take out an unrelated process.
 
+### Persistent draft authoring is a separate feature
+
+The MCP `virtual_studio` tool is **not** the `sandbox_up.py` mock Studio peer.
+It stores a separate local draft workspace in
+`BRIDGE_STATE_DIR/virtual_studio/` (default `roblox-bridge/bridge_state/virtual_studio/`)
+and does not connect to, or claim to emulate, Roblox's engine. Use it to create or
+revise a staged service tree, inspect it, run static scene/UI/available-Luau
+preflight, render a software viewport, and export RBXLX for opening in Studio.
+Draft source is checked only when supplied; an unavailable local Luau checker is
+reported as unverified. No physics, replication, network ownership, live rendering
+or Luau VM is simulated. Open the export in real Studio and run private playtests.
+
+`publish_staged_place` is a separate, destructive Open Cloud action. It requires a
+passing preflight for the exact current content hash, explicit
+`confirmPublish=true`, the bridge confirmation gate when enabled, target Universe
+and Place IDs, and `ROBLOX_OPEN_CLOUD_API_KEY` on the bridge host. `Saved` uploads
+a saved version; `Published` explicitly promotes the version live. The release path
+rechecks the stage receipt after export, records the RBXLX byte-level SHA-256, and
+uploads the captured bytes rather than reopening a mutable artifact path. A stage
+edit before the final check aborts; a later edit cannot change the already-pinned
+upload body.
+Prefer a saved version until the artifact has been opened and playtested privately.
+Do not put the API key into an MCP argument or a draft file.
+
+`build_rig_animation` produces bounded Luau keyframe data and a ModuleScript that
+applies `Motor6D.Transform`; it is code-driven and is **not** a Roblox Animation
+asset upload. Confirm joint names and pose behavior against the intended R6/R15
+or custom rig in Studio.
+
+The software viewport also exposes `draft`, `balanced` and `high` quality tiers.
+Lower tiers rasterize at reduced internal resolution and cap the closest parts;
+all tiers cull off-screen geometry. Output dimensions remain unchanged, and the
+metrics distinguish total, selected, visible and culled parts. These are rendering
+performance controls, not engine performance measurements.
+
 ---
 
 ## 2. GitHub relay — `roblox-bridge/gh_relay.py`

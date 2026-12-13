@@ -3440,7 +3440,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         tagged = self.call_tool("manage_tags", {"action": "find_tagged", "tag": "SpecialLamp"})
         self.assertEqual(tagged["total"], 1)
 
-        # Selection, Camera, Terrain, Safe Asset Insertion
+        # Selection, Camera, Terrain, Asset Insertion (script stripping only)
         sel = self.call_tool("manage_selection", {"action": "set", "paths": ["Workspace.Lamp_End"]})
         self.assertEqual(sel["count"], 1)
         cam = self.call_tool("manage_camera", {"action": "set", "position": [10, 20, 30], "lookAt": [0, 5, 0], "fov": 75})
@@ -3931,7 +3931,10 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
             self_test = self.call_tool("self_test", {"includeStudioSmoke": False, "timeout": 600})
             self.assertTrue(self_test["ok"], msg=json.dumps(self_test.get("suite"), indent=2))
             self.assertEqual(len(self_test["toolMatrix"]), len(TOOL_SPECS))
-            self.assertTrue(all(row["status"] == "pass" for row in self_test["toolMatrix"]))
+            self.assertTrue(
+                all(row["status"] == "pass" for row in self_test["toolMatrix"]),
+                msg=json.dumps([row for row in self_test["toolMatrix"] if row["status"] != "pass"], indent=2),
+            )
             self.assertTrue(self_test["coverageComplete"])
             print("SELF_TEST_VERIFICATION", self_test["humanTable"])
 
@@ -7253,6 +7256,18 @@ class TestV703ChatInDashboard(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, dict(exc.headers), exc.read().decode("utf-8", "replace")
 
+    def post_json(self, path, payload, token=None):
+        hdrs = {"Content-Type": "application/json"}
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(self.base + path, data=json.dumps(payload).encode("utf-8"),
+                                     headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", "replace")
+
     def test_the_dashboard_can_frame_the_chat_pane(self):
         """`frame-ancestors 'none'` made the pane blank while the server was fine."""
         status, headers, _ = self.headers("/chat")
@@ -7306,6 +7321,68 @@ class TestV703ChatInDashboard(unittest.TestCase):
         self.assertNotIn(".auth-gate", css, "the gate styles have nothing left to style")
         # A refusal must still be *reported*, not silently swallowed.
         self.assertIn("toast(err.message", js)
+
+    def test_canonical_board_dm_post_round_trips_through_the_chat_http_api(self):
+        status, raw = self.post_json("/api/chat-servers", {
+            "action": "dm_post", "dmId": "board", "role": "operator",
+            "sender": "Operator", "text": "HTTP board reply",
+        }, token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        posted = json.loads(raw)
+        self.assertIsNone(posted["to"])
+
+        status, _headers, raw = self.headers("/api/chat-servers?dmId=board&limit=200", token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        snapshot = json.loads(raw)
+        self.assertEqual(snapshot["activeDm"]["id"], "board")
+        self.assertTrue(any(message["body"] == "HTTP board reply" for message in snapshot["messages"]))
+        status, _headers, raw = self.headers("/api/events?once=1&kinds=chat.", token=self.OWNER)
+        self.assertEqual(status, 200)
+        events = json.loads(raw)["events"]
+        self.assertTrue(any(event["kind"] == "chat.message" and
+                            event["data"].get("id") == posted["id"] and
+                            event["data"].get("dmId") == "board" for event in events), events)
+
+    def test_channel_posts_from_the_chat_api_and_agent_bus_reach_the_sse_stream(self):
+        """The UI subscribes to `chat.*`; an older bridge only emitted
+        `channel.message`, so agent/MCP posts were delayed until the next poll."""
+        channel = self.state.bus.chat_snapshot()["activeChannel"]
+
+        status, raw = self.post_json("/api/chat-servers", {
+            "action": "channel_post", "channelId": channel["id"], "role": "operator",
+            "sender": "Operator", "text": "from the chat composer",
+        }, token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        first = json.loads(raw)
+        status, _headers, events_raw = self.headers("/api/events?once=1&kinds=chat.", token=self.OWNER)
+        self.assertEqual(status, 200)
+        events = json.loads(events_raw)["events"]
+        self.assertTrue(any(e["kind"] == "chat.message" and e["data"].get("id") == first["id"]
+                            for e in events), events)
+
+        # MCP's in-process `agent_bus` path and remote `/api/bus` must publish
+        # the same event kind, not rely on an API-only side channel.
+        status, raw = self.post_json("/api/bus", {
+            "action": "channel_post", "channelId": channel["id"], "role": "operator",
+            "sender": "Operator", "text": "from agent_bus",
+        }, token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        second = json.loads(raw)
+        self.state.direct_dispatch("bus", {"action": "channel_post", "channelId": channel["id"],
+                                            "role": "operator", "sender": "Operator",
+                                            "text": "in-process MCP"})
+        status, raw = self.post_json("/api/bus", {
+            "action": "post", "from": "Legacy bus agent", "body": "mailbox broadcast",
+        }, token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        mailbox = json.loads(raw)
+        self.assertIsNone(mailbox["to"])
+        status, _headers, events_raw = self.headers("/api/events?once=1&kinds=chat.", token=self.OWNER)
+        events = json.loads(events_raw)["events"]
+        ids = {e["data"].get("id") for e in events if e["kind"] == "chat.message"}
+        self.assertIn(second["id"], ids, events)
+        self.assertIn(mailbox["id"], ids, events)
+        self.assertGreaterEqual(len(ids), 4, events)
 
     def test_a_supplied_token_is_never_discarded(self):
         """v7.0.2 made auth opt-in, and `not bool(args.auth)` threw away a token the
@@ -10132,6 +10209,425 @@ class TestV61DashboardU1U3(unittest.TestCase):
                                f"{issue['code']} is not the vertical-stacking artifact this "
                                "test expects, so the conversion changed shape")
 
+
+class TestAnimationAndVirtualStudio(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="arena-virtual-studio-test-")
+        self.addCleanup(self.temp_dir.cleanup)
+        env_patch = mock.patch.dict(os.environ, {"BRIDGE_STATE_DIR": self.temp_dir.name})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        import virtual_studio
+        self.vs = virtual_studio
+
+    @staticmethod
+    def workspace_tree(extra_children=None):
+        return {
+            "name": "Workspace",
+            "className": "Workspace",
+            "children": [
+                {"name": "Baseplate", "className": "Part", "properties": {
+                    "Size": [64, 2, 64], "Position": [0, -1, 0], "Anchored": True,
+                    "Color": {"__t": "Color3", "v": [0.18, 0.38, 0.28]},
+                }},
+                {"name": "SpawnLocation", "className": "SpawnLocation", "properties": {
+                    "Size": [8, 1, 8], "Position": [0, 0.5, 16], "Anchored": True,
+                }},
+                *(extra_children or []),
+            ],
+        }
+
+    def test_animation_presets_custom_tracks_and_bounded_sampling(self):
+        import animation_workbench as workbench
+
+        preset = workbench.build_animation({"preset": "idle_breathe", "previewTime": 0.4})
+        self.assertEqual(preset["preset"], "idle_breathe")
+        self.assertGreater(preset["duration"], 0)
+        self.assertIn("Motor6D.Transform", preset["moduleSource"])
+        self.assertIn("function Animation.Sample", preset["moduleSource"])
+        self.assertEqual(len(preset["sampledPose"]), 2)
+
+        custom = workbench.build_animation({
+            "preset": "custom", "name": "Wave!", "previewTime": 0.25,
+            "tracks": [{"joint": "RightShoulder", "keyframes": [
+                {"time": 0, "rotation": [0, 0, 0]},
+                {"time": 0.5, "rotation": [0, 0, 120]},
+                {"time": 1, "rotation": [0, 0, 0]},
+            ]}],
+        })
+        self.assertEqual(custom["moduleName"], "Animation_Wave")
+        self.assertEqual(custom["sampledPose"][0]["rotation"], [0.0, 0.0, 60.0])
+        self.assertIn("RightShoulder", custom["moduleSource"])
+
+        invalid = [
+            {"preset": "custom", "tracks": []},
+            {"preset": "custom", "tracks": [{"joint": "Root", "keyframes": [
+                {"time": 0}, {"time": 0},
+            ]}]},
+            {"preset": "custom", "tracks": [{"joint": "Bad\\\"Joint", "keyframes": [
+                {"time": 0}, {"time": 1},
+            ]}]},
+            {"preset": "custom", "tracks": [{"joint": "Root", "keyframes": [
+                {"time": 0}, {"time": 121},
+            ]}]},
+        ]
+        for args in invalid:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                workbench.validate_animation_args(args)
+
+    def test_animation_mcp_registration_dispatch_and_policy(self):
+        from mcp_core import (CONFIRM_GATED_TOOLS, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        self.assertIn("build_rig_animation", TOOL_MAP)
+        self.assertIn("build_rig_animation", CONFIRM_GATED_TOOLS)
+        self.assertTrue(is_tool_call_read_only("build_rig_animation", {}))
+        self.assertFalse(is_tool_call_read_only("build_rig_animation", {"installInStudio": True}))
+        self.assertTrue(validate_action_arguments("build_rig_animation", {
+            "preset": "custom", "tracks": [],
+        }))
+        result = execute_tool(None, "build_rig_animation", {
+            "preset": "wave", "name": "TestWave", "previewTime": 0.5,
+        })
+        self.assertTrue(result["ok"])
+        self.assertIn("moduleSource", result)
+        self.assertEqual(result["name"], "TestWave")
+
+    def test_virtual_studio_normalizes_structured_properties_and_exports_sources(self):
+        from rbxmx_pipeline import parse_rbxlx_place
+
+        tree = self.workspace_tree([{
+            "name": "SharedLogic", "className": "ModuleScript",
+            "source": "return { ready = true }",
+            "properties": {"Archivable": True},
+        }])
+        tree["structuredProperties"] = {"Gravity": 150.0}
+        tree["children"][0]["structuredProperties"] = {"Transparency": 0.0}
+        normalized = self.vs.normalize_services(tree=tree)
+        self.assertEqual(normalized["Workspace"]["properties"]["Gravity"], 150.0)
+        self.assertTrue(normalized["Workspace"]["children"][0]["properties"]["Anchored"])
+        self.assertEqual(normalized["Workspace"]["children"][0]["properties"]["Transparency"], 0.0)
+
+        created = self.vs.create_stage("Studio draft", tree=tree)
+        stage_id = created["stageId"]
+        hidden = self.vs.inspect_stage(stage_id)
+        visible = self.vs.inspect_stage(stage_id, include_source=True)
+        nodes = visible["services"]["Workspace"]["children"]
+        script = next(node for node in nodes if node["className"] == "ModuleScript")
+        self.assertNotIn("source", next(node for node in hidden["services"]["Workspace"]["children"] if node["className"] == "ModuleScript"))
+        self.assertEqual(script["source"], "return { ready = true }")
+
+        output = self.temp_dir.name + "/exported.rbxlx"
+        exported = self.vs.export_stage(stage_id, output_file=output)
+        self.assertTrue(exported["ok"])
+        self.assertEqual(exported["artifactSha256"], hashlib.sha256(Path(output).read_bytes()).hexdigest())
+        exported_services, _ = parse_rbxlx_place(Path(output).read_text(encoding="utf-8"))
+        self.assertEqual(exported_services["Workspace"]["properties"]["Gravity"], 150.0)
+        exported_script = next(node for node in exported_services["Workspace"]["children"] if node["className"] == "ModuleScript")
+        self.assertEqual(exported_script["source"], "return { ready = true }")
+
+        png, meta = self.vs.render_stage(stage_id, width=320, height=200, quality="draft")
+        self.assertEqual(decode_png_rgba(png)[:2], (320, 200))
+        self.assertEqual((meta["internalWidth"], meta["internalHeight"]), (160, 100))
+        self.assertEqual(meta["source"], "virtual_stage")
+
+    def test_virtual_studio_preflight_update_invalidates_receipts_and_gates_publish(self):
+        services = {
+            "Workspace": {"properties": {}, "children": []},
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "Main", "className": "ModuleScript", "source": "return { ok = true }",
+            }]},
+        }
+        created = self.vs.create_stage("Revision test", services=services)
+        stage_id = created["stageId"]
+        simulated = self.vs.simulate_stage(stage_id, luau_check=lambda source, filename: {
+            "syntaxOk": True, "undefinedGlobals": [], "checksPerformed": {"syntax": True},
+            "backend": "test-parser", "compileErrors": [],
+        })
+        self.assertTrue(simulated["simulation"]["passed"])
+        expected_hash = simulated["contentHash"]
+        self.assertEqual(self.vs.publish_preflight(stage_id, expected_hash, True)["stageId"], stage_id)
+        with self.assertRaisesRegex(ValueError, "confirmPublish"):
+            self.vs.publish_preflight(stage_id, expected_hash, False)
+
+        revised = dict(services)
+        revised["ServerScriptService"] = {"properties": {}, "children": [{
+            "name": "Main", "className": "ModuleScript", "source": "return { ok = false }",
+        }]}
+        updated = self.vs.update_stage(stage_id, services=revised)
+        self.assertTrue(updated["changed"])
+        self.assertEqual(updated["revision"], 2)
+        self.assertEqual(updated["simulationStatus"], "not_run")
+        self.assertFalse(updated["exported"])
+        with self.assertRaisesRegex(ValueError, "passing virtual_studio simulation"):
+            self.vs.publish_preflight(stage_id, updated["contentHash"], True)
+
+        fresh = self.vs.simulate_stage(stage_id, luau_check=lambda source, filename: {
+            "syntaxOk": True, "undefinedGlobals": [], "checksPerformed": {"syntax": True},
+            "backend": "test-parser", "compileErrors": [],
+        })
+        self.assertTrue(fresh["simulation"]["passed"])
+        self.assertEqual(self.vs.publish_preflight(stage_id, fresh["contentHash"], True)["stageId"], stage_id)
+        with self.assertRaisesRegex(ValueError, "changed since review"):
+            self.vs.publish_preflight(stage_id, expected_hash, True)
+
+    def test_open_cloud_upload_stops_before_cloud_without_a_fresh_passing_receipt(self):
+        from mcp_core import publish_staged_place_helper
+
+        created = self.vs.create_stage("Unreviewed upload", tree=self.workspace_tree())
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch("mcp_core.open_cloud_action_helper") as cloud_upload:
+                with self.assertRaisesRegex(ValueError, "passing virtual_studio simulation"):
+                    publish_staged_place_helper({
+                        "stageId": created["stageId"],
+                        "expectedHash": created["contentHash"],
+                        "universeId": 1,
+                        "placeId": 2,
+                        "confirmPublish": True,
+                    })
+                cloud_upload.assert_not_called()
+
+    def test_open_cloud_action_rejects_a_changed_place_file_before_network(self):
+        from mcp_core import open_cloud_action_helper
+
+        place_file = Path(self.temp_dir.name) / "place.rbxlx"
+        place_file.write_bytes(b"<roblox version='4'></roblox>")
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch("urllib.request.urlopen") as cloud_upload:
+                with self.assertRaisesRegex(ValueError, "SHA-256 changed"):
+                    open_cloud_action_helper({
+                        "action": "publish_place", "universeId": 1, "placeId": 2,
+                        "placeFile": str(place_file), "expectedSha256": "0" * 64,
+                    })
+                cloud_upload.assert_not_called()
+
+    def test_staged_publish_revalidates_stage_if_it_changes_after_export(self):
+        from mcp_core import publish_staged_place_helper
+
+        created = self.vs.create_stage("Late stage update", tree=self.workspace_tree())
+        stage_id = created["stageId"]
+        self.vs.simulate_stage(stage_id)
+        original_export = self.vs.export_stage
+
+        def export_then_update(requested_stage_id, **kwargs):
+            exported = original_export(requested_stage_id, **kwargs)
+            changed_tree = self.workspace_tree([{
+                "name": "ConcurrentEdit", "className": "Part", "properties": {
+                    "Size": [2, 2, 2], "Position": [4, 2, 0], "Anchored": True,
+                },
+            }])
+            self.vs.update_stage(stage_id, tree=changed_tree)
+            return exported
+
+        args = {
+            "stageId": stage_id, "expectedHash": created["contentHash"],
+            "universeId": 1, "placeId": 2, "confirmPublish": True,
+        }
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch.object(self.vs, "export_stage", side_effect=export_then_update):
+                with mock.patch("mcp_core.open_cloud_action_helper") as cloud_upload:
+                    with self.assertRaisesRegex(ValueError, "stage content changed since review"):
+                        publish_staged_place_helper(args)
+                    cloud_upload.assert_not_called()
+
+    def test_staged_publish_refuses_artifact_tampering_after_export(self):
+        from mcp_core import publish_staged_place_helper
+
+        created = self.vs.create_stage("Tampered export", tree=self.workspace_tree())
+        self.vs.simulate_stage(created["stageId"])
+        original_export = self.vs.export_stage
+
+        def export_then_tamper(stage_id, **kwargs):
+            exported = original_export(stage_id, **kwargs)
+            Path(exported["outputFile"]).write_bytes(b"not the serialized place")
+            return exported
+
+        args = {
+            "stageId": created["stageId"], "expectedHash": created["contentHash"],
+            "universeId": 1, "placeId": 2, "confirmPublish": True,
+        }
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch.object(self.vs, "export_stage", side_effect=export_then_tamper):
+                with mock.patch("mcp_core.open_cloud_action_helper") as cloud_upload:
+                    with self.assertRaisesRegex(ValueError, "artifact changed after serialization"):
+                        publish_staged_place_helper(args)
+                    cloud_upload.assert_not_called()
+
+    def test_staged_publish_upload_uses_hashed_bytes_after_later_edits(self):
+        from mcp_core import publish_staged_place_helper
+
+        created = self.vs.create_stage("Pinned upload", tree=self.workspace_tree())
+        stage_id = created["stageId"]
+        self.vs.simulate_stage(stage_id)
+        expected_hash = created["contentHash"]
+        artifact_path_prefix = f"{stage_id}-{expected_hash}-"
+        response = mock.MagicMock()
+        response.status = 201
+        response.read.return_value = b'{"versionNumber":7}'
+        response.__enter__.return_value = response
+        requests = []
+
+        def change_stage_and_artifact_before_network(request, timeout=30):
+            requests.append(request)
+            artifact_path = next(self.vs._state_root().glob(artifact_path_prefix + "*.rbxlx"))
+            artifact_path.write_bytes(b"changed on disk after the upload bytes were captured")
+            changed_tree = self.workspace_tree([{
+                "name": "EditedDuringUpload", "className": "Part", "properties": {
+                    "Size": [3, 3, 3], "Position": [-4, 2, 0], "Anchored": True,
+                },
+            }])
+            self.vs.update_stage(stage_id, tree=changed_tree)
+            return response
+
+        args = {
+            "stageId": stage_id, "expectedHash": expected_hash,
+            "universeId": 1, "placeId": 2, "confirmPublish": True,
+        }
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch("urllib.request.urlopen", side_effect=change_stage_and_artifact_before_network):
+                published = publish_staged_place_helper(args)
+
+        self.assertTrue(published["ok"])
+        self.assertEqual(published["contentHash"], expected_hash)
+        self.assertNotEqual(self.vs.inspect_stage(stage_id)["contentHash"], expected_hash)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(hashlib.sha256(requests[0].data).hexdigest(), published["artifact"]["sha256"])
+        self.assertEqual(published["artifact"]["bytes"], len(requests[0].data))
+
+    def test_tree_update_replaces_workspace_and_preserves_other_services(self):
+        services = {
+            "Workspace": self.workspace_tree(),
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "KeepMe", "className": "ModuleScript", "source": "return true",
+            }]},
+        }
+        created = self.vs.create_stage("Workspace-only update", services=services)
+        revised_tree = {
+            "name": "Workspace", "className": "Workspace", "children": [{
+                "name": "UpdatedPart", "className": "Part", "properties": {"Anchored": True},
+            }],
+        }
+        updated = self.vs.update_stage(created["stageId"], tree=revised_tree)
+        self.assertTrue(updated["changed"])
+        inspected = self.vs.inspect_stage(created["stageId"], include_source=True)
+        self.assertIn("KeepMe", [node["name"] for node in inspected["services"]["ServerScriptService"]["children"]])
+        workspace_names = [node["name"] for node in inspected["services"]["Workspace"]["children"]]
+        self.assertIn("UpdatedPart", workspace_names)
+        self.assertNotIn("Baseplate", workspace_names)
+
+    def test_virtual_studio_external_content_change_invalidates_persisted_receipts(self):
+        import json
+
+        created = self.vs.create_stage("Tamper check", tree=self.workspace_tree())
+        stage_id = created["stageId"]
+        simulated = self.vs.simulate_stage(stage_id)
+        self.assertTrue(simulated["simulation"]["passed"])
+        self.vs.export_stage(stage_id)
+        path = self.vs._stage_path(stage_id)
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored["services"]["Workspace"]["children"].append({
+            "name": "Extra", "className": "Folder", "children": [],
+        })
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        inspected = self.vs.inspect_stage(stage_id)
+        self.assertNotEqual(inspected["contentHash"], simulated["contentHash"])
+        self.assertEqual(inspected["simulationStatus"], "not_run")
+        self.assertFalse(inspected["exported"])
+
+    def test_virtual_studio_mcp_and_dashboard_surfaces_are_registered(self):
+        from mcp_core import (CONFIRM_GATED_TOOLS, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        self.assertTrue({"build_rig_animation", "virtual_studio", "publish_staged_place"}.issubset(TOOL_MAP))
+        self.assertIn("publish_staged_place", CONFIRM_GATED_TOOLS)
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "render"}))
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "list"}))
+        self.assertFalse(is_tool_call_read_only("virtual_studio", {"action": "update"}))
+        self.assertTrue(validate_action_arguments("virtual_studio", {
+            "action": "create", "name": "array tree", "tree": [],
+        }) == "")
+        self.assertTrue(validate_action_arguments("publish_staged_place", {
+            "stageId": "draft_123", "expectedHash": "a" * 64, "universeId": 1,
+            "placeId": 2, "confirmPublish": False,
+        }))
+
+        created = execute_tool(None, "virtual_studio", {
+            "action": "create", "name": "MCP dispatch", "tree": self.workspace_tree(),
+        })
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["stageId"], self.vs.list_stages()["stages"][0]["stageId"])
+        from server import STATIC_DIR
+        self.assertIn("tab-virtual", (STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+        script = (STATIC_DIR / "dashboard.js").read_text(encoding="utf-8")
+        self.assertIn("function buildAnimationClip", script)
+        self.assertIn("function publishVirtualStage", script)
+        self.assertIn("service: 'Workspace', includeSource: true", script)
+        self.assertIn("ACTIVE_VIRTUAL_EDITOR_STAGE === stageId", script)
+        self.assertIn("ACTIVE_VIRTUAL_EDITOR_HASH === selectedStage.contentHash", script)
+        self.assertIn("rememberToolConfirmation(sel, parsed, res)", script)
+
+
+class TestViewportQualityControls(unittest.TestCase):
+    def test_quality_preserves_output_size_and_reports_internal_resolution(self):
+        tree = {"name": "Workspace", "className": "Workspace", "children": [{
+            "name": "Center", "className": "Part", "properties": {
+                "Size": [4, 4, 4], "Position": [0, 0, 0], "Anchored": True,
+            },
+        }]}
+        for quality, expected in (("draft", (160, 100)), ("balanced", (240, 150)), ("high", (320, 200))):
+            with self.subTest(quality=quality):
+                png, meta = render_scene_png(tree, width=320, height=200, include_hud=False,
+                                             show_grid=False, quality=quality)
+                self.assertEqual(decode_png_rgba(png)[:2], (320, 200))
+                self.assertEqual((meta["internalWidth"], meta["internalHeight"]), expected)
+                self.assertEqual(meta["quality"], quality)
+        with self.assertRaisesRegex(ValueError, "quality"):
+            render_scene_png(tree, quality="ultra")
+
+    def test_offscreen_parts_are_culled_and_draft_quality_prunes_the_nearest_budget(self):
+        tree = {"name": "Workspace", "className": "Workspace", "children": [
+            {"name": "Near", "className": "Part", "properties": {
+                "Size": [4, 4, 4], "Position": [0, 0, 0], "Anchored": True,
+            }},
+            {"name": "Far", "className": "Part", "properties": {
+                "Size": [4, 4, 4], "Position": [10000, 0, 0], "Anchored": True,
+            }},
+        ]}
+        _, culled = render_scene_png(tree, width=320, height=200, include_hud=False,
+                                     show_grid=False, explicit_cam_pos=(0, 12, 28),
+                                     explicit_look_at=(0, 0, 0), quality="high")
+        self.assertEqual(culled["partsTotal"], 2)
+        self.assertGreaterEqual(culled["partsCulledByView"], 1)
+        self.assertGreater(culled["facesRasterized"], 0)
+
+        many = {"name": "Workspace", "className": "Workspace", "children": [
+            {"name": f"Part_{index:04d}", "className": "Part", "properties": {
+                "Size": [1, 1, 1], "Position": [index % 40, (index // 40) % 8, index // 320], "Anchored": True,
+            }} for index in range(1203)
+        ]}
+        _, draft = render_scene_png(many, width=240, height=160, include_hud=False,
+                                    show_grid=False, quality="draft")
+        self.assertEqual(draft["partsTotal"], 1203)
+        self.assertEqual(draft["partsRendered"], 1200)
+        self.assertEqual(draft["partsPrunedForQuality"], 3)
+
+    def test_quality_is_wired_through_offline_viewport_and_dashboard_metrics(self):
+        rendered = bridge_server._cached_offline_viewport(
+            "showcase:starter_village", 418093, "horror_mansion", "perspective",
+            False, True, True, 320, 200, 0.0, 0.0, 1.0, "draft", False,
+        )
+        self.assertTrue(rendered["ok"])
+        self.assertEqual(rendered["meta"]["quality"], "draft")
+        self.assertEqual((rendered["meta"]["width"], rendered["meta"]["internalWidth"]), (320, 160))
+        self.assertTrue(rendered["imageBase64"])
+
+        html = dashboard_source("index.html")
+        script = dashboard_source("dashboard.js")
+        self.assertIn('id="vp3d-quality"', html)
+        self.assertIn("quality,", script)
+        self.assertIn("Frustum-culled", script)
+        self.assertIn("Budget-pruned", script)
+        self.assertIn("sc.partsPrunedForQuality", script)
 
 
 LIVE_HTTP_CLASSES = (

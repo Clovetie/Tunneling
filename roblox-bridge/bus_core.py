@@ -1177,8 +1177,15 @@ class AgentBus:
             if not sender:
                 raise ValueError("sender is required")
         target = to if to not in ("", None) else None
+        # `chat_snapshot` exposes the single open/broadcast mailbox thread with
+        # the canonical id `board`. Accept that id when posting back into the
+        # thread; treating it as an agent name made the UI's Broadcasts composer
+        # fail with "Unknown agent: 'board'". All public aliases intentionally
+        # share the same mailbox thread in the legacy agent bus.
+        if isinstance(target, str) and target.strip().lower() in ("board", "all", "*", "broadcast"):
+            target = None
         with self.lock:
-            if target and target not in ("all", "*", "broadcast"):
+            if target:
                 name_match = next(
                     (a["id"] for a in self.agents.values() if a["name"].lower() == str(target).lower()), None)
                 if target not in self.agents and not name_match:
