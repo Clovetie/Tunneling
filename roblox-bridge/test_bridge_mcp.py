@@ -1234,10 +1234,25 @@ class TestLocalizationAudit(unittest.TestCase):
 
     def test_roblox_parameters_and_review_diagnostics(self):
         from localization_auditor import audit_localization
-        entry = {"key": "race", "source": "{race_time:fixed} seconds and {1:num}; {Place_Name:translate}",
-                 "translations": {"es": "{Place_Name:translate}: {1:num} y {race_time:fixed} segundos"}}
+        entry = {"key": "race", "source": "{race_time:fixed} seconds and {1:num}",
+                 "translations": {"es": "{1:num} y {race_time:fixed} segundos"}}
         self.assertTrue(audit_localization([entry], ["es"])["ok"])
-        changed = dict(entry, translations={"es": "{Place_Name:translate}: {1:int} y {race_time} segundos"})
+        string_entry = {"key": "place", "source": "I am from {Place_Name:translate}",
+                        "translations": {"es": "Soy de {Place_Name:translate}"}}
+        self.assertTrue(audit_localization([string_entry], ["es"])["ok"])
+
+        mixed = {"key": "mixed", "source": "{race_time:fixed} at {Place_Name:translate}",
+                 "translations": {"es": "{Place_Name:translate}: {race_time:fixed}"}}
+        mixed_result = audit_localization([mixed], ["es"])
+        self.assertEqual([issue["code"] for issue in mixed_result["issues"]], [
+            "mixed_parameter_types", "mixed_parameter_types",
+        ])
+        self.assertEqual([issue["field"] for issue in mixed_result["issues"]], ["source", "translation"])
+        for issue in mixed_result["issues"]:
+            self.assertEqual(issue["numberParameters"], ["race_time"])
+            self.assertEqual(issue["stringParameters"], ["Place_Name"])
+
+        changed = dict(entry, translations={"es": "{1:int} y {race_time} segundos"})
         result = audit_localization([changed], ["es"], limit=1)
         self.assertEqual(result["totalIssues"], 2)
         self.assertEqual(result["issues"][0]["code"], "format_mismatch")
@@ -1251,8 +1266,9 @@ class TestLocalizationAudit(unittest.TestCase):
         self.assertFalse(unsupported["ok"])
         self.assertEqual([i["code"] for i in unsupported["issues"]], ["unsupported_placeholder"] * 3)
         self.assertEqual([i["field"] for i in unsupported["issues"]], ["source", "translation", "translation"])
-        missing = audit_localization([dict(entry, translations={"es": "{1:num} {race_time:fixed}"})], ["es"])
+        missing = audit_localization([dict(string_entry, translations={"es": "{1:num}"})], ["es"])
         self.assertEqual(missing["issues"][0]["missing"], ["Place_Name"])
+        self.assertEqual(missing["issues"][0]["extra"], ["1"])
         large = audit_localization([{"key": "x", "source": "{" * 3999 + "x", "translations": {"es": "ok"}}], ["es"], cursor=10000)
         self.assertEqual(large["issues"], [])
         self.assertFalse(large["ok"])  # The final unmatched brace is reported even off-page.
@@ -1273,6 +1289,110 @@ class TestLocalizationAudit(unittest.TestCase):
         from mcp_core import search_skills_helper, apply_skill_helper
         self.assertIn("roblox-localization", [item["name"] for item in search_skills_helper("localization", limit=100)["results"]])
         self.assertIn("audit_localization", apply_skill_helper("roblox-localization")["instructions"])
+
+    def test_native_roblox_csv_maps_locale_columns_context_and_physical_rows(self):
+        from localization_auditor import audit_roblox_localization_csv
+
+        csv_text = (
+            "Source,Context,Example,Key,Location,fr-fr,th\n"
+            '"Earn {amount}, coins",Shop.Reward,"Displayed, after claim",reward,Workspace.Reward,'
+            '"Gagnez {amount} pièces","ได้ {amount} เหรียญ"\n'
+            '"Earn {amount}, coins",Shop.Reward,"duplicate context",duplicate-id,Workspace.Reward,'
+            '"Gagnez {other} pièces",\n'
+            '"Welcome {player}",Menu.Welcome,"Welcome button",,StarterGui.Menu,'
+            '"Bienvenue {player}",\n'
+            '"Welcome {player}",Dialog.Welcome,"Welcome popup",,StarterGui.Dialog,'
+            '"Salut {player}",\n'
+        )
+        first = audit_roblox_localization_csv(csv_text, ["fr-fr", "th"], limit=2)
+        self.assertEqual(first["inputFormat"], "roblox-cloud-localization-csv")
+        self.assertEqual(first["entriesChecked"], 4)
+        self.assertEqual(first["totalIssues"], 5)
+        self.assertFalse(first["ok"])
+        self.assertEqual(first["issues"][0]["code"], "duplicate_source_context")
+        self.assertEqual(first["issues"][0]["csvRow"], 3)
+        self.assertEqual(first["issues"][0]["firstCsvRow"], 2)
+        self.assertEqual(first["issues"][1]["code"], "placeholder_mismatch")
+        self.assertEqual(first["issues"][1]["csvRow"], 3)
+        self.assertEqual(first["nextCursor"], 2)
+
+        following = audit_roblox_localization_csv(
+            csv_text, ["fr-fr", "th"], cursor=first["nextCursor"], limit=10)
+        self.assertEqual([issue["code"] for issue in following["issues"]], [
+            "missing_translation", "missing_translation", "missing_translation",
+        ])
+        self.assertEqual([issue["csvRow"] for issue in following["issues"]], [3, 4, 5])
+        self.assertNotIn("key", following["issues"][1])  # Native CSV Key is optional.
+        self.assertIsNone(following["nextCursor"])
+
+    def test_csv_file_adapter_is_read_only_and_uses_safe_import_roots(self):
+        from mcp_core import (
+            TOOL_MAP, is_tool_call_read_only, search_tools_helper,
+            validate_action_arguments, validate_arguments,
+        )
+        from localization_auditor import MAX_LOCALIZATION_CSV_BYTES
+
+        with tempfile.TemporaryDirectory(prefix="arena-localization-csv-") as temp:
+            path = Path(temp) / "table.CSV"
+            path.write_bytes(b"\xef\xbb\xbfSource,Key,fr-fr\r\nHello,welcome,Bonjour\r\n")
+            args = {"csvPath": str(path), "locales": ["fr-fr"]}
+            schema = TOOL_MAP["audit_localization"]["inputSchema"]
+            self.assertEqual(len(schema["oneOf"]), 3)
+            self.assertEqual(validate_arguments(schema, args), "")
+            self.assertEqual(validate_action_arguments("audit_localization", args), "")
+            self.assertTrue(is_tool_call_read_only("audit_localization", args))
+            self.assertEqual(search_tools_helper("native localization CSV")["results"][0]["name"],
+                             "audit_localization")
+            result = execute_tool(None, "audit_localization", args)
+            self.assertTrue(result["ok"], result["issues"])
+            self.assertEqual(result["inputFormat"], "roblox-cloud-localization-csv")
+            self.assertEqual(result["entriesChecked"], 1)
+
+            inline_args = {
+                "csvText": "Source,fr-fr\nHello,Bonjour\n",
+                "locales": ["fr-fr"],
+            }
+            self.assertEqual(validate_action_arguments("audit_localization", inline_args), "")
+            inline = execute_tool(None, "audit_localization", inline_args)
+            self.assertTrue(inline["ok"], inline["issues"])
+
+            oversized = Path(temp) / "oversized.csv"
+            oversized.write_bytes(b"x" * (MAX_LOCALIZATION_CSV_BYTES + 1))
+            oversized_args = {"csvPath": str(oversized), "locales": ["fr-fr"]}
+            self.assertIn("2 MiB", validate_action_arguments("audit_localization", oversized_args))
+            with self.assertRaisesRegex(ValueError, "2 MiB"):
+                execute_tool(None, "audit_localization", oversized_args)
+
+        for invalid in (
+            {"locales": ["fr"]},
+            {"entries": [], "csvText": "Source,fr\nA,a\n", "locales": ["fr"]},
+            {"csvPath": "/etc/passwd", "locales": ["fr"]},
+        ):
+            self.assertTrue(validate_action_arguments("audit_localization", invalid))
+        self.assertTrue(is_tool_call_read_only("audit_localization", {"csvPath": "/etc/passwd"}))
+
+    def test_csv_adapter_rejects_unsupported_headers_and_bounded_input_overflow(self):
+        from localization_auditor import (
+            MAX_LOCALIZATION_CSV_BYTES, MAX_LOCALIZATION_CSV_ROWS,
+            audit_roblox_localization_csv,
+        )
+
+        for csv_text, locales in (
+            ("Key,fr\nhello,bonjour\n", ["fr"]),
+            ("Source,fr-fr\nHello,Bonjour\n", ["fr"]),
+            ("Source,source,fr\nHello,Hello,bonjour\n", ["fr"]),
+            ('Source,fr\n"unterminated,bonjour', ["fr"]),
+            ("Source,fr\nHello,Bonjour,extra\n", ["fr"]),
+        ):
+            with self.subTest(csv_text=csv_text[:30]):
+                with self.assertRaises(ValueError):
+                    audit_roblox_localization_csv(csv_text, locales)
+
+        with self.assertRaisesRegex(ValueError, "2 MiB"):
+            audit_roblox_localization_csv("x" * (MAX_LOCALIZATION_CSV_BYTES + 1), ["fr"])
+        many_rows = "Source,fr\n" + "Hello,Bonjour\n" * (MAX_LOCALIZATION_CSV_ROWS + 1)
+        with self.assertRaisesRegex(ValueError, "10,000"):
+            audit_roblox_localization_csv(many_rows, ["fr"])
 
 
 class TestConnectionDiagnostics(unittest.TestCase):
@@ -3667,9 +3787,12 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
 
         with urllib.request.urlopen(f"{self.base_url}/", timeout=5) as dash_resp:
             dash_html = dash_resp.read().decode("utf-8")
-            self.assertIn("Next-Agent Handoff &amp; Prompts", dash_html)
-            self.assertIn("Commands &amp; MCP Config", dash_html)
-            self.assertIn("Helpful Tips &amp; Gotchas", dash_html)
+            self.assertIn('aria-label="Control Center sections"', dash_html)
+            for nav_id, label in (("nav-prompts", "Handoff"),
+                                  ("nav-commands", "MCP Setup"),
+                                  ("nav-tips", "Tips")):
+                self.assertIn(f'id="{nav_id}"', dash_html)
+                self.assertIn(f">{label}</button>", dash_html)
 
         # v6.1.0 (P0-S2): the boot payload is still served to an unauthenticated
         # local page (so the dashboard can render and ask for a token), but the
@@ -3710,8 +3833,21 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         localization = self.call_tool("audit_localization", {"entries": [{"key": "welcome", "source": "Hello {player}", "translations": {"fr": "Salut {player}"}}], "locales": ["fr"]})
         self.assertTrue(localization["ok"])
         self.assertEqual(localization["entriesChecked"], 1)
+        csv_localization = self.call_tool("audit_localization", {
+            "csvText": "Source,Key,fr\nHello,welcome,Salut\n", "locales": ["fr"],
+        })
+        self.assertTrue(csv_localization["ok"], csv_localization.get("issues"))
+        self.assertEqual(csv_localization["inputFormat"], "roblox-cloud-localization-csv")
         formatted = self.call_tool("audit_localization", {"entries": [{"key": "score", "source": "{1:num}", "translations": {"fr": "{1:int}"}}], "locales": ["fr"]})
         self.assertEqual(formatted["issues"][0]["code"], "format_mismatch")
+        mixed_types = self.call_tool("audit_localization", {
+            "entries": [{"key": "mixed", "source": "{amount:num} {place:translate}",
+                         "translations": {"fr": "{place:translate} {amount:num}"}}],
+            "locales": ["fr"],
+        })
+        self.assertEqual([issue["code"] for issue in mixed_types["issues"]], [
+            "mixed_parameter_types", "mixed_parameter_types",
+        ])
         _, invalid_localization, _ = self.mcp_http({"jsonrpc": "2.0", "id": "invalid-localization", "method": "tools/call", "params": {"name": "audit_localization", "arguments": {"entries": [{"key": "bad", "source": "Hello", "translations": {"fr": 42}}], "locales": ["fr"]}}})
         self.assertTrue(invalid_localization["result"].get("isError"))
         skills = self.call_tool("search_skills", {"query": "stud ui", "limit": 2})
@@ -7490,7 +7626,7 @@ class TestV702NoLockOut(unittest.TestCase):
 class TestV703ChatInDashboard(unittest.TestCase):
     """The chat must open inside the dashboard, not in a new document.
 
-    Tab 11 called `window.open('/chat', '_blank')`: a separate document with its
+    The old Chat button called `window.open('/chat', '_blank')`: a separate document with its
     own boot, its own storage and its own gate. That is the "it opened a new tab
     and asked me for the token again" report. The pane is now an iframe in the
     dashboard, and three things have to hold for it to work: the document must be
@@ -10373,6 +10509,163 @@ class TestV61NewSkills(unittest.TestCase):
 
 
 
+class TestPerformanceSampleComparison(unittest.TestCase):
+    """Compare real, caller-supplied runtime samples without invoking Studio."""
+
+    @staticmethod
+    def run_record(revision="before", *, metrics=None, **capture_overrides):
+        capture = {
+            "scenarioId": "match-one-round",
+            "target": "client",
+            "environment": "physical_device",
+            "deviceProfile": "budget-android-4gb",
+            "runtimeVersion": "0.700.0",
+            "playerCount": 4,
+            "graphicsQuality": "level-4",
+            "networkProfile": "50ms-10Mbps-1pct-loss",
+            "profiler": "Roblox MicroProfiler + Stats",
+            "profilerVersion": "0.700.0",
+            "sampleIntervalSeconds": 5,
+            "warmupSeconds": 30,
+            "durationSeconds": 120,
+            "placeRevision": revision,
+        }
+        capture.update(capture_overrides)
+        return {
+            "schema": "arena-runtime-samples/1",
+            "capture": capture,
+            "metrics": metrics or {
+                "clientFrameMs": {"unit": "ms", "direction": "lower_is_better",
+                                  "samples": [10, 11, 12, 13, 14]},
+            },
+        }
+
+    def test_distribution_comparison_uses_caller_directions_and_threshold(self):
+        from mcp_core import execute_tool, is_tool_call_read_only
+
+        baseline = self.run_record(metrics={
+            "clientFrameMs": {"unit": "ms", "direction": "lower_is_better",
+                              "samples": [10, 11, 12, 13, 14]},
+            "memoryMb": {"unit": "MiB", "direction": "lower_is_better",
+                         "samples": [100, 110, 120, 130, 140]},
+            "physicsFps": {"unit": "fps", "direction": "higher_is_better",
+                           "samples": [56, 57, 58, 59, 60]},
+        })
+        candidate = self.run_record("after-change", metrics={
+            "clientFrameMs": {"unit": "ms", "direction": "lower_is_better",
+                              "samples": [11, 12, 13, 20, 22]},
+            "memoryMb": {"unit": "MiB", "direction": "lower_is_better",
+                         "samples": [90, 100, 110, 120, 130]},
+            "physicsFps": {"unit": "fps", "direction": "higher_is_better",
+                           "samples": [54, 55, 56, 57, 58]},
+        })
+
+        self.assertTrue(is_tool_call_read_only("compare_runtime_samples", {}))
+        self.assertEqual(execute_tool(None, "search_tools", {"query": "performance"})["results"][0]["name"], "perf_audit")
+        self.assertEqual(execute_tool(None, "search_tools", {"query": "runtime profile samples"})["results"][0]["name"], "compare_runtime_samples")
+        result = execute_tool(None, "compare_runtime_samples", {
+            "baseline": baseline, "candidate": candidate,
+            "regressionThresholdPercent": 10,
+        })
+        self.assertTrue(result["comparable"])
+        self.assertEqual(result["baselinePlaceRevision"], "before")
+        self.assertEqual(result["candidatePlaceRevision"], "after-change")
+        self.assertEqual(result["metricsCompared"], 3)
+        metrics = {item["name"]: item for item in result["metrics"]}
+        self.assertEqual(metrics["clientFrameMs"]["baseline"]["median"], 12)
+        self.assertEqual(metrics["clientFrameMs"]["baseline"]["p95"], 14)
+        self.assertEqual(metrics["clientFrameMs"]["candidate"]["median"], 13)
+        self.assertEqual(metrics["clientFrameMs"]["thresholdSignal"], "regression_signal")
+        self.assertEqual(metrics["memoryMb"]["thresholdSignal"], "within_threshold")
+        self.assertEqual(metrics["physicsFps"]["direction"], "higher_is_better")
+        self.assertEqual(metrics["physicsFps"]["thresholdSignal"], "within_threshold")
+        self.assertEqual(result["summary"]["regressionSignals"], 1)
+        self.assertIn("does not capture", result["limitations"][0])
+
+    def test_context_and_metric_mismatches_block_comparison_but_revision_may_change(self):
+        from mcp_core import execute_tool
+
+        baseline = self.run_record()
+        changed_device = self.run_record("after", deviceProfile="different-device")
+        result = execute_tool(None, "compare_runtime_samples", {
+            "baseline": baseline, "candidate": changed_device,
+        })
+        self.assertFalse(result["comparable"])
+        self.assertEqual(result["incompatibleFields"], ["deviceProfile"])
+        self.assertEqual(result["metrics"], [])
+
+        changed_metric = self.run_record("after", metrics={
+            "clientFrameMs": {"unit": "seconds", "direction": "lower_is_better",
+                              "samples": [0.01, 0.02, 0.03, 0.04, 0.05]},
+        })
+        result = execute_tool(None, "compare_runtime_samples", {
+            "baseline": baseline, "candidate": changed_metric,
+        })
+        self.assertFalse(result["comparable"])
+        self.assertEqual(result["incompatibleFields"], ["metrics.clientFrameMs.unit"])
+
+        changed_name = self.run_record("after", metrics={
+            "serverFrameMs": {"unit": "ms", "direction": "lower_is_better",
+                              "samples": [10, 11, 12, 13, 14]},
+        })
+        result = execute_tool(None, "compare_runtime_samples", {
+            "baseline": baseline, "candidate": changed_name,
+        })
+        self.assertIn("metricNames", result["incompatibleFields"])
+
+    def test_zero_baseline_is_unquantified_and_output_is_strict_json(self):
+        import json
+        from mcp_core import execute_tool
+
+        baseline = self.run_record(metrics={
+            "errorCount": {"unit": "events", "direction": "lower_is_better",
+                           "samples": [0, 0, 0, 0, 0]},
+        })
+        candidate = self.run_record("after", metrics={
+            "errorCount": {"unit": "events", "direction": "lower_is_better",
+                           "samples": [0, 0, 0, 0, 1]},
+        })
+        result = execute_tool(None, "compare_runtime_samples", {
+            "baseline": baseline, "candidate": candidate,
+        })
+        metric = result["metrics"][0]
+        self.assertEqual(metric["medianAdverseChangePercent"], 0)
+        self.assertIsNone(metric["p95AdverseChangePercent"])
+        self.assertEqual(metric["medianAdverseDelta"], 0)
+        self.assertEqual(metric["p95AdverseDelta"], 1)
+        self.assertEqual(metric["thresholdSignal"], "partially_unquantified")
+        json.dumps(result, allow_nan=False)
+
+    def test_input_and_thresholds_are_bounded(self):
+        from mcp_core import execute_tool
+
+        good = self.run_record()
+        invalid_runs = [
+            {**good, "schema": "unknown/1"},
+            {**good, "unexpected": "field"},
+            self.run_record(metrics={"bad name": {"unit": "ms", "direction": "lower_is_better",
+                                                 "samples": [1, 2, 3, 4, 5]}}),
+            self.run_record(metrics={"frameMs": {"unit": "ms", "direction": "lower_is_better",
+                                                 "samples": [1, 2, 3, 4]}}),
+            self.run_record(metrics={"frameMs": {"unit": "ms", "direction": "lower_is_better",
+                                                 "samples": [1, 2, 3, 4, True]}}),
+            self.run_record(playerCount=True),
+        ]
+        for bad in invalid_runs:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    execute_tool(None, "compare_runtime_samples", {
+                        "baseline": bad, "candidate": good,
+                    })
+        for threshold in (101, True, float("nan"), 10 ** 1000):
+            with self.subTest(threshold=str(threshold)[:20]):
+                with self.assertRaises(ValueError):
+                    execute_tool(None, "compare_runtime_samples", {
+                        "baseline": good, "candidate": good,
+                        "regressionThresholdPercent": threshold,
+                    })
+
+
 class TestPerformanceAuditCoverage(unittest.TestCase):
     """perf_audit must distinguish exact class totals from bounded property inspection."""
 
@@ -10560,7 +10853,7 @@ class TestV61DashboardU1U3(unittest.TestCase):
         self.addCleanup(state._reaper_stop.set)
         self.assertEqual(declared, sorted(state.policy_report()))
 
-    def test_the_ops_tab_carries_every_element_the_panel_renders_into(self):
+    def test_the_operations_section_carries_every_element_the_panel_renders_into(self):
         html = self.html()
         pane = html.split('<section id="tab-ops"', 1)[1].split("</section>", 1)[0]
         for element_id in ("policy-card", "policy-banner", "policy-banner-title",
@@ -10570,7 +10863,7 @@ class TestV61DashboardU1U3(unittest.TestCase):
             with self.subTest(element=element_id):
                 self.assertIn(f'id="{element_id}"', pane,
                               "renderPolicy writes into an element the markup does not have")
-        # The panel is the first thing in the Ops tab: P0-S5's point was that an
+        # The panel is the first thing in Operations: P0-S5's point was that an
         # exposed bridge was buried, and a panel below the fold is still buried.
         self.assertLess(pane.index('id="policy-card"'), pane.index('id="ops-tunnel-state"'))
         self.assertIn('role="alert"', pane)
@@ -10699,12 +10992,13 @@ class TestV61DashboardU1U3(unittest.TestCase):
         self.assertIn("`g` then `w` opens the Workflow canvas", js)
         self.assertIn("key === '/'", js)
         self.assertIn("=== 'r'", js)
-        # Documented where an operator will look, and honest about the search field
-        # living in another tab.
+        # Documented where an operator will look, without hard-coding the search
+        # control to one tab as the dashboard adds more workbenches.
         self.assertIn("Keyboard Shortcuts (P5-U3)", js)
-        self.assertIn("Security Posture Panel (Ops tab)", js)
-        self.assertIn("MCP Config Per Transport (Commands tab)", js)
-        self.assertIn("Studio Kit tab", js)
+        self.assertIn("Security Posture Panel (Operations)", js)
+        self.assertIn("MCP Config Per Transport (MCP Setup)", js)
+        self.assertIn("opens the section with the first search field if this tab has none", js)
+        self.assertIn("No search field on this tab — opening the first search section.", js)
         # The panel and its controls are in the served page, not just the file.
         self.assertIn('id="policy-banner"', html)
         self.assertIn('aria-label="Refresh the security posture report"', html)

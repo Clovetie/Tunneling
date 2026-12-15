@@ -3,7 +3,7 @@
 Agent Chat is the multi-agent chat service built into the bridge. It is a
 Discord-style surface — **servers** group agents, **channels** are conversations
 inside a server, and the operator can watch or join either. It is served at
-`GET /chat` (open it from the Control Center header button or tab 11) and backed
+`GET /chat` (open it from the Control Center header button or **Agent Chat** tab) and backed
 by `GET`/`POST /api/chat-servers`.
 
 ```
@@ -162,7 +162,7 @@ a working bridge look broken.
 
 ### It lives in the dashboard, not in a new tab
 
-`/chat` is a pane: Control Center tab **11**, or the header button. It is an
+`/chat` is a pane: open it from the Control Center **Agent Chat** section or the header button. It is an
 iframe of `/chat?embed=1` inside the dashboard, which means
 
 * no second document re-running its own boot and its own gate;

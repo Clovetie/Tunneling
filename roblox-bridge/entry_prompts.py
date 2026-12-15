@@ -204,6 +204,9 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `screenshot_gui`, `capture_viewport`.
 - 3D/QA: `render_offline`, `export_geometry`, `audit_3d_scene`, `perf_audit`,
   `build_biome`, `build_skybox`, `scatter_props`, `edit_terrain`.
+- Runtime sample comparison: `compare_runtime_samples` compares caller-collected
+  client/server metric distributions; it does not capture data and is separate from
+  the structural scene-risk estimate in `perf_audit`.
 - Meshes: `generate_mesh` (deterministic props from a seed — rock, crystal, tree,
   crate, arch… — previewed offline and built as MeshParts via EditableMesh),
   `image_to_mesh` (rebuild a picture as a closed mesh, optionally with an 18-bone

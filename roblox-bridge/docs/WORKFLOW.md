@@ -1,9 +1,9 @@
 # WORKFLOW — the canvas, push/pull control and the review loop
 
 _Applies to bridge `7.0.0`. Model: `roblox-bridge/workflow_core.py`. UI:
-`roblox-bridge/static/workflow_canvas.js` (Tab 9) and `roblox-bridge/static/facility.js` (Tab 10).
+`roblox-bridge/static/workflow_canvas.js` (Control Center **Workflow**) and `roblox-bridge/static/facility.js` (**Facility**).
 Tests: `roblox-bridge/test_workflow_core.py` (45 tests), plus the canvas and Facility checks in
-`roblox-bridge/tools/dashboard_harness.js` (27 checks)._
+`roblox-bridge/tools/dashboard_harness.js` (34 checks)._
 
 The canvas answers one question — *what is every agent doing right now, and what
 should it be doing instead?* — and gives the operator two verbs to act on it:
@@ -74,7 +74,7 @@ can never be written outside that directory.
 
 ## 3. The canvas tab
 
-Tab 9 of the dashboard (`g` then `w`). What is worth knowing:
+The Workflow tab of the Control Center (`g` then `w`). What is worth knowing:
 
 * **Layout** is computed client-side by a pure function (`WorkflowCanvas.layout`)
   — agents in the left column, one column per lane, agents always visible even
@@ -83,7 +83,7 @@ Tab 9 of the dashboard (`g` then `w`). What is worth knowing:
   and **Import layout** transfer bounded `arena-wf-layout/1` JSON (max 64 KiB,
   finite coordinate validation). A toggleable bottom-right **Minimap** (`Map`)
   shows card positions and lets you click/drag to pan the viewport.
-* **Cross-linking**: both Workflow Canvas (Tab 9) and Facility (Tab 10) inspectors
+* **Cross-linking**: both Workflow and Facility inspectors
   link directly to each other via **Open in Facility** / **Canvas**.
 * **Polling** is 2.5 s and only while the tab is active and the document is
   visible; `Pause` stops it and shows the last snapshot. `r` re-reads everything.
