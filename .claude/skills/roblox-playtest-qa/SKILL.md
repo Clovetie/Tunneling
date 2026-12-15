@@ -16,3 +16,8 @@ Never declare a feature finished purely because code was written. Verify every f
    - Assert expected server state (spawned entities, leaderstats, remotes, tags) AND client state (`PlayerGui` HUD elements, camera, local controllers).
 5. **Zero-Error Console Gate**:
    - Inspect `consoleLines` returned by `run_playtest_scenario` (or `get_console_output`). Fix any error or unexpected warning immediately in `dm="edit"`, then re-run to confirm green.
+
+## Verification
+
+- Mark a run green only when an attached Studio session actually ran the scenario, asserted both server and client outcomes, and returned console output with no errors or unexpected warnings. Keep the static preflight and rollback point, then stop Play and confirm intended edits remain in `dm="edit"`.
+- A missing peer, skipped scenario, or mock result is unverified—not a pass. A single-client run cannot prove multi-client behavior, production persistence, real-device usability, or purchase delivery; add the relevant authorized test and report anything still blocked.

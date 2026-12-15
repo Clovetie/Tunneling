@@ -11,7 +11,7 @@ This is an incremental plan, not a statement that the whole connector has been a
 
 ## Connection diagnostics tranche
 
-- Added `diagnose_connection` and `arena_studio.py doctor`: read-only health and peer-registry checks, actionable status codes, version comparison, redacted errors and no Studio jobs. A connected registry entry is not a runtime probe.
+- Added `diagnose_connection` and `arena_studio.py doctor`: registry-only by default, with actionable status codes, version comparison and redacted errors. A connected registry entry is not a runtime probe; the later opt-in ping and local plugin check are documented separately below.
 - Tested no-peer, reachability, authentication, malformed registry, version warnings, Inspector mode and mock-connected paths. Actual Studio/plugin/device checks remain separate and require permission.
 
 ## Action-safety tranche
@@ -20,6 +20,25 @@ This is an incremental plan, not a statement that the whole connector has been a
 - Enforced the same bus action checks on GET and POST REST routes; read-only self-test requests skip the live scratch cycle. Corrected write-scoped MCP authorization, Inspector visibility annotations and local confirmation control ordering.
 - Added mock and HTTP tests for scope, Inspector, confirmation gates, no-file-write behavior and safe sub-actions. This is a targeted audit, not an exhaustive security review.
 - Bound HTTP task and in-band confirmation identity to authenticated token IDs, including batches; isolated task operations and lists by caller. Plugin polling now requires write scope because it registers peers and claims jobs. Read-token plugin installations need a write-scoped replacement; setup normally uses the primary token. Shared tokens and auth-disabled mode still share an identity, and write-scoped operator confirmation controls remain a separate trust boundary. Regression coverage is HTTP/mock only; real plugin compatibility has not been verified.
+
+## V7.5 preparation: Virtual Studio release workflow
+
+- Added a bounded, read-only `virtual_studio(action="diff")` path for comparing local drafts before preflight/export/publish. It reports service and hierarchy changes, property/attribute hashes, tags, sibling order, and source hashes with duplicate-name-disambiguated paths. Nodes match by name plus same-name sibling occurrence; without authored IDs, reordering duplicate names can appear as field edits. Source text is never returned; small property/attribute values require the explicit `includeValues=true` opt-in.
+- Added `clone` to fork draft content without carrying stale preflight/export receipts, and `restore` to copy a chosen baseline into a target only with explicit confirmation and matching target plus baseline content hashes. Changed content invalidates old receipts; a same-content restore is a no-op.
+- Added read-only `manifest` to produce a source-free `arena-virtual-studio-manifest/1` report with a canonical JSON digest (manifest fields excluding `manifestSha256` and the MCP `ok` wrapper). Added `save_manifest` and `verify_manifest` for mode-0600 local persistence, digest/draft identity validation, and current-content freshness checks. The checksum is not a signature or attestation.
+- Added `verify_export` to read back a recorded RBXLX under the draft workspace or an allowed import root and verify receipt size/SHA-256 without returning the file path. Added value-free instance inventory with service/class/name/tag filters, and a paginated, source-free script inventory (stable duplicate-name paths, source sizes and hashes). `dependency_audit` resolves simple staged `ModuleScript` requires and labels ambiguous, unresolved, non-module, external and dynamic references under script/time/source/reference budgets; results never contain script text. Also added an offline staged asset-reference audit against the kit manifest and `security_audit` with 20 bounded source-pattern checks (for example dynamic code, embedded credentials, remote handlers, network requests and unbounded loops). These are local heuristics, not a Luau parser, exploit proof, or Studio acceptance.
+- The dashboard supports baseline selection, Compare drafts, Fork selected draft, explicit Restore, Build/Save/Verify manifest, and export byte verification. Dashboard restore requires a diff of the selected pair first, then pins target and baseline hashes from that report; the MCP action also requires explicit confirmation. Diff/restore operate on staged JSON only; external edits can invoke integrity repair and invalidate receipts. These features are not live DataModel diffs, engine checks, publish approval, or replacements for opening the RBXLX in Studio and private playtesting.
+- Added the independent read-only `audit_luau_module_graph` tool for local source directories. It resolves bounded script-relative `require` paths, reports unresolved/ambiguous/dynamic edges and ModuleScript cycles, omits source and absolute paths, skips symlinks, and signals incomplete coverage. Limits and parser caveats are documented in [SANDBOX.md](SANDBOX.md); it is not compilation or runtime validation.
+- Added `audit_luau_api_compatibility` as a separate read-only local source audit with curated migration checks for deprecated scheduler, Model pivot, ray/Region3, raycast filter enum, and selected BodyMover APIs. Findings include line/column locations and suggested replacements, never source text; bounded coverage and a narrow-ruleset disclaimer prevent it from being mistaken for a full engine API database or compatibility guarantee.
+- Added independent `audit_wav_quality` for bounded local PCM WAV signal metrics: peak/RMS dBFS, clipping, per-channel DC offset, duration and edge silence. The tool is read-only, redacts audio bytes and absolute paths, and labels unsupported/compressed formats rather than claiming to decode them.
+- Added `audit_png_assets` for a bounded, read-only local PNG container audit. It verifies chunk CRCs and zlib/scanline framing, reports image dimensions and encoding metadata, and labels dimension thresholds as review signals—not engine limits. It never returns image bytes or absolute paths and reports interlaced or animated rasters as unsupported.
+- Added `audit_datastore_safety`, a bounded, read-only source audit for selected direct DataStore call patterns. It checks syntactic `pcall`/`xpcall` containment and flags `SetAsync` for concurrency review; type aliases, wrappers, session ownership and lifecycle guarantees remain outside its scope.
+
+## Optional connection diagnostics
+
+- Kept `diagnose_connection` registry-only by default. Explicit `probeStudio=true` sends one bounded, non-mutating ping to the selected DataModel peer; `inspectInstalledPlugin=true` checks only the locally discovered `ArenaBridge.lua` version on supported host platforms.
+- The optional check reports no plugin path, source, credentials, peer ID or place name. The CLI exposes `doctor --probe-studio` and `doctor --inspect-installed-plugin`; both remain opt-in. Read-only/Inspector classifications are preserved, and probe timeouts are clamped by validation to 1–30 seconds.
+- Mock tests cover no-probe defaults, success, timeout/error redaction and local plugin version parsing. A real Studio response and Windows/macOS plugin-folder discovery have not been verified in this sandbox.
 
 ## Targeted edit validation
 
@@ -79,7 +98,7 @@ This is an incremental plan, not a statement that the whole connector has been a
 ## Next candidates
 
 1. Continue auditing remaining tool schemas and action-specific classifications, including runtime side effects and REST/stdio parity; add targeted regression tests before changing compatibility-sensitive paths.
-2. Extend diagnostics with optional explicit, non-destructive live probes and locally installed plugin checks where supported, with clear consent, redaction and platform-specific tests.
+2. Validate the opt-in diagnostic ping against authorized Studio peers and plugin-folder discovery on supported Windows/macOS hosts; keep this separate from the offline/mock CI claims.
 3. Validate onboarding and streaming guidance against real-world workflows where authorized; extend only after identifying non-duplicative gaps.
 4. Assess larger skill-reference search pagination and semantic/multilingual discovery without weakening the existing bounded local-file safeguards.
 5. Run live acceptance separately with the user's permission: test representative Studio versions, device inputs, multi-client behavior, latency and rollback. Offline and mock tests do not establish those results.

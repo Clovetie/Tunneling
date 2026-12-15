@@ -849,6 +849,28 @@ check('workflow canvas surfaces truncation and requests bounded pages', () => {
   return 'offset/query are bounded; truncation is visible; previous/next page actions exist';
 });
 
+check('Virtual Draft Studio exposes safe compare/fork/restore/manifest actions', () => {
+  assert(/id="vs-base-stage"/.test(pageHtml), 'no baseline draft selector in the Virtual Studio tab');
+  for (const action of ['diffVirtualStages', 'cloneVirtualStage', 'restoreVirtualStage', 'manifestVirtualStage', 'verifyExportVirtualStage', 'inventoryVirtualInstances', 'inventoryVirtualScripts', 'auditVirtualDependencies', 'auditVirtualAssets', 'auditVirtualSecurity', 'saveManifestVirtualStage', 'verifyManifestVirtualStage']) {
+    assert(new RegExp(`data-act="${action}"`).test(pageHtml), `${action} is not wired in the Virtual Studio tab`);
+    assert(ctx.resolveAction(action), `the delegated action ${action} does not resolve`);
+  }
+  const script = fs.readFileSync(path.join(STATIC, 'dashboard.js'), 'utf8');
+  assert(/action: 'diff', baseStageId, stageId/.test(script), 'dashboard does not submit the selected baseline and target');
+  assert(/expectedHash: reviewed\.targetHash/.test(script) && /expectedBaseHash: reviewed\.baseHash/.test(script), 'restore does not pin both drafts to hashes from the selected diff');
+  assert(/Compare these exact drafts first/.test(script), 'restore does not require a matching, reviewed draft diff');
+  assert(/confirmRestore: true/.test(script) && /window\.confirm\(`Replace/.test(script), 'restore is not explicitly confirmed');
+  assert(/action: 'manifest'/.test(script), 'the release manifest action is not requested');
+  assert(/action: 'verify_export'/.test(script), 'artifact byte verification is not requested');
+  assert(/action: 'instance_inventory'/.test(script), 'draft value-free instance inventory is not requested');
+  assert(/action: 'script_inventory'/.test(script) && /action: 'audit_assets'/.test(script), 'draft script inventory/asset audit are not requested');
+  assert(/action: 'dependency_audit'/.test(script), 'staged ModuleScript dependency audit is not requested');
+  assert(/action: 'security_audit'/.test(script), 'staged script security review is not requested');
+  assert(/action: 'save_manifest'/.test(script) && /action: 'verify_manifest'/.test(script), 'manifest persistence/verification are not requested');
+  assert(/Raw script source is never included/.test(pageHtml), 'the UI does not disclose the source-redaction rule');
+  return 'compare/fork/restore, value-free instance and source-free script inventories, dependency/asset/security audits, and release evidence are wired';
+});
+
 check('work package UI uses a server dry-run before explicit import', () => {
   const src = stripComments(fs.readFileSync(path.join(STATIC, 'workflow_canvas.js'), 'utf8'));
   assert(/action: 'package_export'/.test(src), 'task inspector has no work package export action');

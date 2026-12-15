@@ -34,3 +34,4 @@ Use this skill when building combat impacts, magic abilities, environmental haza
 
 ## Verification
 - Call `build_vfx_emitter(preset="sword_slash_arc" | "magic_portal_vortex" | "loot_legendary_beam", buildInStudio=true)` and inspect the resulting hierarchy in `Workspace` or preview it in the 3D Viewport (`capture_viewport`).
+- A hierarchy inspection or still capture does not prove timing, replication, repeated-use cleanup, or runtime performance; trigger the effect in Play and report conditions not exercised.

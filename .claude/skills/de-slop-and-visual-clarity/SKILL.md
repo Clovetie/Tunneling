@@ -35,3 +35,4 @@ Use this skill on **every** UI screen, NPC dialogue tree, quest prompt, tooltip,
 
 ## Verification
 - Run **`de_slop_audit(includeStudio=true, autoFixText=true)`** to scan `StarterGui`, `Workspace`, and scripts for em-dashes, AI filler words, verbose HUD text walls, and low mesh-to-part ratios, and verify `slopScore == 0` (`clarityScore >= 90`).
+- This bounded score does not prove readable layout, accessible interaction, runtime correctness, or good art; inspect representative views and exercise the UI separately.

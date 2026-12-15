@@ -31,3 +31,4 @@ description: Prioritize 3D meshes (520 bundled Kenney CC0 models, .rbxmx props, 
 
 ## Verification
 - Run `capture_viewport` (which highlights `MeshPart`/`SpecialMesh` counts in `meta.meshPartsCount`) and `de_slop_audit` to verify strong 3D mesh usage and zero unanchored/floating geometry (`audit_3d_scene`).
+- A screenshot and these audits cannot establish runtime collision, route reachability, or asset permissions; test traversal in Studio and verify the assets for the target experience.

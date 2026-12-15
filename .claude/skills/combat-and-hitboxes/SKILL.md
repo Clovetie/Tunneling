@@ -26,3 +26,8 @@ Never use `.Touched` events for melee weapons or fast combat abilities—`.Touch
 - **`build_vfx_emitter`**: Spawn `slash_hit`, `explosion_spark`, or `frost_shatter` burst rigs.
 
 See `references/spatial-hitbox-and-combo-patterns.md` for ready-to-use Luau spatial query and server validation recipes.
+
+## Verification
+
+- Run `luau_check`, then test in an isolated Studio server/client session (two clients when available): valid hits, out-of-range and occluded targets, repeated body-part overlaps, rapid requests, and malformed/forged target data. Confirm the server applies damage at most once per intended hit and rejected requests change no authoritative state; inspect server and client output.
+- A client-side hit query, security-audit score, or effect screenshot does not prove server authority or multiplayer safety. Report whether a real multi-client test ran and leave untested payloads/scenarios explicit.

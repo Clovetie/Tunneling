@@ -27,6 +27,7 @@ Tests:
   8. CLI (`arena_studio.py`) end-to-end execution including UTF-8 non-ASCII characters (`—`, `·`)
 """
 
+import copy
 import hashlib
 import json
 import os
@@ -273,6 +274,8 @@ class TestToolDiscovery(unittest.TestCase):
         self.assertNotIn("write_script", names)
         self.assertIn("manage_attributes", names)
         self.assertFalse(next(x for x in inspector["results"] if x["name"] == "manage_attributes")["annotations"]["readOnlyHint"])
+        self.assertIn("manage_plugin_handoff", names)
+        self.assertFalse(next(x for x in inspector["results"] if x["name"] == "manage_plugin_handoff")["annotations"]["readOnlyHint"])
         for kwargs in ({"cursor": -1}, {"limit": 0}, {"limit": 101}, {"read_only_only": "true"}):
             with self.assertRaises(ValueError):
                 search_tools_helper(**kwargs)
@@ -1258,6 +1261,7 @@ class TestConnectionDiagnostics(unittest.TestCase):
         ]}
         result = diagnose_connection_helper(client)
         self.assertTrue(is_tool_call_read_only("diagnose_connection", {}))
+        self.assertTrue(is_tool_call_read_only("diagnose_connection", {"probeStudio": True}))
         self.assertEqual(result["status"], "connected")
         self.assertEqual(result["readAccess"], "authorized")
         self.assertTrue(result["bridge"]["inspectorMode"])
@@ -1277,6 +1281,102 @@ class TestConnectionDiagnostics(unittest.TestCase):
         invalid = diagnose_connection_helper(client)
         self.assertEqual(invalid["status"], "bridge_error")
         self.assertEqual(invalid["peers"]["status"], "unknown")
+
+    def test_registry_only_mode_never_probes_or_reads_the_local_plugin(self):
+        from mcp_core import diagnose_connection_helper
+        client = mock.Mock()
+        client.direct_dispatch = None
+        client.read_only = True
+        client.health.return_value = {"ok": True, "version": "7.0.0", "authMode": "scoped"}
+        client.peers.return_value = {"peers": [{"online": True, "dm": "edit", "pluginVersion": "7.0.0"}]}
+        with mock.patch.object(bridge_setup, "plugins_dir", side_effect=AssertionError("must stay opt-in")):
+            result = diagnose_connection_helper(client)
+        self.assertNotIn("studioProbe", result)
+        self.assertNotIn("installedPlugin", result)
+        client.submit_job.assert_not_called()
+
+    def test_explicit_studio_ping_is_bounded_and_redacts_place_and_peer_data(self):
+        from mcp_core import TOOL_MAP, validate_action_arguments, validate_arguments
+        schema = TOOL_MAP["diagnose_connection"]["inputSchema"]
+        self.assertEqual(validate_arguments(schema, {
+            "probeStudio": True, "dm": "edit", "probeTimeoutSeconds": 3,
+        }), "")
+        self.assertIn("between 1 and 30", validate_action_arguments(
+            "diagnose_connection", {"probeTimeoutSeconds": 31}))
+        client = mock.Mock()
+        client.direct_dispatch = None
+        client.read_only = True
+        client.health.return_value = {"ok": True, "version": "7.0.0", "authMode": "scoped"}
+        client.peers.return_value = {"peers": [
+            {"online": True, "dm": "edit", "pluginVersion": "7.0.0", "peerId": "private-peer-id"},
+        ]}
+        client.submit_job.return_value = {"status": "done", "result": {
+            "place": "Private Place Name", "placeId": 123, "peerId": "private-peer-id",
+            "pluginVersion": "7.0.0", "studio": "0.640.0.0", "dm": "edit",
+        }}
+        result = execute_tool(client, "diagnose_connection", {
+            "probeStudio": True, "dm": "edit", "peerId": "private-peer-id",
+            "probeTimeoutSeconds": 3,
+        })
+        client.submit_job.assert_called_once_with(
+            "ping", {}, note="diagnose_connection:explicit_ping", wait=3.0,
+            dm="edit", peer_id="private-peer-id")
+        self.assertEqual(result["studioProbe"]["status"], "responded")
+        self.assertEqual(result["studioProbe"]["dataModel"], "edit")
+        self.assertEqual(result["studioProbe"]["pluginVersion"], "7.0.0")
+        encoded = json.dumps(result)
+        self.assertNotIn("Private Place Name", encoded)
+        self.assertNotIn("private-peer-id", encoded)
+        self.assertNotIn("placeId", encoded)
+        client.submit_job.return_value = {"status": "done", "result": {
+            "dm": ["edit"], "pluginVersion": {"unexpected": "object"}, "studio": [],
+        }}
+        untrusted_shapes = execute_tool(client, "diagnose_connection", {"probeStudio": True})
+        self.assertEqual(untrusted_shapes["studioProbe"]["status"], "responded")
+        self.assertIsNone(untrusted_shapes["studioProbe"]["dataModel"])
+        self.assertIsNone(untrusted_shapes["studioProbe"]["pluginVersion"])
+        client.submit_job.return_value = {"status": "error", "reason": ["bad"], "error": "ignored"}
+        bad_reason = execute_tool(client, "diagnose_connection", {"probeStudio": True})
+        self.assertEqual(bad_reason["studioProbe"]["status"], "probe_failed")
+
+    def test_explicit_plugin_check_reads_only_a_version_and_redacts_file_contents(self):
+        client = mock.Mock()
+        client.direct_dispatch = None
+        client.read_only = False
+        client.health.return_value = {"ok": True, "version": "7.0.0", "authMode": "scoped"}
+        client.peers.return_value = {"peers": []}
+        with tempfile.TemporaryDirectory(prefix="arena-doctor-plugin-") as temp:
+            plugin_file = Path(temp) / "ArenaBridge.lua"
+            plugin_file.write_text(
+                'local BRIDGE_TOKEN = "local-plugin-secret"\n'
+                'local PLUGIN_VERSION = "6.1.0"\n', encoding="utf-8")
+            with mock.patch.object(bridge_setup, "plugins_dir", return_value=temp):
+                result = execute_tool(client, "diagnose_connection", {
+                    "inspectInstalledPlugin": True,
+                })
+        self.assertEqual(result["installedPlugin"]["status"], "older_than_bundled")
+        self.assertEqual(result["installedPlugin"]["version"], "6.1.0")
+        encoded = json.dumps(result)
+        self.assertNotIn("local-plugin-secret", encoded)
+        self.assertNotIn(str(plugin_file), encoded)
+        client.submit_job.assert_not_called()
+
+    def test_explicit_probe_failure_is_sanitized(self):
+        from mcp_core import diagnose_connection_helper
+        client = mock.Mock()
+        client.direct_dispatch = None
+        client.read_only = False
+        client.health.return_value = {"ok": True, "version": "7.0.0", "authMode": "scoped"}
+        client.peers.return_value = {"peers": [{"online": True, "dm": "edit"}]}
+        client.submit_job.return_value = {"status": "error", "reason": "peer_busy",
+                                          "error": "private access token=do-not-return"}
+        result = diagnose_connection_helper(client, probe_studio=True)
+        self.assertEqual(result["studioProbe"]["status"], "peer_busy")
+        self.assertNotIn("do-not-return", json.dumps(result))
+        client.submit_job.side_effect = RuntimeError("private token=do-not-return-either")
+        transport_error = diagnose_connection_helper(client, probe_studio=True)
+        self.assertEqual(transport_error["studioProbe"]["status"], "bridge_error")
+        self.assertNotIn("do-not-return-either", json.dumps(transport_error))
 
     def test_http_auth_offline_no_peer_and_cli_without_secrets(self):
         temp = tempfile.TemporaryDirectory()
@@ -1309,6 +1409,18 @@ class TestConnectionDiagnostics(unittest.TestCase):
         as_json = subprocess.run([sys.executable, str(HERE / "arena_studio.py"), "--json", "doctor"], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(json.loads(as_json.stdout)["status"], "auth_error")
         self.assertNotIn("wrong-secret", as_json.stdout + as_json.stderr)
+        probe_env = dict(os.environ, BRIDGE_URL=base, BRIDGE_TOKEN="correct-secret")
+        probe_cli = subprocess.run(
+            [sys.executable, str(HERE / "arena_studio.py"), "--json", "doctor", "--probe-studio", "--dm", "edit"],
+            env=probe_env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(probe_cli.returncode, 1)
+        self.assertEqual(json.loads(probe_cli.stdout)["studioProbe"]["status"], "no_peer")
+        self.assertNotIn("correct-secret", probe_cli.stdout + probe_cli.stderr)
+        invalid_probe_timeout = subprocess.run(
+            [sys.executable, str(HERE / "arena_studio.py"), "doctor", "--probe-studio",
+             "--probe-timeout", "nan"], env=probe_env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(invalid_probe_timeout.returncode, 2)
+        self.assertIn("between 1 and 30", invalid_probe_timeout.stderr)
         unreachable = execute_tool(BridgeClient(base_url=f"http://127.0.0.1:{_free_port()}", token="unique-private-token"), "diagnose_connection", {})
         self.assertEqual(unreachable["status"], "bridge_unreachable")
         self.assertNotIn("unique-private-token", json.dumps(unreachable))
@@ -3440,7 +3552,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         tagged = self.call_tool("manage_tags", {"action": "find_tagged", "tag": "SpecialLamp"})
         self.assertEqual(tagged["total"], 1)
 
-        # Selection, Camera, Terrain, Safe Asset Insertion
+        # Selection, Camera, Terrain, Asset Insertion (script stripping only)
         sel = self.call_tool("manage_selection", {"action": "set", "paths": ["Workspace.Lamp_End"]})
         self.assertEqual(sel["count"], 1)
         cam = self.call_tool("manage_camera", {"action": "set", "position": [10, 20, 30], "lookAt": [0, 5, 0], "fov": 75})
@@ -3824,6 +3936,53 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         self.assertGreaterEqual(net_res["errorCount"], 1)
         self.assertLess(net_res["securityScore"], 100)
 
+        with tempfile.TemporaryDirectory(prefix="arena-module-graph-e2e-") as module_dir:
+            (Path(module_dir) / "Entry.lua").write_text("return true", encoding="utf-8")
+            module_graph = self.call_tool("audit_luau_module_graph", {"localDir": module_dir})
+        self.assertTrue(module_graph["coverage"]["complete"])
+        self.assertEqual(module_graph["coverage"]["filesScanned"], 1)
+        self.assertEqual(module_graph["summary"]["totalRequires"], 0)
+
+        with tempfile.TemporaryDirectory(prefix="arena-api-compat-e2e-") as source_dir:
+            (Path(source_dir) / "Legacy.lua").write_text("local elapsed = wait(0.1)", encoding="utf-8")
+            api_audit = self.call_tool("audit_luau_api_compatibility", {"localDir": source_dir})
+        self.assertTrue(api_audit["coverage"]["complete"])
+        self.assertEqual(api_audit["summary"]["totalFindings"], 1)
+        self.assertEqual(api_audit["findings"][0]["ruleId"], "RBXAPI001")
+
+        import struct
+        import wave
+        with tempfile.TemporaryDirectory(prefix="arena-wav-quality-e2e-") as audio_dir:
+            audio_path = Path(audio_dir) / "tone.wav"
+            with wave.open(str(audio_path), "wb") as output:
+                output.setnchannels(1)
+                output.setsampwidth(2)
+                output.setframerate(8000)
+                output.writeframes(struct.pack("<hhh", 0, 1000, -1000))
+            audio_audit = self.call_tool("audit_wav_quality", {"localDir": audio_dir})
+        self.assertTrue(audio_audit["coverage"]["complete"])
+        self.assertEqual(audio_audit["summary"]["totalFiles"], 1)
+        self.assertEqual(audio_audit["files"][0]["metrics"]["sampleRate"], 8000)
+
+        from image_pipeline import encode_png_rgba
+        with tempfile.TemporaryDirectory(prefix="arena-png-audit-e2e-") as image_dir:
+            image_path = Path(image_dir) / "tiny.png"
+            image_path.write_bytes(encode_png_rgba(2, 2, bytes([255, 0, 0, 255] * 4)))
+            png_audit = self.call_tool("audit_png_assets", {"localDir": image_dir})
+        self.assertTrue(png_audit["coverage"]["complete"])
+        self.assertEqual(png_audit["summary"]["totalFiles"], 1)
+        self.assertEqual(png_audit["files"][0]["metrics"]["pixelCount"], 4)
+
+        with tempfile.TemporaryDirectory(prefix="arena-datastore-audit-e2e-") as source_dir:
+            (Path(source_dir) / "Save.server.lua").write_text(
+                'local store = DataStoreService:GetDataStore("Fixture")\nstore:GetAsync("key")\n',
+                encoding="utf-8",
+            )
+            datastore_audit = self.call_tool("audit_datastore_safety", {"localDir": source_dir})
+        self.assertTrue(datastore_audit["coverage"]["complete"])
+        self.assertEqual(datastore_audit["coverage"]["callsAnalyzed"], 1)
+        self.assertEqual(datastore_audit["summary"]["findingsByRule"]["RBXDS001"], 1)
+
         cut_res = self.call_tool("build_cutscene_sequence", {"preset": "boss_awakening", "buildInStudio": True})
         self.assertTrue(cut_res["ok"])
         self.assertEqual(cut_res["keyframeCount"], 3)
@@ -3931,7 +4090,10 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
             self_test = self.call_tool("self_test", {"includeStudioSmoke": False, "timeout": 600})
             self.assertTrue(self_test["ok"], msg=json.dumps(self_test.get("suite"), indent=2))
             self.assertEqual(len(self_test["toolMatrix"]), len(TOOL_SPECS))
-            self.assertTrue(all(row["status"] == "pass" for row in self_test["toolMatrix"]))
+            self.assertTrue(
+                all(row["status"] == "pass" for row in self_test["toolMatrix"]),
+                msg=json.dumps([row for row in self_test["toolMatrix"] if row["status"] != "pass"], indent=2),
+            )
             self.assertTrue(self_test["coverageComplete"])
             print("SELF_TEST_VERIFICATION", self_test["humanTable"])
 
@@ -4062,6 +4224,81 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         tmpl_res = self.call_tool("install_template", {"template": "full_stud_ui_suite"})
         self.assertEqual(len(tmpl_res["installedModules"]), 5)
         self.assertEqual(len(tmpl_res["installedScripts"]), 2)
+
+    def test_02a_plugin_handoff_uses_shared_studio_surfaces(self):
+        from mcp_core import is_tool_call_read_only
+
+        capabilities = self.call_tool("manage_plugin_handoff", {"action": "capabilities"})
+        self.assertEqual(capabilities["protocol"], "arena-studio-plugin-handoff/1")
+        self.assertTrue(capabilities["sharedSurfaces"]["studioSelection"]["available"])
+        self.assertTrue(capabilities["sharedSurfaces"]["collectionServiceTags"]["available"])
+        self.assertTrue(capabilities["sharedSurfaces"]["instanceAttributes"]["available"])
+        self.assertFalse(capabilities["externalPluginDiscovery"]["available"])
+        self.assertFalse(capabilities["externalPluginActivation"]["available"])
+        self.assertTrue(capabilities["persistence"]["writesPlaceData"])
+
+        self.assertTrue(is_tool_call_read_only("manage_plugin_handoff", {"action": "capabilities"}))
+        self.assertTrue(is_tool_call_read_only("manage_plugin_handoff", {"action": "inspect"}))
+        self.assertFalse(is_tool_call_read_only("manage_plugin_handoff", {"action": "publish"}))
+        self.assertFalse(is_tool_call_read_only("manage_plugin_handoff", {"action": "clear"}))
+        with self.assertRaisesRegex(ValueError, "requires handoffId"):
+            execute_tool(None, "manage_plugin_handoff", {"action": "clear"})
+        with self.assertRaisesRegex(ValueError, "16 KiB"):
+            execute_tool(None, "manage_plugin_handoff", {
+                "action": "publish", "paths": ["Workspace.Door"],
+                "metadata": {"oversized": "x" * (16 * 1024)},
+            })
+
+        handoff_id = "interop-test-handoff-1"
+        published = self.call_tool("manage_plugin_handoff", {
+            "action": "publish",
+            "paths": ["Workspace.Door", "Workspace.Baseplate"],
+            "handoffId": handoff_id,
+            "label": "lighting plugin input",
+            "metadata": {"source": "ArenaBridge", "intent": "review selected geometry"},
+        })
+        self.assertEqual(published["count"], 2)
+        self.assertEqual(published["selectedCount"], 2)
+        self.assertEqual(published["handoffId"], handoff_id)
+        self.assertTrue(published["placeDataPersisted"])
+        self.assertGreater(published["metadataJsonBytes"], 0)
+        self.assertEqual(self.call_tool("manage_selection", {"action": "get"})["count"], 2)
+
+        inspected = self.call_tool("manage_plugin_handoff", {
+            "action": "inspect", "handoffId": handoff_id,
+        })
+        self.assertEqual(inspected["total"], 2)
+        self.assertEqual({row["path"] for row in inspected["handoffs"]}, {
+            "Workspace.Door", "Workspace.Baseplate",
+        })
+        self.assertTrue(all(row["label"] == "lighting plugin input" for row in inspected["handoffs"]))
+        self.assertTrue(all("review selected geometry" in row["metadataJson"] for row in inspected["handoffs"]))
+
+        cleared = self.call_tool("manage_plugin_handoff", {"action": "clear", "handoffId": handoff_id})
+        self.assertEqual(cleared["count"], 2)
+        self.assertEqual(self.call_tool("manage_plugin_handoff", {
+            "action": "inspect", "handoffId": handoff_id,
+        })["total"], 0)
+        door_attributes = self.call_tool("manage_attributes", {"action": "get", "paths": ["Workspace.Door"]})
+        self.assertNotIn("ArenaBridge_HandoffId", door_attributes["results"][0]["attributes"])
+        self.assertTrue(door_attributes["results"][0]["attributes"]["Locked"])
+        door_tags = self.call_tool("manage_tags", {"action": "get", "paths": ["Workspace.Door"]})
+        self.assertIn("Interactable", door_tags["results"][0]["tags"])
+        self.assertNotIn(capabilities["tag"], door_tags["results"][0]["tags"])
+
+        selection_handoff = self.call_tool("manage_plugin_handoff", {"action": "publish"})
+        self.assertEqual(selection_handoff["count"], 2)
+        self.assertTrue(selection_handoff["handoffId"])
+        cleared_by_path = self.call_tool("manage_plugin_handoff", {
+            "action": "clear", "paths": ["Workspace.Baseplate"],
+        })
+        self.assertEqual(cleared_by_path["count"], 1)
+        self.assertEqual(self.call_tool("manage_plugin_handoff", {
+            "action": "inspect", "handoffId": selection_handoff["handoffId"],
+        })["total"], 1)
+        self.call_tool("manage_plugin_handoff", {
+            "action": "clear", "handoffId": selection_handoff["handoffId"],
+        })
 
     def test_02b_workflow_canvas_tools_end_to_end(self):
         """The canvas tools are bridge-only, so they run here without a Studio peer:
@@ -6016,6 +6253,10 @@ class TestV61SecurityHardening(unittest.TestCase):
             ("playtest", {"action": "start_play"}, False),
             ("tags", {"action": "list_all"}, True),
             ("tags", {"action": "add", "paths": ["Workspace"], "tag": "T"}, False),
+            ("plugin_handoff", {"action": "capabilities"}, True),
+            ("plugin_handoff", {"action": "inspect"}, True),
+            ("plugin_handoff", {"action": "publish", "paths": ["Workspace.Baseplate"]}, False),
+            ("plugin_handoff", {"action": "clear", "handoffId": "h1"}, False),
             ("device_simulator", {"action": "status"}, True),
             ("device_simulator", {"action": "set_device", "device": "iPhone"}, False),
             ("run_luau", {"code": "return 1"}, False),
@@ -7253,6 +7494,18 @@ class TestV703ChatInDashboard(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, dict(exc.headers), exc.read().decode("utf-8", "replace")
 
+    def post_json(self, path, payload, token=None):
+        hdrs = {"Content-Type": "application/json"}
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(self.base + path, data=json.dumps(payload).encode("utf-8"),
+                                     headers=hdrs, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8", "replace")
+
     def test_the_dashboard_can_frame_the_chat_pane(self):
         """`frame-ancestors 'none'` made the pane blank while the server was fine."""
         status, headers, _ = self.headers("/chat")
@@ -7306,6 +7559,68 @@ class TestV703ChatInDashboard(unittest.TestCase):
         self.assertNotIn(".auth-gate", css, "the gate styles have nothing left to style")
         # A refusal must still be *reported*, not silently swallowed.
         self.assertIn("toast(err.message", js)
+
+    def test_canonical_board_dm_post_round_trips_through_the_chat_http_api(self):
+        status, raw = self.post_json("/api/chat-servers", {
+            "action": "dm_post", "dmId": "board", "role": "operator",
+            "sender": "Operator", "text": "HTTP board reply",
+        }, token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        posted = json.loads(raw)
+        self.assertIsNone(posted["to"])
+
+        status, _headers, raw = self.headers("/api/chat-servers?dmId=board&limit=200", token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        snapshot = json.loads(raw)
+        self.assertEqual(snapshot["activeDm"]["id"], "board")
+        self.assertTrue(any(message["body"] == "HTTP board reply" for message in snapshot["messages"]))
+        status, _headers, raw = self.headers("/api/events?once=1&kinds=chat.", token=self.OWNER)
+        self.assertEqual(status, 200)
+        events = json.loads(raw)["events"]
+        self.assertTrue(any(event["kind"] == "chat.message" and
+                            event["data"].get("id") == posted["id"] and
+                            event["data"].get("dmId") == "board" for event in events), events)
+
+    def test_channel_posts_from_the_chat_api_and_agent_bus_reach_the_sse_stream(self):
+        """The UI subscribes to `chat.*`; an older bridge only emitted
+        `channel.message`, so agent/MCP posts were delayed until the next poll."""
+        channel = self.state.bus.chat_snapshot()["activeChannel"]
+
+        status, raw = self.post_json("/api/chat-servers", {
+            "action": "channel_post", "channelId": channel["id"], "role": "operator",
+            "sender": "Operator", "text": "from the chat composer",
+        }, token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        first = json.loads(raw)
+        status, _headers, events_raw = self.headers("/api/events?once=1&kinds=chat.", token=self.OWNER)
+        self.assertEqual(status, 200)
+        events = json.loads(events_raw)["events"]
+        self.assertTrue(any(e["kind"] == "chat.message" and e["data"].get("id") == first["id"]
+                            for e in events), events)
+
+        # MCP's in-process `agent_bus` path and remote `/api/bus` must publish
+        # the same event kind, not rely on an API-only side channel.
+        status, raw = self.post_json("/api/bus", {
+            "action": "channel_post", "channelId": channel["id"], "role": "operator",
+            "sender": "Operator", "text": "from agent_bus",
+        }, token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        second = json.loads(raw)
+        self.state.direct_dispatch("bus", {"action": "channel_post", "channelId": channel["id"],
+                                            "role": "operator", "sender": "Operator",
+                                            "text": "in-process MCP"})
+        status, raw = self.post_json("/api/bus", {
+            "action": "post", "from": "Legacy bus agent", "body": "mailbox broadcast",
+        }, token=self.OWNER)
+        self.assertEqual(status, 200, raw)
+        mailbox = json.loads(raw)
+        self.assertIsNone(mailbox["to"])
+        status, _headers, events_raw = self.headers("/api/events?once=1&kinds=chat.", token=self.OWNER)
+        events = json.loads(events_raw)["events"]
+        ids = {e["data"].get("id") for e in events if e["kind"] == "chat.message"}
+        self.assertIn(second["id"], ids, events)
+        self.assertIn(mailbox["id"], ids, events)
+        self.assertGreaterEqual(len(ids), 4, events)
 
     def test_a_supplied_token_is_never_discarded(self):
         """v7.0.2 made auth opt-in, and `not bool(args.auth)` threw away a token the
@@ -8896,6 +9211,101 @@ class TestV61AssetReferences(unittest.TestCase):
         self.assertTrue(r["ok"], json.dumps(r["missingKitAssets"]) + json.dumps(r["errors"]))
         self.assertEqual(r["missingKitAssetsTotal"], 0)
 
+    def test_missing_local_license_evidence_warns_and_downgrades_rights_status(self):
+        import mcp_core
+
+        real_safe_path = mcp_core.safe_local_path
+
+        def hide_pinned_license(root, relative, **kwargs):
+            if relative == "roblox-kit/assets/licenses/kenney-LICENSE.txt":
+                raise FileNotFoundError(relative)
+            return real_safe_path(root, relative, **kwargs)
+
+        with mock.patch("mcp_core.safe_local_path", side_effect=hide_pinned_license):
+            result = execute_tool(None, "search_assets", {
+                "query": "coin", "provenance": "content-hash-match", "limit": 1,
+            })
+        evidence = next(row for row in result["sourceLicenseEvidence"]
+                        if row["sourceId"] == "kenney-art")
+        self.assertEqual(evidence["status"], "missing_or_unsafe")
+        self.assertEqual(evidence["licenseEvidence"]["status"], "missing_or_unsafe")
+        self.assertTrue(any("treat rights as unverified" in warning
+                            for warning in result["warnings"]))
+
+    def test_pinned_asset_search_to_virtual_stage_export_reuse_trace(self):
+        from rbxmx_pipeline import parse_rbxlx_place
+
+        asset_search = execute_tool(None, "search_assets", {
+            "query": "coin", "assetType": "image", "license": "CC0-1.0",
+            "provenance": "content-hash-match", "limit": 25,
+        })
+        asset = next(row for row in asset_search["results"]
+                     if row["name"] == "coin" and row["upstreamPath"] ==
+                     "icons/Game Icons Expansion/Black/1x/coin.png")
+        evidence = next(row for row in asset_search["sourceLicenseEvidence"]
+                        if row["sourceId"] == "kenney-art")
+        self.assertEqual(asset["sourceCommit"], "3694c6879e487c108f55677be7dd2ca75b07cc3b")
+        self.assertEqual(asset["license"], "CC0-1.0")
+        self.assertEqual(asset["provenance"], "content-hash-match")
+        self.assertEqual(evidence["status"], "local_license_hash_match")
+        self.assertEqual(evidence["repositoryLicenseMetadata"], "NOASSERTION")
+        self.assertIn("source evidence", " ".join(asset_search["warnings"]).casefold())
+        self.assertIn("Roblox cloud asset ID", evidence["scope"])
+
+        repo_root = Path(__file__).resolve().parent.parent
+        asset_file = repo_root / asset["path"]
+        raw_asset = asset_file.read_bytes()
+        self.assertEqual(hashlib.sha256(raw_asset).hexdigest(), asset["sha256"])
+        git_blob = hashlib.sha1(f"blob {len(raw_asset)}\0".encode("ascii") + raw_asset).hexdigest()
+        self.assertEqual(git_blob, asset["upstreamBlobSha1"])
+        for evidence_field in ("licenseEvidence", "sourceEvidence"):
+            record = evidence[evidence_field]
+            if record.get("sha256"):
+                self.assertEqual(record["status"], "local_hash_match", record)
+
+        icon_uri = asset["localStudioUri"]
+        staged_services = {
+            "Workspace": {"properties": {}, "children": []},
+            "StarterGui": {
+                "properties": {},
+                "children": [{
+                    "name": "HUD", "className": "ScreenGui", "children": [{
+                        "name": "CoinIcon", "className": "ImageLabel",
+                        "properties": {"Image": icon_uri, "BackgroundTransparency": 1},
+                    }],
+                }],
+            },
+        }
+
+        import virtual_studio
+        with tempfile.TemporaryDirectory(prefix="arena-asset-trace-") as temp:
+            with mock.patch.dict(os.environ, {"BRIDGE_STATE_DIR": temp}):
+                created = virtual_studio.create_stage("Pinned coin icon reuse", services=staged_services)
+                inspected = virtual_studio.inspect_stage(
+                    created["stageId"], service="StarterGui", include_source=True)
+                children = inspected["services"]["StarterGui"]["children"]
+                icon = next(node for node in children[0]["children"] if node["name"] == "CoinIcon")
+                self.assertEqual(icon["properties"]["Image"], icon_uri)
+
+                audit_tree = {"name": "StarterGui", "className": "StarterGui",
+                              "path": "StarterGui", "children": children}
+                audit = execute_tool(None, "audit_asset_references", {
+                    "tree": audit_tree, "scripts": [],
+                })
+                self.assertTrue(audit["ok"], json.dumps(audit))
+                self.assertEqual(audit["scanned"]["kitReferences"], 1)
+                self.assertEqual(audit["missingKitAssetsTotal"], 0)
+                self.assertEqual(audit["unresolvedKitFilesTotal"], 0)
+
+                export_path = Path(temp) / "coin-icon-trace.rbxlx"
+                exported = virtual_studio.export_stage(created["stageId"], str(export_path))
+                self.assertEqual(exported["contentHash"], created["contentHash"])
+                exported_services, _stats = parse_rbxlx_place(export_path.read_text(encoding="utf-8"))
+                exported_icon = next(
+                    node for node in exported_services["StarterGui"]["children"][0]["children"]
+                    if node["name"] == "CoinIcon")
+                self.assertEqual(exported_icon["properties"]["Image"], icon_uri)
+
 
 class TestV61RunTestezSuite(unittest.TestCase):
     """P5-M1 — `run_testez_suite`: run a local `tests/` directory inside Studio.
@@ -9759,28 +10169,36 @@ class TestV61NewSkills(unittest.TestCase):
                 self.assertIn(f"\nname: {name}\n", text, "frontmatter name != directory")
                 self.assertTrue(_skill_description(text), "empty description")
 
-    def test_the_new_skills_end_with_a_verification_section_that_states_limits(self):
-        # `## Verification` is NOT universal in this pack — 12 of the 33 pre-existing skills
-        # have one and 21 do not, and the older test at TestSkillDiscovery asserts it for three
-        # named skills only. Rewriting the other 21 is out of scope, so this pins the
-        # requirement where the handoff puts it (the new skills) and stops the skills that do
-        # carry one from silently losing it.
-        for name in self.NEW + ("roblox-cross-platform-accessibility",
-                                "roblox-multiplayer-interactions", "roblox-data-reliability"):
+    def test_every_skill_ends_with_a_verification_section_that_states_limits(self):
+        skills = _skill_files_for_count()
+        self.assertEqual(len(skills), 35)
+        limit_markers = (
+            "cannot", "does not prove", "does not establish", "does not certify",
+            "do not prove", "not proof", "not evidence", "never the game", "doesn't prove",
+        )
+        verified = 0
+        for name, path in skills:
             with self.subTest(skill=name):
-                text = self.instructions(name)
-                self.assertIn("\n## Verification", text)
-                self.assertTrue(text.rstrip().split("\n## Verification", 1)[1].strip(),
-                                "empty Verification section")
-        # A Verification section that does not admit a limit is decoration.
+                text = path.read_text(encoding="utf-8")
+                marker = "\n## Verification\n"
+                self.assertEqual(text.count(marker), 1, "expected exactly one Verification section")
+                self.assertIn(marker, text)
+                section = text.split(marker, 1)[1]
+                self.assertNotRegex(section, r"(?m)^##(?:\s|$)",
+                                    "Verification must be the final level-two section")
+                self.assertTrue(section.strip(), "empty Verification section")
+                limits = section.casefold()
+                self.assertTrue(any(phrase in limits for phrase in limit_markers),
+                                "Verification must state what its checks cannot establish")
+                verified += 1
+        self.assertEqual(verified, len(skills), "every skill must be verified or state its limits")
+
+        # The two newest skills require an explicit operator/unverified handoff as well.
         for name in self.NEW:
             with self.subTest(skill=name):
                 limits = self.instructions(name).split("\n## Verification", 1)[1].casefold()
                 for phrase in ("unverified", "operator", "cannot"):
                     self.assertIn(phrase, limits)
-        counted = sum(1 for n, path in _skill_files_for_count()
-                      if "\n## Verification" in path.read_text(encoding="utf-8"))
-        self.assertEqual(counted, 14, "a skill gained or lost its Verification section")
 
     def test_the_new_skills_are_found_by_their_topic_words(self):
         for query, expected in (("telemetry", "roblox-observability-and-telemetry"),
@@ -9853,12 +10271,18 @@ class TestV61NewSkills(unittest.TestCase):
         self.assertIn("memoryMb", text)
         self.assertIn("physicsFps", text)
         self.assertIn("`nil` means unmeasured, never zero", text)
-        # perf_audit's nulls and its bounds are real, not the skill's invention.
+        # perf_audit's nulls, bounded hierarchy, and descendant-summary coverage are
+        # implementation facts, not invented by the skill.
         self.assertIn('"triangleCount": None', bridge)
         self.assertIn('"textureMemoryEstimateMB": None', bridge)
         self.assertIn('"maxChildren": 500', bridge)
+        self.assertIn('"descendantSummary": True', bridge)
+        self.assertIn("out.totalDescendants = totalDesc", plugin)
+        self.assertIn("childrenTruncated", plugin)
         for claim in ("triangleCount: null", "textureMemoryEstimateMB: null",
-                      "depth: 20", "maxChildren: 500", "uniqueMeshCount"):
+                      "depth: 20", "maxChildren: 500", "uniqueMeshCount",
+                      "coverage.classSummaryComplete", "coverage.hierarchyComplete",
+                      "coverage.propertyMetricsComplete", 'mobileVerdict` is `unmeasured'):
             self.assertIn(claim, text)
         # The crash-loop path the skill tells operators to page on.
         server = (HERE / "server.py").read_text(encoding="utf-8")
@@ -9916,6 +10340,157 @@ class TestV61NewSkills(unittest.TestCase):
                          "the data system grew a tests/ dir — update the skill's stated gap")
         self.assertIn("ships **no `tests/` directory**", text)
 
+
+
+class TestPerformanceAuditCoverage(unittest.TestCase):
+    """perf_audit must distinguish exact class totals from bounded property inspection."""
+
+    def audit(self, tree):
+        from mcp_core import perf_audit_helper
+
+        client = mock.Mock()
+        client.submit_job.return_value = {"status": "done", "result": tree}
+        return perf_audit_helper(client, {"path": "Workspace"}), client
+
+    @staticmethod
+    def part(name, *, anchored=True, can_query=True, can_collide=True):
+        return {
+            "name": name,
+            "className": "Part",
+            "childCount": 0,
+            "properties": {
+                "Anchored": anchored,
+                "CanQuery": can_query,
+                "CanCollide": can_collide,
+            },
+        }
+
+    def test_consistent_summary_and_complete_hierarchy_have_complete_coverage(self):
+        tree = {
+            "name": "Workspace",
+            "className": "Workspace",
+            "childCount": 1,
+            "children": [{
+                "name": "Props",
+                "className": "Model",
+                "childCount": 2,
+                "children": [
+                    self.part("Anchored"),
+                    {
+                        "name": "Mesh",
+                        "className": "MeshPart",
+                        "childCount": 0,
+                        "properties": {"Anchored": False, "CanQuery": False, "CanCollide": True},
+                    },
+                ],
+            }],
+            "totalDescendants": 3,
+            "descendantClasses": {"Model": 1, "Part": 1, "MeshPart": 1},
+        }
+        result, client = self.audit(tree)
+
+        client.submit_job.assert_called_once()
+        self.assertEqual(client.submit_job.call_args.args[0], "inspect")
+        request = client.submit_job.call_args.args[1]
+        self.assertEqual(request["depth"], 20)
+        self.assertEqual(request["maxChildren"], 500)
+        self.assertTrue(request["descendantSummary"])
+        self.assertEqual(result["partCount"], 2)
+        self.assertEqual(result["uniqueMeshCount"], 1)
+        self.assertEqual(result["modelCount"], 1)
+        self.assertEqual(result["unanchoredCount"], 1)
+        self.assertEqual(result["canQueryCanCollideMisuse"], 1)
+        self.assertEqual(result["mobileVerdict"], "low")
+        self.assertTrue(result["coverage"]["complete"])
+        self.assertTrue(result["coverage"]["classSummaryComplete"])
+        self.assertTrue(result["coverage"]["hierarchyComplete"])
+        self.assertTrue(result["coverage"]["propertyMetricsComplete"])
+        self.assertEqual(result["coverage"]["totalDescendants"], 3)
+        self.assertEqual(result["coverage"]["partsInspected"], 2)
+
+        # The selected root itself is outside GetDescendants(), so include it in totals.
+        root_part = {
+            "name": "SelectedMesh",
+            "className": "MeshPart",
+            "childCount": 0,
+            "properties": {"Anchored": True, "CanQuery": True, "CanCollide": True},
+            "totalDescendants": 0,
+            "descendantClasses": {},
+        }
+        root_result, _ = self.audit(root_part)
+        self.assertEqual(root_result["partCount"], 1)
+        self.assertEqual(root_result["uniqueMeshCount"], 1)
+        self.assertTrue(root_result["coverage"]["complete"])
+
+    def test_truncated_tree_keeps_exact_class_totals_but_marks_partial_properties(self):
+        tree = {
+            "name": "Workspace",
+            "className": "Workspace",
+            "childCount": 1000,
+            "childrenTruncated": True,
+            "children": [self.part("Visible", anchored=False, can_query=False)],
+            "totalDescendants": 1000,
+            "descendantClasses": {"Part": 1000},
+        }
+        result, _ = self.audit(tree)
+        coverage = result["coverage"]
+
+        self.assertEqual(result["partCount"], 1000)
+        self.assertEqual(result["mobileVerdict"], "moderate")
+        self.assertEqual(result["unanchoredCount"], 1)
+        self.assertEqual(result["canQueryCanCollideMisuse"], 1)
+        self.assertTrue(coverage["classSummaryComplete"])
+        self.assertFalse(coverage["hierarchyComplete"])
+        self.assertFalse(coverage["propertyMetricsComplete"])
+        self.assertFalse(coverage["complete"])
+        self.assertEqual(coverage["partsInspected"], 1)
+        self.assertEqual(coverage["partsTotal"], 1000)
+        self.assertIn("child_limit", coverage["incompleteReasons"])
+        self.assertTrue(any("1 of 1000 part instances" in warning for warning in result["warnings"]))
+
+    def test_missing_or_inconsistent_summary_never_turns_a_partial_count_into_low(self):
+        missing = {
+            "name": "Workspace",
+            "className": "Workspace",
+            "childCount": 1,
+            "children": [self.part("Visible")],
+        }
+        inconsistent = {
+            **missing,
+            "totalDescendants": 3,
+            "descendantClasses": {"Part": 2},
+        }
+        for label, tree in (("missing", missing), ("inconsistent", inconsistent)):
+            with self.subTest(summary=label):
+                result, _ = self.audit(tree)
+                self.assertEqual(result["partCount"], 1)
+                self.assertEqual(result["mobileVerdict"], "unmeasured")
+                self.assertFalse(result["coverage"]["classSummaryComplete"])
+                self.assertIsNone(result["coverage"]["hierarchyComplete"])
+                self.assertIsNone(result["coverage"]["propertyMetricsComplete"])
+                self.assertEqual(result["coverage"]["countsSource"], "bounded_inspected_hierarchy")
+                self.assertTrue(any("mobileVerdict is unmeasured" in warning
+                                    for warning in result["warnings"]))
+
+    def test_depth_limited_tree_reports_hidden_descendant_and_property_gap(self):
+        tree = {"name": "Workspace", "className": "Workspace", "childCount": 1, "children": []}
+        parent = tree
+        for index in range(20):
+            child = {"name": f"Folder{index}", "className": "Folder", "childCount": 1, "children": []}
+            parent["children"] = [child]
+            parent = child
+        tree.update({"totalDescendants": 21, "descendantClasses": {"Folder": 20, "Part": 1}})
+
+        result, _ = self.audit(tree)
+        coverage = result["coverage"]
+        self.assertEqual(result["partCount"], 1)
+        self.assertEqual(result["mobileVerdict"], "low")
+        self.assertFalse(coverage["hierarchyComplete"])
+        self.assertFalse(coverage["propertyMetricsComplete"])
+        self.assertEqual(coverage["depthLimitedNodes"], 1)
+        self.assertIn("depth_limit", coverage["incompleteReasons"])
+        self.assertEqual(coverage["partsInspected"], 0)
+        self.assertEqual(coverage["partsTotal"], 1)
 
 
 class TestV61DashboardU1U3(unittest.TestCase):
@@ -10132,6 +10707,1714 @@ class TestV61DashboardU1U3(unittest.TestCase):
                                f"{issue['code']} is not the vertical-stacking artifact this "
                                "test expects, so the conversion changed shape")
 
+
+class TestAnimationAndVirtualStudio(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="arena-virtual-studio-test-")
+        self.addCleanup(self.temp_dir.cleanup)
+        env_patch = mock.patch.dict(os.environ, {"BRIDGE_STATE_DIR": self.temp_dir.name})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        import virtual_studio
+        self.vs = virtual_studio
+
+    @staticmethod
+    def workspace_tree(extra_children=None):
+        return {
+            "name": "Workspace",
+            "className": "Workspace",
+            "children": [
+                {"name": "Baseplate", "className": "Part", "properties": {
+                    "Size": [64, 2, 64], "Position": [0, -1, 0], "Anchored": True,
+                    "Color": {"__t": "Color3", "v": [0.18, 0.38, 0.28]},
+                }},
+                {"name": "SpawnLocation", "className": "SpawnLocation", "properties": {
+                    "Size": [8, 1, 8], "Position": [0, 0.5, 16], "Anchored": True,
+                }},
+                *(extra_children or []),
+            ],
+        }
+
+    def test_animation_presets_custom_tracks_and_bounded_sampling(self):
+        import animation_workbench as workbench
+
+        preset = workbench.build_animation({"preset": "idle_breathe", "previewTime": 0.4})
+        self.assertEqual(preset["preset"], "idle_breathe")
+        self.assertGreater(preset["duration"], 0)
+        self.assertIn("Motor6D.Transform", preset["moduleSource"])
+        self.assertIn("function Animation.Sample", preset["moduleSource"])
+        self.assertEqual(len(preset["sampledPose"]), 2)
+
+        custom = workbench.build_animation({
+            "preset": "custom", "name": "Wave!", "previewTime": 0.25,
+            "tracks": [{"joint": "RightShoulder", "keyframes": [
+                {"time": 0, "rotation": [0, 0, 0]},
+                {"time": 0.5, "rotation": [0, 0, 120]},
+                {"time": 1, "rotation": [0, 0, 0]},
+            ]}],
+        })
+        self.assertEqual(custom["moduleName"], "Animation_Wave")
+        self.assertEqual(custom["sampledPose"][0]["rotation"], [0.0, 0.0, 60.0])
+        self.assertIn("RightShoulder", custom["moduleSource"])
+
+        invalid = [
+            {"preset": "custom", "tracks": []},
+            {"preset": "custom", "tracks": [{"joint": "Root", "keyframes": [
+                {"time": 0}, {"time": 0},
+            ]}]},
+            {"preset": "custom", "tracks": [{"joint": "Bad\\\"Joint", "keyframes": [
+                {"time": 0}, {"time": 1},
+            ]}]},
+            {"preset": "custom", "tracks": [{"joint": "Root", "keyframes": [
+                {"time": 0}, {"time": 121},
+            ]}]},
+        ]
+        for args in invalid:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                workbench.validate_animation_args(args)
+
+    def test_animation_mcp_registration_dispatch_and_policy(self):
+        from mcp_core import (CONFIRM_GATED_TOOLS, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        self.assertIn("build_rig_animation", TOOL_MAP)
+        self.assertIn("build_rig_animation", CONFIRM_GATED_TOOLS)
+        self.assertTrue(is_tool_call_read_only("build_rig_animation", {}))
+        self.assertFalse(is_tool_call_read_only("build_rig_animation", {"installInStudio": True}))
+        self.assertTrue(validate_action_arguments("build_rig_animation", {
+            "preset": "custom", "tracks": [],
+        }))
+        result = execute_tool(None, "build_rig_animation", {
+            "preset": "wave", "name": "TestWave", "previewTime": 0.5,
+        })
+        self.assertTrue(result["ok"])
+        self.assertIn("moduleSource", result)
+        self.assertEqual(result["name"], "TestWave")
+
+    def test_virtual_studio_fork_manifest_and_hash_pinned_restore(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        baseline = self.vs.create_stage("Release baseline", services={
+            "Workspace": {"properties": {"Gravity": 196.2}, "children": [{
+                "name": "Anchor", "className": "Part", "properties": {"Anchored": True},
+            }]},
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "Main", "className": "ModuleScript", "source": "return 'source-must-not-enter-manifest'",
+            }]},
+        })
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "manifest"}))
+        self.assertFalse(is_tool_call_read_only("virtual_studio", {"action": "clone"}))
+        self.assertFalse(is_tool_call_read_only("virtual_studio", {"action": "restore"}))
+        self.assertIn("clone", TOOL_MAP["virtual_studio"]["inputSchema"]["properties"]["action"]["enum"])
+        self.assertIn("manifest", TOOL_MAP["virtual_studio"]["inputSchema"]["properties"]["action"]["enum"])
+        self.assertTrue(validate_action_arguments("virtual_studio", {
+            "action": "restore", "stageId": "candidate", "baseStageId": baseline["stageId"],
+            "expectedHash": "a" * 64, "confirmRestore": True,
+        }))
+        self.assertFalse(validate_action_arguments("virtual_studio", {
+            "action": "restore", "stageId": "candidate", "baseStageId": baseline["stageId"],
+            "expectedHash": "a" * 64, "expectedBaseHash": "b" * 64,
+            "confirmRestore": True,
+        }))
+
+        candidate = execute_tool(None, "virtual_studio", {
+            "action": "clone", "stageId": baseline["stageId"], "name": "Release candidate",
+        })
+        self.assertTrue(candidate["ok"])
+        self.assertEqual(candidate["contentHash"], baseline["contentHash"])
+        self.assertEqual(candidate["clonedFrom"]["stageId"], baseline["stageId"])
+        self.assertEqual(candidate["simulationStatus"], "not_run")
+        self.assertFalse(candidate["exported"])
+        untested_manifest = self.vs.stage_manifest(candidate["stageId"])
+        self.assertEqual(untested_manifest["preflight"]["status"], "not_run")
+        self.assertFalse(untested_manifest["preflight"]["passed"])
+
+        preflight = self.vs.simulate_stage(candidate["stageId"], luau_check=lambda source, filename: {
+            "syntaxOk": True, "undefinedGlobals": [], "checksPerformed": {"syntax": True},
+            "backend": "test-parser", "compileErrors": [],
+        })
+        self.assertEqual(preflight["simulation"]["status"], "passed")
+        exported = self.vs.export_stage(candidate["stageId"])
+        manifest = execute_tool(None, "virtual_studio", {
+            "action": "manifest", "stageId": candidate["stageId"],
+        })
+        self.assertEqual(manifest["schema"], "arena-virtual-studio-manifest/1")
+        self.assertTrue(manifest["preflight"]["passed"])
+        self.assertTrue(manifest["artifact"]["matchesCurrentContent"])
+        self.assertEqual(manifest["artifact"]["sha256"], exported["artifactSha256"])
+        self.assertNotIn("source-must-not-enter-manifest", json.dumps(manifest))
+        digest = manifest.pop("manifestSha256")
+        self.assertIs(manifest.pop("ok"), True, "the MCP response wrapper is not part of the manifest digest")
+        self.assertEqual(hashlib.sha256(self.vs._canonical_json(manifest)).hexdigest(), digest)
+        manifest["ok"] = True
+        manifest["manifestSha256"] = digest
+        inspector = MCPDispatcher(BridgeClient(read_only=True))
+        self.assertFalse(inspector._invoke_tool("virtual_studio", {
+            "action": "manifest", "stageId": candidate["stageId"],
+        })["isError"])
+
+        changed_services = copy.deepcopy(self.vs.inspect_stage(candidate["stageId"], include_source=True)["services"])
+        changed_services["Workspace"]["properties"]["Gravity"] = 140
+        changed = self.vs.update_stage(candidate["stageId"], services=changed_services)
+        self.assertEqual(changed["revision"], 2)
+        stale_manifest = self.vs.stage_manifest(candidate["stageId"])
+        self.assertEqual(stale_manifest["preflight"]["status"], "not_run")
+        self.assertFalse(stale_manifest["preflight"]["passed"])
+        self.assertFalse(stale_manifest["artifact"]["recorded"])
+
+        with self.assertRaisesRegex(ValueError, "confirmRestore"):
+            self.vs.restore_stage(candidate["stageId"], baseline["stageId"],
+                                  changed["contentHash"], baseline["contentHash"], False)
+        with self.assertRaisesRegex(ValueError, "target draft changed since review"):
+            self.vs.restore_stage(candidate["stageId"], baseline["stageId"],
+                                  "0" * 64, baseline["contentHash"], True)
+        with self.assertRaisesRegex(ValueError, "baseline draft changed since review"):
+            self.vs.restore_stage(candidate["stageId"], baseline["stageId"],
+                                  changed["contentHash"], "0" * 64, True)
+
+        restored = execute_tool(None, "virtual_studio", {
+            "action": "restore", "stageId": candidate["stageId"],
+            "baseStageId": baseline["stageId"], "expectedHash": changed["contentHash"],
+            "expectedBaseHash": baseline["contentHash"], "confirmRestore": True,
+        })
+        self.assertTrue(restored["ok"])
+        self.assertTrue(restored["changed"])
+        self.assertEqual(restored["revision"], 3)
+        self.assertEqual(restored["contentHash"], baseline["contentHash"])
+        self.assertEqual(restored["simulationStatus"], "not_run")
+        self.assertFalse(restored["exported"])
+
+    def test_virtual_studio_verifies_export_bytes_and_saved_manifests(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        stage = self.vs.create_stage("Artifact integrity", services={
+            "Workspace": {"properties": {}, "children": [{
+                "name": "Floor", "className": "Part", "properties": {"Anchored": True},
+            }]},
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "Main", "className": "ModuleScript", "source": "return 'must-not-be-saved-in-manifest'",
+            }]},
+        })
+        stage_id = stage["stageId"]
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "verify_export"}))
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "verify_manifest"}))
+        self.assertFalse(is_tool_call_read_only("virtual_studio", {"action": "save_manifest"}))
+        for action in ("verify_export", "save_manifest", "verify_manifest"):
+            self.assertIn(action, TOOL_MAP["virtual_studio"]["inputSchema"]["properties"]["action"]["enum"])
+        self.assertIn("manifestSha256", validate_action_arguments("virtual_studio", {
+            "action": "verify_manifest", "stageId": stage_id,
+        }))
+        self.assertFalse(validate_action_arguments("virtual_studio", {
+            "action": "verify_manifest", "stageId": stage_id, "manifestSha256": "a" * 64,
+        }))
+
+        missing = execute_tool(None, "virtual_studio", {"action": "verify_export", "stageId": stage_id})
+        self.assertEqual(missing["status"], "no_receipt")
+        exported = self.vs.export_stage(stage_id)
+        verified_export = execute_tool(None, "virtual_studio", {"action": "verify_export", "stageId": stage_id})
+        self.assertTrue(verified_export["verified"])
+        self.assertEqual(verified_export["actualSha256"], exported["artifactSha256"])
+        self.assertNotIn("outputFile", verified_export)
+        self.assertNotIn(exported["outputFile"], json.dumps(verified_export))
+
+        artifact_path = Path(exported["outputFile"])
+        artifact_path.write_bytes(artifact_path.read_bytes() + b"tampered")
+        mismatch = self.vs.verify_export(stage_id)
+        self.assertEqual(mismatch["status"], "mismatch")
+        self.assertFalse(mismatch["sha256Matches"])
+        self.vs.export_stage(stage_id)
+
+        saved = execute_tool(None, "virtual_studio", {"action": "save_manifest", "stageId": stage_id})
+        manifest_path = self.vs._manifest_path(stage_id)
+        self.assertTrue(saved["saved"])
+        self.assertEqual(saved["manifestFile"], manifest_path.name)
+        self.assertEqual(manifest_path.stat().st_mode & 0o777, 0o600)
+        saved_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertNotIn("ok", saved_manifest)
+        self.assertNotIn("must-not-be-saved-in-manifest", json.dumps(saved_manifest))
+        verified_manifest = execute_tool(None, "virtual_studio", {
+            "action": "verify_manifest", "stageId": stage_id,
+            "manifestSha256": saved["manifestSha256"],
+        })
+        self.assertTrue(verified_manifest["verified"])
+        self.assertEqual(verified_manifest["status"], "verified")
+        self.assertNotIn(str(manifest_path), json.dumps(verified_manifest))
+
+        inspector = MCPDispatcher(BridgeClient(read_only=True))
+        for args in ({"action": "verify_export", "stageId": stage_id}, {
+            "action": "verify_manifest", "stageId": stage_id,
+            "manifestSha256": saved["manifestSha256"],
+        }):
+            self.assertFalse(inspector._invoke_tool("virtual_studio", args)["isError"])
+
+        saved_manifest["stage"]["name"] = "changed without recomputing digest"
+        manifest_path.write_text(json.dumps(saved_manifest), encoding="utf-8")
+        invalid_manifest = self.vs.verify_saved_manifest(stage_id, saved["manifestSha256"])
+        self.assertEqual(invalid_manifest["status"], "invalid")
+        self.assertFalse(invalid_manifest["verified"])
+
+        saved_again = self.vs.save_stage_manifest(stage_id)
+        changed_services = copy.deepcopy(self.vs.inspect_stage(stage_id, include_source=True)["services"])
+        changed_services["Workspace"]["properties"]["Gravity"] = 128
+        self.vs.update_stage(stage_id, services=changed_services)
+        stale_manifest = self.vs.verify_saved_manifest(stage_id, saved_again["manifestSha256"])
+        self.assertEqual(stale_manifest["status"], "stale")
+        self.assertFalse(stale_manifest["matchesCurrentContent"])
+
+    def test_virtual_studio_script_inventory_and_local_asset_audit_are_bounded(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        stage = self.vs.create_stage("Audit draft", services={
+            "Workspace": {"properties": {}, "children": [{
+                "name": "Image", "className": "Decal", "properties": {
+                    "Texture": "rbxasset://arena_assets/missing-for-test.png",
+                },
+            }]},
+            "ServerScriptService": {"properties": {}, "children": [
+                {"name": "Main", "className": "ModuleScript", "source": "return 'inventory-source-marker'"},
+                {"name": "Main", "className": "Script", "source": "print('rbxassetid://123456')"},
+            ]},
+        })
+        stage_id = stage["stageId"]
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "script_inventory"}))
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "audit_assets"}))
+        for action in ("script_inventory", "audit_assets"):
+            self.assertIn(action, TOOL_MAP["virtual_studio"]["inputSchema"]["properties"]["action"]["enum"])
+        self.assertIn("between 0 and 5000", validate_action_arguments("virtual_studio", {
+            "action": "script_inventory", "stageId": stage_id, "cursor": True,
+        }))
+        self.assertIn("between 1 and 100", validate_action_arguments("virtual_studio", {
+            "action": "audit_assets", "stageId": stage_id, "limit": 101,
+        }))
+
+        first_page = execute_tool(None, "virtual_studio", {
+            "action": "script_inventory", "stageId": stage_id, "limit": 1,
+        })
+        self.assertEqual(first_page["summary"]["totalScripts"], 2)
+        self.assertEqual(first_page["summary"]["returned"], 1)
+        self.assertEqual(first_page["summary"]["nextCursor"], 1)
+        second_page = execute_tool(None, "virtual_studio", {
+            "action": "script_inventory", "stageId": stage_id, "cursor": 1, "limit": 1,
+        })
+        self.assertIsNone(second_page["summary"]["nextCursor"])
+        combined = first_page["scripts"] + second_page["scripts"]
+        self.assertEqual(len({row["path"] for row in combined}), 2)
+        self.assertTrue(all(row["sourceSha256"] and row["sourceBytes"] for row in combined))
+        self.assertNotIn("inventory-source-marker", json.dumps(first_page) + json.dumps(second_page))
+
+        audit = execute_tool(None, "virtual_studio", {"action": "audit_assets", "stageId": stage_id})
+        self.assertFalse(audit["ok"])
+        self.assertEqual(audit["scanned"]["instances"], 3)
+        self.assertEqual(audit["scanned"]["scripts"], 2)
+        self.assertEqual(audit["missingKitAssetsTotal"], 1)
+        self.assertEqual(audit["missingKitAssets"][0]["value"], "missing-for-test.png")
+        self.assertEqual(audit["cloudIdsTotal"], 1)
+        self.assertNotIn("kitRoot", audit)
+        self.assertNotIn("inventory-source-marker", json.dumps(audit))
+
+        inspector = MCPDispatcher(BridgeClient(read_only=True))
+        for args in ({"action": "script_inventory", "stageId": stage_id, "limit": 1},
+                     {"action": "audit_assets", "stageId": stage_id}):
+            self.assertFalse(inspector._invoke_tool("virtual_studio", args)["isError"])
+
+    def test_virtual_studio_instance_inventory_filters_and_paginates_without_values(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        stage = self.vs.create_stage("Instance inventory draft", services={
+            "Workspace": {"properties": {"Gravity": 196.2}, "children": [
+                {"name": "Beacon", "className": "Part", "tags": ["Interactable"],
+                 "properties": {"Transparency": 0.25}, "attributes": {"PrivateToken": "instance-value-marker"}},
+                {"name": "Beacon", "className": "Part", "tags": ["Decoration"],
+                 "properties": {"Transparency": 0.5}},
+            ]},
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "Main", "className": "Script", "source": "return 'instance-source-marker'",
+            }]},
+        })
+        stage_id = stage["stageId"]
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "instance_inventory"}))
+        self.assertIn("instance_inventory", TOOL_MAP["virtual_studio"]["inputSchema"]["properties"]["action"]["enum"])
+        schema_properties = TOOL_MAP["virtual_studio"]["inputSchema"]["properties"]
+        self.assertTrue({"className", "nameContains", "tag"}.issubset(schema_properties))
+        self.assertIn("between 0 and 5000", validate_action_arguments("virtual_studio", {
+            "action": "instance_inventory", "stageId": stage_id, "cursor": True,
+        }))
+        self.assertIn("valid Roblox class identifier", validate_action_arguments("virtual_studio", {
+            "action": "instance_inventory", "stageId": stage_id, "className": "Bad Class",
+        }))
+        self.assertIn("at most 100 characters", validate_action_arguments("virtual_studio", {
+            "action": "instance_inventory", "stageId": stage_id, "nameContains": "x" * 101,
+        }))
+        self.assertIn("non-empty string", validate_action_arguments("virtual_studio", {
+            "action": "instance_inventory", "stageId": stage_id, "tag": "   ",
+        }))
+
+        first = execute_tool(None, "virtual_studio", {
+            "action": "instance_inventory", "stageId": stage_id, "service": "Workspace",
+            "className": "Part", "nameContains": "bea", "cursor": 0, "limit": 1,
+        })
+        second = execute_tool(None, "virtual_studio", {
+            "action": "instance_inventory", "stageId": stage_id, "service": "Workspace",
+            "className": "Part", "nameContains": "BEA", "cursor": 1, "limit": 1,
+        })
+        self.assertEqual(first["summary"]["totalInstances"], 3)
+        self.assertEqual(first["summary"]["matches"], 2)
+        self.assertEqual(first["summary"]["nextCursor"], 1)
+        self.assertIsNone(second["summary"]["nextCursor"])
+        self.assertNotEqual(first["instances"][0]["path"], second["instances"][0]["path"])
+        self.assertTrue(first["instances"][0]["path"].endswith("Beacon[1]"))
+        self.assertTrue(second["instances"][0]["path"].endswith("Beacon[2]"))
+        tagged = execute_tool(None, "virtual_studio", {
+            "action": "instance_inventory", "stageId": stage_id, "service": "Workspace", "tag": "Interactable",
+        })
+        self.assertEqual(tagged["summary"]["matches"], 1)
+        self.assertEqual(tagged["instances"][0]["tags"], ["Interactable"])
+        self.assertTrue(first["instances"][0]["hasSource"] is False)
+        combined = json.dumps([first, second, tagged])
+        self.assertNotIn("instance-value-marker", combined)
+        self.assertNotIn("instance-source-marker", combined)
+        self.assertNotIn("Transparency", combined)
+
+        inspector = MCPDispatcher(BridgeClient(read_only=True))
+        self.assertFalse(inspector._invoke_tool("virtual_studio", {
+            "action": "instance_inventory", "stageId": stage_id, "limit": 1,
+        })["isError"])
+
+    def test_virtual_studio_dependency_audit_resolves_only_bounded_local_paths(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        source = """local core = require(script.Parent.Parent.Modules.Core)
+local shared = require(ReplicatedStorage.Shared)
+local duplicate = require(script.Parent.Parent.Modules.Dup)
+local missing = require(script.Parent.Parent.Modules.Missing)
+local data = require(script.Parent.Parent.Modules.Data)
+local external = require(123456789)
+local dynamic = require(moduleVariable)
+local waited = require(script.Parent.Parent.Modules:WaitForChild("Core"))
+"""
+        stage = self.vs.create_stage("Dependency audit draft", services={
+            "Workspace": {"properties": {}, "children": []},
+            "ReplicatedStorage": {"properties": {}, "children": [{
+                "name": "Shared", "className": "ModuleScript", "source": "return 'dependency-source-marker'",
+            }]},
+            "ServerScriptService": {"properties": {}, "children": [
+                {"name": "Code", "className": "Folder", "children": [{
+                    "name": "Runner", "className": "Script", "source": source,
+                }]},
+                {"name": "Modules", "className": "Folder", "children": [
+                    {"name": "Core", "className": "ModuleScript", "source": "return true"},
+                    {"name": "Dup", "className": "ModuleScript", "source": "return 1"},
+                    {"name": "Dup", "className": "ModuleScript", "source": "return 2"},
+                    {"name": "Data", "className": "Folder"},
+                ]},
+            ]},
+            "StarterPlayer": {"properties": {}, "children": [{
+                "name": "Later", "className": "LocalScript", "source": "return 'later-source-marker'",
+            }]},
+        })
+        stage_id = stage["stageId"]
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "dependency_audit"}))
+        self.assertIn("dependency_audit", TOOL_MAP["virtual_studio"]["inputSchema"]["properties"]["action"]["enum"])
+        self.assertIn("between 1 and 30", validate_action_arguments("virtual_studio", {
+            "action": "dependency_audit", "stageId": stage_id, "timeBudgetSeconds": 31,
+        }))
+        self.assertIn("between 1 and 200", validate_action_arguments("virtual_studio", {
+            "action": "dependency_audit", "stageId": stage_id, "scriptLimit": 201,
+        }))
+        self.assertIn("between 0 and 100000", validate_action_arguments("virtual_studio", {
+            "action": "dependency_audit", "stageId": stage_id, "cursor": True,
+        }))
+
+        first = execute_tool(None, "virtual_studio", {
+            "action": "dependency_audit", "stageId": stage_id, "cursor": 0, "limit": 3,
+        })
+        second = execute_tool(None, "virtual_studio", {
+            "action": "dependency_audit", "stageId": stage_id, "cursor": 3, "limit": 20,
+        })
+        summary = first["summary"]
+        self.assertEqual(summary["moduleScripts"], 4)
+        self.assertEqual(summary["totalRequires"], 8)
+        self.assertEqual({key: summary[key] for key in (
+            "resolved", "ambiguous", "unresolved", "not_module", "external", "dynamic",
+        )}, {"resolved": 2, "ambiguous": 1, "unresolved": 1, "not_module": 1, "external": 1, "dynamic": 2})
+        self.assertTrue(first["coverage"]["complete"])
+        self.assertEqual(first["coverage"]["scriptsFound"], 6)
+        self.assertEqual(first["summary"]["nextCursor"], 3)
+        self.assertIsNone(second["summary"]["nextCursor"])
+        references = first["references"] + second["references"]
+        self.assertTrue(all(row["line"] >= 1 and row["column"] >= 1 for row in references))
+        resolved = [row for row in references if row["status"] == "resolved"]
+        self.assertEqual({row["targetPath"] for row in resolved}, {
+            "/ServerScriptService/Modules[1]/Core[1]", "/ReplicatedStorage/Shared[1]",
+        })
+        self.assertEqual([row["externalAssetId"] for row in references if row["status"] == "external"], ["123456789"])
+        self.assertNotIn("dependency-source-marker", json.dumps([first, second]))
+        self.assertNotIn("later-source-marker", json.dumps([first, second]))
+        self.assertNotIn("local core =", json.dumps([first, second]))
+
+        bounded = execute_tool(None, "virtual_studio", {
+            "action": "dependency_audit", "stageId": stage_id, "scriptLimit": 1,
+        })
+        self.assertFalse(bounded["coverage"]["complete"])
+        self.assertEqual(bounded["coverage"]["unscannedScripts"], 5)
+        self.assertEqual(bounded["coverage"]["truncatedReason"], "script_limit")
+
+        flood_stage = self.vs.create_stage("Dependency result cap", tree={
+            "name": "Workspace", "className": "Workspace", "children": [],
+        })
+        flood_services = copy.deepcopy(self.vs.inspect_stage(flood_stage["stageId"])["services"])
+        flood_services["ServerScriptService"]["children"] = [{
+            "name": "ManyRequires", "className": "Script",
+            "source": ("require(dynamicModule)" + chr(10)) * (self.vs.MAX_DEPENDENCY_REFERENCES + 1),
+        }]
+        flood_stage = self.vs.update_stage(flood_stage["stageId"], services=flood_services)
+        capped = execute_tool(None, "virtual_studio", {
+            "action": "dependency_audit", "stageId": flood_stage["stageId"], "limit": 1,
+        })
+        self.assertEqual(capped["summary"]["totalRequires"], self.vs.MAX_DEPENDENCY_REFERENCES)
+        self.assertFalse(capped["coverage"]["complete"])
+        self.assertEqual(capped["coverage"]["truncatedReason"], "reference_limit")
+
+        inspector = MCPDispatcher(BridgeClient(read_only=True))
+        self.assertFalse(inspector._invoke_tool("virtual_studio", {
+            "action": "dependency_audit", "stageId": stage_id, "limit": 2,
+        })["isError"])
+
+    def test_virtual_studio_security_audit_runs_twenty_bounded_source_free_checks(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        source = """-- TODO review before release
+local api_key = "0123456789abcdef-secret"
+local HttpService = game:GetService("HttpService")
+local response = HttpService:GetAsync("http://example.invalid/data")
+local module = require(123456)
+loadstring("print(1)")()
+local env = getfenv()
+InsertService:LoadAsset(456)
+remote:FireServer("buy")
+remote.OnServerEvent:Connect(function(player, amount) end)
+remoteFunction.OnServerInvoke = function(player) return true end
+TeleportService:Teleport(12345, player)
+part:SetNetworkOwner(nil)
+local store = DataStoreService:GetDataStore("player-data")
+store:SetAsync(key, value)
+MarketplaceService:PromptProductPurchase(player, 123)
+MarketplaceService.ProcessReceipt = function(info) end
+while true do print("loop") end
+RunService.Heartbeat:Connect(function() end)
+task.spawn(function() print("background") end)
+"""
+        stage = self.vs.create_stage("Security audit draft", services={
+            "Workspace": {"properties": {}, "children": []},
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "ServerAudit", "className": "Script", "source": source,
+            }]},
+            "StarterPlayer": {"properties": {}, "children": [{
+                "name": "ClientAudit", "className": "LocalScript", "source": "remote:FireServer('request')",
+            }]},
+        })
+        stage_id = stage["stageId"]
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "security_audit"}))
+        self.assertIn("security_audit", TOOL_MAP["virtual_studio"]["inputSchema"]["properties"]["action"]["enum"])
+        self.assertIn("between 1 and 30", validate_action_arguments("virtual_studio", {
+            "action": "security_audit", "stageId": stage_id, "timeBudgetSeconds": 31,
+        }))
+        self.assertIn("between 0 and 100000", validate_action_arguments("virtual_studio", {
+            "action": "security_audit", "stageId": stage_id, "cursor": True,
+        }))
+
+        result = execute_tool(None, "virtual_studio", {
+            "action": "security_audit", "stageId": stage_id, "limit": 200,
+        })
+        self.assertEqual(result["summary"]["rulesRun"], 20)
+        self.assertEqual(len(result["rules"]), 20)
+        codes = {finding["code"] for finding in result["findings"]}
+        expected_codes = {
+            "DYNAMIC_CODE_EXECUTION", "NUMERIC_ASSET_REQUIRE", "DYNAMIC_ENVIRONMENT_ACCESS",
+            "HARDCODED_CREDENTIAL_ASSIGNMENT", "INSECURE_HTTP_URL", "HTTP_SERVICE_REQUEST",
+            "INSERT_SERVICE_LOAD_ASSET", "CLIENT_REMOTE_REQUEST", "SERVER_REMOTE_EVENT_HANDLER",
+            "SERVER_REMOTE_FUNCTION_HANDLER", "TELEPORT_SERVICE_CALL", "NETWORK_OWNERSHIP_OVERRIDE",
+            "DATASTORE_SERVICE_ACCESS", "DATASTORE_WRITE_WITHOUT_PCALL", "PURCHASE_PROMPT",
+            "RECEIPT_HANDLER", "UNBOUNDED_LOOP_NO_YIELD", "FRAME_EVENT_HANDLER",
+            "BACKGROUND_TASK_CREATION", "TODO_FIXME_MARKER",
+        }
+        self.assertEqual(codes, expected_codes)
+        self.assertEqual(result["status"], "blocked")
+        self.assertFalse(result["passed"])
+        self.assertTrue(all(row["sourceSha256"] and row["line"] >= 1 for row in result["findings"]))
+        self.assertNotIn("0123456789abcdef-secret", json.dumps(result))
+        self.assertNotIn("print(1)", json.dumps(result))
+        page = execute_tool(None, "virtual_studio", {
+            "action": "security_audit", "stageId": stage_id, "limit": 1,
+        })
+        self.assertEqual(page["summary"]["returned"], 1)
+        self.assertEqual(page["summary"]["nextCursor"], 1)
+        inspector = MCPDispatcher(BridgeClient(read_only=True))
+        self.assertFalse(inspector._invoke_tool("virtual_studio", {
+            "action": "security_audit", "stageId": stage_id, "limit": 1,
+        })["isError"])
+
+    def test_virtual_studio_diff_is_read_only_bounded_and_source_redacted(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        baseline = self.vs.create_stage("Baseline draft", services={
+            "Workspace": {"properties": {"Gravity": 196.2}, "children": [
+                {"name": "Twin", "className": "Part", "properties": {"Position": [0, 0, 0]}},
+                {"name": "Twin", "className": "Part", "properties": {"Value": 2}},
+                {"name": "Old", "className": "Folder"},
+            ]},
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "Main", "className": "ModuleScript", "source": "return 'source-marker-base'",
+            }]},
+        })
+        target = self.vs.create_stage("Target draft", services={
+            "Workspace": {"properties": {"Gravity": 200}, "children": [
+                {"name": "Twin", "className": "Part", "properties": {"Position": [1, 0, 0]}},
+                {"name": "Twin", "className": "Part", "properties": {"Value": 3}},
+                {"name": "New", "className": "Folder"},
+            ]},
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "Main", "className": "ModuleScript", "source": "return 'source-marker-target'",
+            }]},
+        })
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "diff"}))
+        self.assertIn("diff", TOOL_MAP["virtual_studio"]["inputSchema"]["properties"]["action"]["enum"])
+        self.assertIn("baseStageId", TOOL_MAP["virtual_studio"]["inputSchema"]["properties"])
+        self.assertIn("baseStageId", validate_action_arguments("virtual_studio", {
+            "action": "diff", "stageId": target["stageId"],
+        }))
+        self.assertIn("between 1 and 200", validate_action_arguments("virtual_studio", {
+            "action": "diff", "stageId": target["stageId"],
+            "baseStageId": baseline["stageId"], "limit": 0,
+        }))
+
+        args = {"action": "diff", "stageId": target["stageId"],
+                "baseStageId": baseline["stageId"], "limit": 1}
+        bounded = execute_tool(None, "virtual_studio", args)
+        inspector = MCPDispatcher(BridgeClient(read_only=True))
+        inspector_diff = inspector._invoke_tool("virtual_studio", args)
+        self.assertFalse(inspector_diff["isError"])
+        self.assertEqual(bounded["summary"]["returned"], 1)
+        self.assertTrue(bounded["summary"]["truncated"])
+        self.assertGreater(bounded["summary"]["totalChanges"], 1)
+        self.assertGreaterEqual(bounded["summary"]["addedInstances"], 1)
+        self.assertGreaterEqual(bounded["summary"]["removedInstances"], 1)
+
+        complete = execute_tool(None, "virtual_studio", {**args, "limit": 200})
+        self.assertFalse(complete["summary"]["truncated"])
+        self.assertEqual(complete["base"]["stageId"], baseline["stageId"])
+        self.assertEqual(complete["target"]["stageId"], target["stageId"])
+        self.assertTrue(any("externally modified on disk" in warning for warning in complete["warnings"]))
+        twin_two = next(row for row in complete["changes"] if row["path"] == "/Workspace/Twin[2]")
+        self.assertIn('properties["Value"]', twin_two["fieldsChanged"])
+        self.assertTrue(any(row["path"] == "/Workspace/Old[1]" and row["change"] == "removed"
+                            for row in complete["changes"]))
+        self.assertTrue(any(row["path"] == "/Workspace/New[1]" and row["change"] == "added"
+                            for row in complete["changes"]))
+        source_change = next(row for row in complete["changes"] if row["path"] == "/ServerScriptService/Main[1]")
+        source_field = next(field for field in source_change["fieldChanges"] if field["field"] == "source")
+        self.assertNotEqual(source_field["beforeSha256"], source_field["afterSha256"])
+        self.assertFalse(source_field["sourceContentReturned"])
+        encoded = json.dumps(complete)
+        self.assertNotIn("source-marker-base", encoded)
+        self.assertNotIn("source-marker-target", encoded)
+        self.assertNotIn("beforeValue", encoded)
+
+        with_values = execute_tool(None, "virtual_studio", {**args, "includeValues": True, "limit": 200})
+        twin_one = next(row for row in with_values["changes"] if row["path"] == "/Workspace/Twin[1]")
+        position = next(field for field in twin_one["fieldChanges"] if field["field"] == 'properties["Position"]')
+        self.assertEqual(position["beforeValue"], [0, 0, 0])
+        self.assertEqual(position["afterValue"], [1, 0, 0])
+        with_values_source = next(row for row in with_values["changes"]
+                                  if row["path"] == "/ServerScriptService/Main[1]")
+        source_field = next(field for field in with_values_source["fieldChanges"] if field["field"] == "source")
+        self.assertNotIn("beforeValue", source_field)
+        self.assertNotIn("source-marker-target", json.dumps(with_values))
+
+    def test_virtual_studio_normalizes_structured_properties_and_exports_sources(self):
+        from rbxmx_pipeline import parse_rbxlx_place
+
+        tree = self.workspace_tree([{
+            "name": "SharedLogic", "className": "ModuleScript",
+            "source": "return { ready = true }",
+            "properties": {"Archivable": True},
+        }])
+        tree["structuredProperties"] = {"Gravity": 150.0}
+        tree["children"][0]["structuredProperties"] = {"Transparency": 0.0}
+        normalized = self.vs.normalize_services(tree=tree)
+        self.assertEqual(normalized["Workspace"]["properties"]["Gravity"], 150.0)
+        self.assertTrue(normalized["Workspace"]["children"][0]["properties"]["Anchored"])
+        self.assertEqual(normalized["Workspace"]["children"][0]["properties"]["Transparency"], 0.0)
+
+        created = self.vs.create_stage("Studio draft", tree=tree)
+        stage_id = created["stageId"]
+        hidden = self.vs.inspect_stage(stage_id)
+        visible = self.vs.inspect_stage(stage_id, include_source=True)
+        nodes = visible["services"]["Workspace"]["children"]
+        script = next(node for node in nodes if node["className"] == "ModuleScript")
+        self.assertNotIn("source", next(node for node in hidden["services"]["Workspace"]["children"] if node["className"] == "ModuleScript"))
+        self.assertEqual(script["source"], "return { ready = true }")
+
+        output = self.temp_dir.name + "/exported.rbxlx"
+        exported = self.vs.export_stage(stage_id, output_file=output)
+        self.assertTrue(exported["ok"])
+        self.assertEqual(exported["artifactSha256"], hashlib.sha256(Path(output).read_bytes()).hexdigest())
+        exported_services, _ = parse_rbxlx_place(Path(output).read_text(encoding="utf-8"))
+        self.assertEqual(exported_services["Workspace"]["properties"]["Gravity"], 150.0)
+        exported_script = next(node for node in exported_services["Workspace"]["children"] if node["className"] == "ModuleScript")
+        self.assertEqual(exported_script["source"], "return { ready = true }")
+
+        png, meta = self.vs.render_stage(stage_id, width=320, height=200, quality="draft")
+        self.assertEqual(decode_png_rgba(png)[:2], (320, 200))
+        self.assertEqual((meta["internalWidth"], meta["internalHeight"]), (160, 100))
+        self.assertEqual(meta["source"], "virtual_stage")
+
+    def test_virtual_studio_preflight_update_invalidates_receipts_and_gates_publish(self):
+        services = {
+            "Workspace": {"properties": {}, "children": []},
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "Main", "className": "ModuleScript", "source": "return { ok = true }",
+            }]},
+        }
+        created = self.vs.create_stage("Revision test", services=services)
+        stage_id = created["stageId"]
+        simulated = self.vs.simulate_stage(stage_id, luau_check=lambda source, filename: {
+            "syntaxOk": True, "undefinedGlobals": [], "checksPerformed": {"syntax": True},
+            "backend": "test-parser", "compileErrors": [],
+        })
+        self.assertTrue(simulated["simulation"]["passed"])
+        expected_hash = simulated["contentHash"]
+        self.assertEqual(self.vs.publish_preflight(stage_id, expected_hash, True)["stageId"], stage_id)
+        with self.assertRaisesRegex(ValueError, "confirmPublish"):
+            self.vs.publish_preflight(stage_id, expected_hash, False)
+
+        revised = dict(services)
+        revised["ServerScriptService"] = {"properties": {}, "children": [{
+            "name": "Main", "className": "ModuleScript", "source": "return { ok = false }",
+        }]}
+        updated = self.vs.update_stage(stage_id, services=revised)
+        self.assertTrue(updated["changed"])
+        self.assertEqual(updated["revision"], 2)
+        self.assertEqual(updated["simulationStatus"], "not_run")
+        self.assertFalse(updated["exported"])
+        with self.assertRaisesRegex(ValueError, "passing virtual_studio simulation"):
+            self.vs.publish_preflight(stage_id, updated["contentHash"], True)
+
+        fresh = self.vs.simulate_stage(stage_id, luau_check=lambda source, filename: {
+            "syntaxOk": True, "undefinedGlobals": [], "checksPerformed": {"syntax": True},
+            "backend": "test-parser", "compileErrors": [],
+        })
+        self.assertTrue(fresh["simulation"]["passed"])
+        self.assertEqual(self.vs.publish_preflight(stage_id, fresh["contentHash"], True)["stageId"], stage_id)
+        with self.assertRaisesRegex(ValueError, "changed since review"):
+            self.vs.publish_preflight(stage_id, expected_hash, True)
+
+    def test_open_cloud_upload_stops_before_cloud_without_a_fresh_passing_receipt(self):
+        from mcp_core import publish_staged_place_helper
+
+        created = self.vs.create_stage("Unreviewed upload", tree=self.workspace_tree())
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch("mcp_core.open_cloud_action_helper") as cloud_upload:
+                with self.assertRaisesRegex(ValueError, "passing virtual_studio simulation"):
+                    publish_staged_place_helper({
+                        "stageId": created["stageId"],
+                        "expectedHash": created["contentHash"],
+                        "universeId": 1,
+                        "placeId": 2,
+                        "confirmPublish": True,
+                    })
+                cloud_upload.assert_not_called()
+
+    def test_open_cloud_action_rejects_a_changed_place_file_before_network(self):
+        from mcp_core import open_cloud_action_helper
+
+        place_file = Path(self.temp_dir.name) / "place.rbxlx"
+        place_file.write_bytes(b"<roblox version='4'></roblox>")
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch("urllib.request.urlopen") as cloud_upload:
+                with self.assertRaisesRegex(ValueError, "SHA-256 changed"):
+                    open_cloud_action_helper({
+                        "action": "publish_place", "universeId": 1, "placeId": 2,
+                        "placeFile": str(place_file), "expectedSha256": "0" * 64,
+                    })
+                cloud_upload.assert_not_called()
+
+    def test_staged_publish_revalidates_stage_if_it_changes_after_export(self):
+        from mcp_core import publish_staged_place_helper
+
+        created = self.vs.create_stage("Late stage update", tree=self.workspace_tree())
+        stage_id = created["stageId"]
+        self.vs.simulate_stage(stage_id)
+        original_export = self.vs.export_stage
+
+        def export_then_update(requested_stage_id, **kwargs):
+            exported = original_export(requested_stage_id, **kwargs)
+            changed_tree = self.workspace_tree([{
+                "name": "ConcurrentEdit", "className": "Part", "properties": {
+                    "Size": [2, 2, 2], "Position": [4, 2, 0], "Anchored": True,
+                },
+            }])
+            self.vs.update_stage(stage_id, tree=changed_tree)
+            return exported
+
+        args = {
+            "stageId": stage_id, "expectedHash": created["contentHash"],
+            "universeId": 1, "placeId": 2, "confirmPublish": True,
+        }
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch.object(self.vs, "export_stage", side_effect=export_then_update):
+                with mock.patch("mcp_core.open_cloud_action_helper") as cloud_upload:
+                    with self.assertRaisesRegex(ValueError, "stage content changed since review"):
+                        publish_staged_place_helper(args)
+                    cloud_upload.assert_not_called()
+
+    def test_staged_publish_refuses_artifact_tampering_after_export(self):
+        from mcp_core import publish_staged_place_helper
+
+        created = self.vs.create_stage("Tampered export", tree=self.workspace_tree())
+        self.vs.simulate_stage(created["stageId"])
+        original_export = self.vs.export_stage
+
+        def export_then_tamper(stage_id, **kwargs):
+            exported = original_export(stage_id, **kwargs)
+            Path(exported["outputFile"]).write_bytes(b"not the serialized place")
+            return exported
+
+        args = {
+            "stageId": created["stageId"], "expectedHash": created["contentHash"],
+            "universeId": 1, "placeId": 2, "confirmPublish": True,
+        }
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch.object(self.vs, "export_stage", side_effect=export_then_tamper):
+                with mock.patch("mcp_core.open_cloud_action_helper") as cloud_upload:
+                    with self.assertRaisesRegex(ValueError, "artifact changed after serialization"):
+                        publish_staged_place_helper(args)
+                    cloud_upload.assert_not_called()
+
+    def test_staged_publish_upload_uses_hashed_bytes_after_later_edits(self):
+        from mcp_core import publish_staged_place_helper
+
+        created = self.vs.create_stage("Pinned upload", tree=self.workspace_tree())
+        stage_id = created["stageId"]
+        self.vs.simulate_stage(stage_id)
+        expected_hash = created["contentHash"]
+        artifact_path_prefix = f"{stage_id}-{expected_hash}-"
+        response = mock.MagicMock()
+        response.status = 201
+        response.read.return_value = b'{"versionNumber":7}'
+        response.__enter__.return_value = response
+        requests = []
+
+        def change_stage_and_artifact_before_network(request, timeout=30):
+            requests.append(request)
+            artifact_path = next(self.vs._state_root().glob(artifact_path_prefix + "*.rbxlx"))
+            artifact_path.write_bytes(b"changed on disk after the upload bytes were captured")
+            changed_tree = self.workspace_tree([{
+                "name": "EditedDuringUpload", "className": "Part", "properties": {
+                    "Size": [3, 3, 3], "Position": [-4, 2, 0], "Anchored": True,
+                },
+            }])
+            self.vs.update_stage(stage_id, tree=changed_tree)
+            return response
+
+        args = {
+            "stageId": stage_id, "expectedHash": expected_hash,
+            "universeId": 1, "placeId": 2, "confirmPublish": True,
+        }
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "synthetic-test-key"}):
+            with mock.patch("urllib.request.urlopen", side_effect=change_stage_and_artifact_before_network):
+                published = publish_staged_place_helper(args)
+
+        self.assertTrue(published["ok"])
+        self.assertEqual(published["contentHash"], expected_hash)
+        self.assertNotEqual(self.vs.inspect_stage(stage_id)["contentHash"], expected_hash)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(hashlib.sha256(requests[0].data).hexdigest(), published["artifact"]["sha256"])
+        self.assertEqual(published["artifact"]["bytes"], len(requests[0].data))
+
+    def test_tree_update_replaces_workspace_and_preserves_other_services(self):
+        services = {
+            "Workspace": self.workspace_tree(),
+            "ServerScriptService": {"properties": {}, "children": [{
+                "name": "KeepMe", "className": "ModuleScript", "source": "return true",
+            }]},
+        }
+        created = self.vs.create_stage("Workspace-only update", services=services)
+        revised_tree = {
+            "name": "Workspace", "className": "Workspace", "children": [{
+                "name": "UpdatedPart", "className": "Part", "properties": {"Anchored": True},
+            }],
+        }
+        updated = self.vs.update_stage(created["stageId"], tree=revised_tree)
+        self.assertTrue(updated["changed"])
+        inspected = self.vs.inspect_stage(created["stageId"], include_source=True)
+        self.assertIn("KeepMe", [node["name"] for node in inspected["services"]["ServerScriptService"]["children"]])
+        workspace_names = [node["name"] for node in inspected["services"]["Workspace"]["children"]]
+        self.assertIn("UpdatedPart", workspace_names)
+        self.assertNotIn("Baseplate", workspace_names)
+
+    def test_virtual_studio_external_content_change_invalidates_persisted_receipts(self):
+        import json
+
+        created = self.vs.create_stage("Tamper check", tree=self.workspace_tree())
+        stage_id = created["stageId"]
+        simulated = self.vs.simulate_stage(stage_id)
+        self.assertTrue(simulated["simulation"]["passed"])
+        self.vs.export_stage(stage_id)
+        path = self.vs._stage_path(stage_id)
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        stored["services"]["Workspace"]["children"].append({
+            "name": "Extra", "className": "Folder", "children": [],
+        })
+        path.write_text(json.dumps(stored), encoding="utf-8")
+        inspected = self.vs.inspect_stage(stage_id)
+        self.assertNotEqual(inspected["contentHash"], simulated["contentHash"])
+        self.assertEqual(inspected["simulationStatus"], "not_run")
+        self.assertFalse(inspected["exported"])
+
+    def test_virtual_studio_mcp_and_dashboard_surfaces_are_registered(self):
+        from mcp_core import (CONFIRM_GATED_TOOLS, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        self.assertTrue({"build_rig_animation", "virtual_studio", "publish_staged_place"}.issubset(TOOL_MAP))
+        self.assertIn("publish_staged_place", CONFIRM_GATED_TOOLS)
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "render"}))
+        self.assertTrue(is_tool_call_read_only("virtual_studio", {"action": "list"}))
+        self.assertFalse(is_tool_call_read_only("virtual_studio", {"action": "update"}))
+        self.assertTrue(validate_action_arguments("virtual_studio", {
+            "action": "create", "name": "array tree", "tree": [],
+        }) == "")
+        self.assertTrue(validate_action_arguments("publish_staged_place", {
+            "stageId": "draft_123", "expectedHash": "a" * 64, "universeId": 1,
+            "placeId": 2, "confirmPublish": False,
+        }))
+
+        created = execute_tool(None, "virtual_studio", {
+            "action": "create", "name": "MCP dispatch", "tree": self.workspace_tree(),
+        })
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["stageId"], self.vs.list_stages()["stages"][0]["stageId"])
+        from server import STATIC_DIR
+        self.assertIn("tab-virtual", (STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+        script = (STATIC_DIR / "dashboard.js").read_text(encoding="utf-8")
+        self.assertIn("function buildAnimationClip", script)
+        self.assertIn("function publishVirtualStage", script)
+        self.assertIn("service: 'Workspace', includeSource: true", script)
+        self.assertIn("ACTIVE_VIRTUAL_EDITOR_STAGE === stageId", script)
+        self.assertIn("ACTIVE_VIRTUAL_EDITOR_HASH === selectedStage.contentHash", script)
+        self.assertIn("id=\"vs-base-stage\"", (STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+        index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        self.assertIn('data-act="diffVirtualStages"', index_html)
+        self.assertIn('data-act="cloneVirtualStage"', index_html)
+        self.assertIn('data-act="restoreVirtualStage"', index_html)
+        self.assertIn('data-act="manifestVirtualStage"', index_html)
+        self.assertIn('data-act="verifyExportVirtualStage"', index_html)
+        self.assertIn('data-act="inventoryVirtualScripts"', index_html)
+        self.assertIn('data-act="auditVirtualAssets"', index_html)
+        self.assertIn('data-act="auditVirtualSecurity"', index_html)
+        self.assertIn('data-act="saveManifestVirtualStage"', index_html)
+        self.assertIn('data-act="verifyManifestVirtualStage"', index_html)
+        self.assertIn("async function diffVirtualStages()", script)
+        self.assertIn("action: 'diff', baseStageId, stageId", script)
+        self.assertIn("expectedBaseHash: reviewed.baseHash", script)
+        self.assertIn("Compare these exact drafts first", script)
+        self.assertIn("rememberToolConfirmation(sel, parsed, res)", script)
+
+
+class TestLuauModuleGraphAudit(unittest.TestCase):
+    def test_local_module_graph_redacts_source_resolves_paths_and_reports_cycles(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+
+        with tempfile.TemporaryDirectory(prefix="arena-luau-graph-") as temp_dir:
+            root = Path(temp_dir) / "project"
+            root.mkdir()
+            sources = {
+                "Main.server.lua": """-- graph-source-secret
+local core = require(script.Parent:WaitForChild("Core"))
+local missing = require(script.Parent.DoesNotExist)
+local twin = require(script.Parent.Twin)
+local external = require(123456)
+local dynamic = require(moduleName)
+local folder = require(script.Parent.EmptyFolder)
+""",
+                "Core.lua": "local util = require(script.Parent.Util)\nreturn util",
+                "Util.lua": "return true",
+                "A.lua": "return require(script.Parent.B)",
+                "B.lua": "return require(script.Parent.A)",
+                "Twin.lua": "return 1",
+                "Twin.luau": "return 2",
+                "Nested/init.lua": "return require(script.Parent.Util)",
+                "EmptyFolder/Child.lua": "return true",
+            }
+            for relative, source in sources.items():
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(source, encoding="utf-8")
+
+            self.assertIn("audit_luau_module_graph", TOOL_MAP)
+            self.assertTrue(is_tool_call_read_only("audit_luau_module_graph", {}))
+            schema = TOOL_MAP["audit_luau_module_graph"]["inputSchema"]
+            self.assertIn("localDir", schema["required"])
+            self.assertIn("between 1 and 1000", validate_action_arguments(
+                "audit_luau_module_graph", {"localDir": str(root), "maxFiles": 1001}))
+            self.assertIn("between 1 and 30", validate_action_arguments(
+                "audit_luau_module_graph", {"localDir": str(root), "timeBudgetSeconds": 31}))
+            self.assertIn("finite number", validate_action_arguments(
+                "audit_luau_module_graph", {"localDir": str(root), "timeBudgetSeconds": 10 ** 1000}))
+            self.assertIn("between 0 and 100000", validate_action_arguments(
+                "audit_luau_module_graph", {"localDir": str(root), "cursor": True}))
+
+            first = execute_tool(None, "audit_luau_module_graph", {
+                "localDir": str(root), "cursor": 0, "limit": 3,
+            })
+            second = execute_tool(None, "audit_luau_module_graph", {
+                "localDir": str(root), "cursor": 3, "limit": 50,
+            })
+            self.assertTrue(first["coverage"]["complete"])
+            self.assertEqual(first["coverage"]["filesScanned"], 9)
+            self.assertEqual(first["coverage"]["moduleScripts"], 8)
+            self.assertEqual(first["summary"]["totalRequires"], 10)
+            self.assertEqual({key: first["summary"][key] for key in (
+                "resolved", "ambiguous", "unresolved", "not_module", "external", "dynamic",
+            )}, {"resolved": 5, "ambiguous": 1, "unresolved": 1,
+                "not_module": 1, "external": 1, "dynamic": 1})
+            self.assertEqual(first["summary"]["moduleCycles"], 1)
+            self.assertEqual(first["summary"]["nextCursor"], 3)
+            self.assertIsNone(second["summary"]["nextCursor"])
+            references = first["dependencies"] + second["dependencies"]
+            self.assertEqual(len(references), 10)
+            self.assertTrue(all(row["line"] >= 1 and row["column"] >= 1 for row in references))
+            resolved_paths = {row["targetPath"] for row in references if row["status"] == "resolved"}
+            self.assertEqual(resolved_paths, {"Core.lua", "Util.lua", "A.lua", "B.lua"})
+            self.assertTrue(any(row["callerPath"] == "Nested/init.lua" and row["status"] == "resolved"
+                                for row in references))
+            self.assertEqual(first["cycles"][0]["members"], ["A.lua", "B.lua"])
+            serialized = json.dumps([first, second])
+            self.assertNotIn("graph-source-secret", serialized)
+            self.assertNotIn("return require", serialized)
+            self.assertNotIn(str(root), serialized)
+
+            inspector = MCPDispatcher(BridgeClient(read_only=True))
+            self.assertFalse(inspector._invoke_tool("audit_luau_module_graph", {
+                "localDir": str(root), "limit": 2,
+            })["isError"])
+
+    def test_local_module_graph_skips_symlinks_and_refuses_file_as_root(self):
+        from mcp_core import execute_tool, validate_action_arguments
+
+        with tempfile.TemporaryDirectory(prefix="arena-luau-graph-safe-") as temp_dir:
+            parent = Path(temp_dir)
+            root = parent / "project"
+            root.mkdir()
+            outside = parent / "outside.lua"
+            outside.write_text("return 'must-not-be-read'", encoding="utf-8")
+            try:
+                (root / "linked.lua").symlink_to(outside)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink test unavailable: {exc}")
+
+            error = validate_action_arguments("audit_luau_module_graph", {
+                "localDir": str(outside),
+            })
+            self.assertIn("existing directory", error)
+            result = execute_tool(None, "audit_luau_module_graph", {"localDir": str(root)})
+            self.assertEqual(result["coverage"]["skippedSymlinks"], 1)
+            self.assertFalse(result["coverage"]["complete"])
+            self.assertNotIn("must-not-be-read", json.dumps(result))
+            self.assertNotIn(str(parent), json.dumps(result))
+
+    def test_local_module_graph_enforces_file_and_reference_caps(self):
+        from mcp_core import execute_tool
+        import luau_dependency_auditor
+
+        with tempfile.TemporaryDirectory(prefix="arena-luau-graph-bounds-") as temp_dir:
+            root = Path(temp_dir)
+            files_dir = root / "files"
+            files_dir.mkdir()
+            (files_dir / "A.lua").write_text("return true", encoding="utf-8")
+            (files_dir / "B.lua").write_text("return true", encoding="utf-8")
+            file_capped = execute_tool(None, "audit_luau_module_graph", {
+                "localDir": str(files_dir), "maxFiles": 1,
+            })
+            self.assertFalse(file_capped["coverage"]["complete"])
+            self.assertEqual(file_capped["coverage"]["truncatedReason"], "file_limit")
+            self.assertEqual(file_capped["coverage"]["filesSelected"], 1)
+
+            entry_limited_dir = root / "entry-limited"
+            entry_limited_dir.mkdir()
+            (entry_limited_dir / "A.lua").write_text("return true", encoding="utf-8")
+            (entry_limited_dir / "B.lua").write_text("return false", encoding="utf-8")
+            with mock.patch.object(luau_dependency_auditor, "MAX_DISCOVERY_ENTRIES", 1):
+                entry_limited = execute_tool(None, "audit_luau_module_graph", {
+                    "localDir": str(entry_limited_dir),
+                })
+            self.assertFalse(entry_limited["coverage"]["complete"])
+            self.assertEqual(entry_limited["coverage"]["directoryEntriesVisited"], 1)
+            self.assertEqual(entry_limited["coverage"]["truncatedReason"], "entry_limit")
+
+            directory_limited_root = root / "directory-limited"
+            (directory_limited_root / "Nested").mkdir(parents=True)
+            (directory_limited_root / "Nested" / "Child.lua").write_text("return true", encoding="utf-8")
+            with mock.patch.object(luau_dependency_auditor, "MAX_DISCOVERY_DIRECTORIES", 1):
+                directory_limited = execute_tool(None, "audit_luau_module_graph", {
+                    "localDir": str(directory_limited_root),
+                })
+            self.assertFalse(directory_limited["coverage"]["complete"])
+            self.assertEqual(directory_limited["coverage"]["truncatedReason"], "directory_limit")
+
+            oversize_dir = root / "oversize"
+            oversize_dir.mkdir()
+            (oversize_dir / "TooLarge.lua").write_bytes(
+                b"-" * (luau_dependency_auditor.MAX_SINGLE_SOURCE_BYTES + 1))
+            oversize = execute_tool(None, "audit_luau_module_graph", {
+                "localDir": str(oversize_dir),
+            })
+            self.assertFalse(oversize["coverage"]["complete"])
+            self.assertEqual(oversize["coverage"]["oversizeFiles"], 1)
+            self.assertEqual(oversize["coverage"]["truncatedReason"], "file_size_limit")
+
+            source_budget_dir = root / "source-budget"
+            source_budget_dir.mkdir()
+            (source_budget_dir / "A.lua").write_bytes(b"a" * 20)
+            (source_budget_dir / "B.lua").write_bytes(b"b" * 20)
+            with mock.patch.object(luau_dependency_auditor, "MAX_SOURCE_BYTES", 30):
+                source_limited = execute_tool(None, "audit_luau_module_graph", {
+                    "localDir": str(source_budget_dir),
+                })
+            self.assertFalse(source_limited["coverage"]["complete"])
+            self.assertEqual(source_limited["coverage"]["sourceBytes"], 20)
+            self.assertEqual(source_limited["coverage"]["truncatedReason"], "source_byte_budget")
+
+            flood_dir = root / "flood"
+            flood_dir.mkdir()
+            (flood_dir / "ManyRequires.lua").write_text(
+                ("require(moduleName)" + chr(10)) * (luau_dependency_auditor.MAX_DEPENDENCY_REFERENCES + 1),
+                encoding="utf-8",
+            )
+            flood = execute_tool(None, "audit_luau_module_graph", {
+                "localDir": str(flood_dir), "limit": 1,
+            })
+            self.assertEqual(flood["summary"]["totalRequires"],
+                             luau_dependency_auditor.MAX_DEPENDENCY_REFERENCES)
+            self.assertEqual(flood["coverage"]["truncatedReason"], "reference_limit")
+            self.assertFalse(flood["coverage"]["complete"])
+
+
+class TestLuauApiCompatibilityAudit(unittest.TestCase):
+    def test_curated_api_migrations_ignore_comments_and_strings_and_redact_source(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only)
+
+        with tempfile.TemporaryDirectory(prefix="arena-luau-api-") as temp_dir:
+            root = Path(temp_dir) / "project"
+            root.mkdir()
+            source = """-- wait(1) and workspace:FindPartOnRay(ray)
+local quoted = "tick() BodyVelocity"
+task.wait(1); task.spawn(function() end); task.delay(1, function() end)
+local oldWait = wait(0.1)
+spawn(run)
+local startedAt = tick()
+model:SetPrimaryPartCFrame(CFrame.new())
+local cframe = model:GetPrimaryPartCFrame()
+local hit = workspace:FindPartOnRay(ray)
+local parts = workspace:FindPartsInRegion3(region)
+params.FilterType = Enum.RaycastFilterType.Blacklist
+local mover = Instance.new("BodyVelocity")
+"""
+            (root / "Legacy.server.lua").write_text(source, encoding="utf-8")
+
+            self.assertIn("audit_luau_api_compatibility", TOOL_MAP)
+            self.assertTrue(is_tool_call_read_only("audit_luau_api_compatibility", {}))
+            self.assertIn("localDir", TOOL_MAP["audit_luau_api_compatibility"]["inputSchema"]["required"])
+            result = execute_tool(None, "audit_luau_api_compatibility", {"localDir": str(root)})
+            self.assertTrue(result["coverage"]["complete"])
+            self.assertEqual(result["summary"]["totalFindings"], 9)
+            self.assertEqual({finding["ruleId"] for finding in result["findings"]}, {
+                "RBXAPI001", "RBXAPI002", "RBXAPI004", "RBXAPI005", "RBXAPI006",
+                "RBXAPI007", "RBXAPI008", "RBXAPI009", "RBXAPI011",
+            })
+            self.assertFalse(any(finding["api"] in ("task.wait()", "task.spawn()", "task.delay()")
+                                 for finding in result["findings"]))
+            self.assertEqual({finding["path"] for finding in result["findings"]}, {"Legacy.server.lua"})
+            serialized = json.dumps(result)
+            self.assertNotIn("local oldWait", serialized)
+            self.assertNotIn(str(root), serialized)
+            inspector = MCPDispatcher(BridgeClient(read_only=True))
+            self.assertFalse(inspector._invoke_tool("audit_luau_api_compatibility", {
+                "localDir": str(root), "limit": 5,
+            })["isError"])
+
+    def test_pagination_and_input_bounds(self):
+        from mcp_core import execute_tool, validate_action_arguments
+
+        with tempfile.TemporaryDirectory(prefix="arena-luau-api-pages-") as temp_dir:
+            root = Path(temp_dir)
+            (root / "Calls.luau").write_text("wait()\nspawn(run)\ntick()\n", encoding="utf-8")
+            first = execute_tool(None, "audit_luau_api_compatibility", {
+                "localDir": str(root), "limit": 2,
+            })
+            second = execute_tool(None, "audit_luau_api_compatibility", {
+                "localDir": str(root), "cursor": 2, "limit": 2,
+            })
+            self.assertEqual(first["summary"]["totalFindings"], 3)
+            self.assertEqual(first["summary"]["nextCursor"], 2)
+            self.assertIsNone(second["summary"]["nextCursor"])
+            self.assertEqual(len(first["findings"] + second["findings"]), 3)
+            self.assertIn("between 1 and 1000", validate_action_arguments(
+                "audit_luau_api_compatibility", {"localDir": str(root), "maxFiles": 1001}))
+            self.assertIn("between 0 and 100000", validate_action_arguments(
+                "audit_luau_api_compatibility", {"localDir": str(root), "cursor": True}))
+            self.assertIn("between 1 and 200", validate_action_arguments(
+                "audit_luau_api_compatibility", {"localDir": str(root), "limit": 201}))
+            self.assertIn("finite number", validate_action_arguments(
+                "audit_luau_api_compatibility", {"localDir": str(root), "timeBudgetSeconds": 10 ** 1000}))
+
+    def test_local_api_audit_enforces_file_byte_finding_and_symlink_bounds(self):
+        from mcp_core import execute_tool
+        import luau_api_auditor
+
+        with tempfile.TemporaryDirectory(prefix="arena-luau-api-bounds-") as temp_dir:
+            parent = Path(temp_dir)
+            file_root = parent / "files"
+            file_root.mkdir()
+            (file_root / "A.lua").write_text("wait()", encoding="utf-8")
+            (file_root / "B.lua").write_text("spawn(run)", encoding="utf-8")
+            file_limited = execute_tool(None, "audit_luau_api_compatibility", {
+                "localDir": str(file_root), "maxFiles": 1,
+            })
+            self.assertFalse(file_limited["coverage"]["complete"])
+            self.assertEqual(file_limited["coverage"]["truncatedReason"], "file_limit")
+
+            oversize_root = parent / "oversize"
+            oversize_root.mkdir()
+            (oversize_root / "TooLarge.lua").write_bytes(
+                b"x" * (luau_api_auditor.MAX_SINGLE_SOURCE_BYTES + 1))
+            oversize = execute_tool(None, "audit_luau_api_compatibility", {
+                "localDir": str(oversize_root),
+            })
+            self.assertEqual(oversize["coverage"]["oversizeFiles"], 1)
+            self.assertEqual(oversize["coverage"]["truncatedReason"], "file_size_limit")
+
+            source_root = parent / "source-cap"
+            source_root.mkdir()
+            (source_root / "A.lua").write_bytes(b"a" * 20)
+            (source_root / "B.lua").write_bytes(b"b" * 20)
+            with mock.patch.object(luau_api_auditor, "MAX_SOURCE_BYTES", 30):
+                source_limited = execute_tool(None, "audit_luau_api_compatibility", {
+                    "localDir": str(source_root),
+                })
+            self.assertEqual(source_limited["coverage"]["sourceBytes"], 20)
+            self.assertEqual(source_limited["coverage"]["truncatedReason"], "source_byte_budget")
+
+            flood_root = parent / "findings"
+            flood_root.mkdir()
+            (flood_root / "Calls.lua").write_text("wait()\nspawn(run)\ntick()\n", encoding="utf-8")
+            with mock.patch.object(luau_api_auditor, "MAX_FINDINGS", 2):
+                finding_limited = execute_tool(None, "audit_luau_api_compatibility", {
+                    "localDir": str(flood_root),
+                })
+            self.assertEqual(finding_limited["summary"]["totalFindings"], 2)
+            self.assertEqual(finding_limited["coverage"]["truncatedReason"], "finding_limit")
+
+            symlink_root = parent / "symlink"
+            symlink_root.mkdir()
+            outside = parent / "outside.lua"
+            outside.write_text("wait()", encoding="utf-8")
+            try:
+                (symlink_root / "linked.lua").symlink_to(outside)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink test unavailable: {exc}")
+            symlink_result = execute_tool(None, "audit_luau_api_compatibility", {
+                "localDir": str(symlink_root),
+            })
+            self.assertEqual(symlink_result["coverage"]["skippedSymlinks"], 1)
+            self.assertFalse(symlink_result["coverage"]["complete"])
+            self.assertEqual(symlink_result["summary"]["totalFindings"], 0)
+
+
+class TestWavQualityAudit(unittest.TestCase):
+    @staticmethod
+    def _write_pcm_wav(path, samples, sample_rate=1000):
+        import struct
+        import wave
+
+        with wave.open(str(path), "wb") as output:
+            output.setnchannels(1)
+            output.setsampwidth(2)
+            output.setframerate(sample_rate)
+            output.writeframes(struct.pack("<" + "h" * len(samples), *samples))
+
+    def test_pcm_metrics_flag_quality_issues_without_returning_audio(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only)
+
+        with tempfile.TemporaryDirectory(prefix="arena-wav-quality-") as temp_dir:
+            root = Path(temp_dir)
+            samples = [0] * 30 + [32767, -32768] * 20 + [0] * 30
+            self._write_pcm_wav(root / "clip.wav", samples)
+            self.assertIn("audit_wav_quality", TOOL_MAP)
+            self.assertTrue(is_tool_call_read_only("audit_wav_quality", {}))
+            result = execute_tool(None, "audit_wav_quality", {
+                "localDir": str(root), "maxEdgeSilenceMs": 20,
+            })
+            self.assertTrue(result["coverage"]["complete"])
+            self.assertEqual(result["summary"]["totalFiles"], 1)
+            record = result["files"][0]
+            self.assertEqual(record["path"], "clip.wav")
+            self.assertEqual(record["metrics"]["peakDbFS"], 0.0)
+            self.assertEqual(record["metrics"]["leadingSilenceMs"], 30.0)
+            self.assertEqual(record["metrics"]["trailingSilenceMs"], 30.0)
+            self.assertEqual({finding["code"] for finding in record["findings"]}, {
+                "DIGITAL_CLIPPING", "EDGE_SILENCE",
+            })
+            serialized = json.dumps(result)
+            self.assertNotIn(str(root), serialized)
+            self.assertNotIn("32767", serialized)
+            inspector = MCPDispatcher(BridgeClient(read_only=True))
+            self.assertFalse(inspector._invoke_tool("audit_wav_quality", {
+                "localDir": str(root), "limit": 1,
+            })["isError"])
+
+    def test_audio_file_pagination_and_threshold_validation(self):
+        from mcp_core import execute_tool, validate_action_arguments
+
+        with tempfile.TemporaryDirectory(prefix="arena-wav-pages-") as temp_dir:
+            root = Path(temp_dir)
+            self._write_pcm_wav(root / "A.wav", [0, 1000, 0])
+            self._write_pcm_wav(root / "B.wav", [0, 2000, 0])
+            first = execute_tool(None, "audit_wav_quality", {
+                "localDir": str(root), "limit": 1,
+            })
+            second = execute_tool(None, "audit_wav_quality", {
+                "localDir": str(root), "cursor": 1, "limit": 1,
+            })
+            self.assertEqual(first["summary"]["totalFiles"], 2)
+            self.assertEqual(first["summary"]["nextCursor"], 1)
+            self.assertIsNone(second["summary"]["nextCursor"])
+            self.assertEqual([row["path"] for row in first["files"] + second["files"]], ["A.wav", "B.wav"])
+            self.assertIn("between -100 and -10", validate_action_arguments(
+                "audit_wav_quality", {"localDir": str(root), "silenceThresholdDbFS": -101}))
+            self.assertIn("between 0 and 1", validate_action_arguments(
+                "audit_wav_quality", {"localDir": str(root), "maxDcOffset": 10 ** 1000}))
+            self.assertIn("between 1 and 500", validate_action_arguments(
+                "audit_wav_quality", {"localDir": str(root), "maxFiles": 501}))
+
+    def test_audio_audit_enforces_file_sample_and_symlink_bounds(self):
+        from mcp_core import execute_tool
+        import audio_quality_auditor
+
+        with tempfile.TemporaryDirectory(prefix="arena-wav-bounds-") as temp_dir:
+            parent = Path(temp_dir)
+            file_root = parent / "file-cap"
+            file_root.mkdir()
+            self._write_pcm_wav(file_root / "A.wav", [0, 1000, 0])
+            self._write_pcm_wav(file_root / "B.wav", [0, 2000, 0])
+            file_limited = execute_tool(None, "audit_wav_quality", {
+                "localDir": str(file_root), "maxFiles": 1,
+            })
+            self.assertFalse(file_limited["coverage"]["complete"])
+            self.assertEqual(file_limited["coverage"]["truncatedReason"], "file_limit")
+
+            oversize_root = parent / "oversize"
+            oversize_root.mkdir()
+            self._write_pcm_wav(oversize_root / "Large.wav", [0] * 50)
+            with mock.patch.object(audio_quality_auditor, "MAX_FILE_BYTES", 10):
+                oversize = execute_tool(None, "audit_wav_quality", {"localDir": str(oversize_root)})
+            self.assertEqual(oversize["coverage"]["oversizeFiles"], 1)
+            self.assertEqual(oversize["coverage"]["truncatedReason"], "file_size_limit")
+
+            sample_root = parent / "sample-cap"
+            sample_root.mkdir()
+            self._write_pcm_wav(sample_root / "Many.wav", [0, 1000] * 30)
+            with mock.patch.object(audio_quality_auditor, "MAX_SAMPLES", 10):
+                sample_limited = execute_tool(None, "audit_wav_quality", {"localDir": str(sample_root)})
+            self.assertEqual(sample_limited["files"][0]["status"], "partial")
+            self.assertEqual(sample_limited["coverage"]["truncatedReason"], "sample_limit")
+
+            symlink_root = parent / "symlink"
+            symlink_root.mkdir()
+            outside = parent / "outside.wav"
+            self._write_pcm_wav(outside, [0, 1000, 0])
+            try:
+                (symlink_root / "linked.wav").symlink_to(outside)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink test unavailable: {exc}")
+            symlink_result = execute_tool(None, "audit_wav_quality", {"localDir": str(symlink_root)})
+            self.assertEqual(symlink_result["coverage"]["skippedSymlinks"], 1)
+            self.assertFalse(symlink_result["coverage"]["complete"])
+            self.assertEqual(symlink_result["summary"]["totalFiles"], 0)
+
+
+class TestPngAssetAudit(unittest.TestCase):
+    @staticmethod
+    def _png_bytes(width=2, height=2, bit_depth=8, color_type=6, interlace=0,
+                   filters=None, palette=None, transparency=None, split_idat=False):
+        import struct
+        import zlib
+
+        channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+        row_bytes = (width * channels * bit_depth + 7) // 8
+        filters = filters or [0] * height
+        raw = b"".join(bytes([filters[row]]) + bytes(row_bytes) for row in range(height))
+
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data +
+                    struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+        header = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, interlace)
+        body = chunk(b"IHDR", header)
+        if palette is not None:
+            body += chunk(b"PLTE", palette)
+        if transparency is not None:
+            body += chunk(b"tRNS", transparency)
+        compressed = zlib.compress(raw)
+        if split_idat and len(compressed) > 1:
+            midpoint = len(compressed) // 2
+            body += chunk(b"IDAT", compressed[:midpoint]) + chunk(b"IDAT", compressed[midpoint:])
+        else:
+            body += chunk(b"IDAT", compressed)
+        return b"\x89PNG\r\n\x1a\n" + body + chunk(b"IEND", b"")
+
+    def test_png_structure_metadata_thresholds_redaction_and_readonly_policy(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only)
+
+        with tempfile.TemporaryDirectory(prefix="arena-png-audit-") as temp_dir:
+            root = Path(temp_dir)
+            (root / "rgba.png").write_bytes(self._png_bytes(filters=[0, 4], split_idat=True))
+            self.assertIn("audit_png_assets", TOOL_MAP)
+            self.assertTrue(is_tool_call_read_only("audit_png_assets", {}))
+            result = execute_tool(None, "audit_png_assets", {
+                "localDir": str(root), "maxDimension": 1, "maxPixels": 3,
+            })
+            self.assertTrue(result["coverage"]["complete"])
+            self.assertEqual(result["coverage"]["filesAnalyzed"], 1)
+            metrics = result["files"][0]["metrics"]
+            self.assertEqual((metrics["width"], metrics["height"], metrics["pixelCount"]), (2, 2, 4))
+            self.assertEqual(metrics["colorType"], "truecolor_alpha")
+            self.assertTrue(metrics["hasTransparency"])
+            self.assertEqual(metrics["scanlineFilterTypes"], [0, 4])
+            self.assertEqual(result["files"][0]["findings"][0]["code"], "DIMENSION_REVIEW")
+            serialized = json.dumps(result)
+            self.assertNotIn(str(root), serialized)
+            self.assertNotIn(self._png_bytes().hex(), serialized)
+            inspector = MCPDispatcher(BridgeClient(read_only=True))
+            self.assertFalse(inspector._invoke_tool("audit_png_assets", {
+                "localDir": str(root), "limit": 1,
+            })["isError"])
+
+    def test_png_pagination_and_corrupt_crc_are_reported_without_source_bytes(self):
+        from mcp_core import execute_tool
+
+        with tempfile.TemporaryDirectory(prefix="arena-png-pages-") as temp_dir:
+            root = Path(temp_dir)
+            (root / "A.png").write_bytes(self._png_bytes())
+            damaged = bytearray(self._png_bytes())
+            damaged[29] ^= 0x01
+            (root / "B.png").write_bytes(damaged)
+            first = execute_tool(None, "audit_png_assets", {"localDir": str(root), "limit": 1})
+            second = execute_tool(None, "audit_png_assets", {
+                "localDir": str(root), "cursor": 1, "limit": 1,
+            })
+            self.assertEqual(first["summary"]["totalFiles"], 2)
+            self.assertEqual(first["summary"]["nextCursor"], 1)
+            self.assertEqual(first["files"][0]["path"], "A.png")
+            self.assertEqual(second["files"][0]["status"], "invalid")
+            self.assertEqual(second["files"][0]["findings"][0]["code"], "INVALID_PNG")
+            self.assertFalse(second["coverage"]["complete"])
+            self.assertNotIn(str(root), json.dumps(second))
+
+    def test_indexed_transparency_interlace_and_argument_bounds(self):
+        from mcp_core import execute_tool, validate_action_arguments
+
+        with tempfile.TemporaryDirectory(prefix="arena-png-formats-") as temp_dir:
+            root = Path(temp_dir)
+            (root / "indexed.png").write_bytes(self._png_bytes(
+                width=2, height=1, bit_depth=1, color_type=3,
+                palette=b"\x00\x00\x00\xff\xff\xff", transparency=b"\x00\xff"))
+            (root / "interlaced.png").write_bytes(self._png_bytes(interlace=1))
+            result = execute_tool(None, "audit_png_assets", {"localDir": str(root)})
+            indexed, interlaced = result["files"]
+            self.assertEqual(indexed["metrics"]["colorType"], "indexed")
+            self.assertTrue(indexed["metrics"]["hasTransparency"])
+            self.assertEqual(interlaced["status"], "unsupported")
+            self.assertFalse(result["coverage"]["complete"])
+            self.assertIn("between 1 and 16384", validate_action_arguments(
+                "audit_png_assets", {"localDir": str(root), "maxDimension": 0}))
+            self.assertIn("between 1 and 16777216", validate_action_arguments(
+                "audit_png_assets", {"localDir": str(root), "maxPixels": True}))
+            self.assertIn("between 1 and 500", validate_action_arguments(
+                "audit_png_assets", {"localDir": str(root), "maxFiles": 501}))
+
+    def test_png_audit_enforces_file_size_pixel_and_symlink_bounds(self):
+        from mcp_core import execute_tool
+        import png_asset_auditor
+
+        with tempfile.TemporaryDirectory(prefix="arena-png-bounds-") as temp_dir:
+            parent = Path(temp_dir)
+            file_root = parent / "file-cap"
+            file_root.mkdir()
+            (file_root / "A.png").write_bytes(self._png_bytes())
+            (file_root / "B.png").write_bytes(self._png_bytes())
+            file_limited = execute_tool(None, "audit_png_assets", {
+                "localDir": str(file_root), "maxFiles": 1,
+            })
+            self.assertFalse(file_limited["coverage"]["complete"])
+            self.assertEqual(file_limited["coverage"]["truncatedReason"], "file_limit")
+
+            oversize_root = parent / "oversize"
+            oversize_root.mkdir()
+            (oversize_root / "large.png").write_bytes(self._png_bytes())
+            with mock.patch.object(png_asset_auditor, "MAX_FILE_BYTES", 10):
+                oversize = execute_tool(None, "audit_png_assets", {"localDir": str(oversize_root)})
+            self.assertEqual(oversize["coverage"]["oversizeFiles"], 1)
+            self.assertEqual(oversize["coverage"]["truncatedReason"], "file_size_limit")
+
+            decoded_root = parent / "decoded-cap"
+            decoded_root.mkdir()
+            (decoded_root / "large-raster.png").write_bytes(self._png_bytes())
+            with mock.patch.object(png_asset_auditor, "MAX_DECOMPRESSED_BYTES", 10):
+                decoded_oversize = execute_tool(None, "audit_png_assets", {"localDir": str(decoded_root)})
+            self.assertEqual(decoded_oversize["coverage"]["oversizeFiles"], 1)
+            self.assertEqual(decoded_oversize["coverage"]["truncatedReason"], "decompressed_byte_limit")
+
+            decoded_budget_root = parent / "decoded-budget"
+            decoded_budget_root.mkdir()
+            (decoded_budget_root / "raster.png").write_bytes(self._png_bytes())
+            with mock.patch.object(png_asset_auditor, "MAX_TOTAL_DECOMPRESSED_BYTES", 1):
+                decoded_budget = execute_tool(None, "audit_png_assets", {"localDir": str(decoded_budget_root)})
+            self.assertEqual(decoded_budget["files"][0]["status"], "skipped")
+            self.assertEqual(decoded_budget["coverage"]["truncatedReason"], "decompressed_byte_budget")
+
+            pixel_root = parent / "pixel-cap"
+            pixel_root.mkdir()
+            (pixel_root / "small.png").write_bytes(self._png_bytes())
+            with mock.patch.object(png_asset_auditor, "MAX_TOTAL_PIXELS", 3):
+                pixel_limited = execute_tool(None, "audit_png_assets", {"localDir": str(pixel_root)})
+            self.assertEqual(pixel_limited["files"][0]["status"], "skipped")
+            self.assertEqual(pixel_limited["coverage"]["truncatedReason"], "total_pixel_limit")
+
+            symlink_root = parent / "symlink"
+            symlink_root.mkdir()
+            outside = parent / "outside.png"
+            outside.write_bytes(self._png_bytes())
+            try:
+                (symlink_root / "linked.png").symlink_to(outside)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink test unavailable: {exc}")
+            symlink_result = execute_tool(None, "audit_png_assets", {"localDir": str(symlink_root)})
+            self.assertEqual(symlink_result["coverage"]["skippedSymlinks"], 1)
+            self.assertFalse(symlink_result["coverage"]["complete"])
+            self.assertEqual(symlink_result["summary"]["totalFiles"], 0)
+
+
+class TestDataStoreSafetyAudit(unittest.TestCase):
+    def test_protected_calls_comments_strings_and_concurrency_review(self):
+        from mcp_core import (BridgeClient, MCPDispatcher, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only)
+
+        with tempfile.TemporaryDirectory(prefix="arena-datastore-audit-") as temp_dir:
+            root = Path(temp_dir)
+            (root / "Main.server.lua").write_text(
+                'local store = DataStoreService:GetDataStore("SecretStore")\n'
+                '-- store:SetAsync("comment-key", value)\n'
+                'local docs = "store:GetAsync(\'string-key\')"\n'
+                'local ok, value = pcall(function()\n'
+                '    return store:GetAsync("HiddenKey")\n'
+                'end)\n'
+                'store:SetAsync("HiddenKey", value)\n',
+                encoding="utf-8",
+            )
+            self.assertIn("audit_datastore_safety", TOOL_MAP)
+            self.assertTrue(is_tool_call_read_only("audit_datastore_safety", {}))
+            result = execute_tool(None, "audit_datastore_safety", {"localDir": str(root)})
+            self.assertTrue(result["coverage"]["complete"])
+            self.assertEqual(result["coverage"]["callsAnalyzed"], 2)
+            self.assertEqual(result["coverage"]["protectedCalls"], 1)
+            self.assertEqual(result["coverage"]["unprotectedCalls"], 1)
+            self.assertEqual(result["summary"]["operationsByMethod"], {"GetAsync": 1, "SetAsync": 1})
+            self.assertEqual(result["summary"]["findingsByRule"], {"RBXDS001": 1, "RBXDS002": 1})
+            self.assertEqual({finding["ruleId"] for finding in result["findings"]}, {
+                "RBXDS001", "RBXDS002",
+            })
+            serialized = json.dumps(result)
+            for private_text in (str(root), "SecretStore", "HiddenKey", "comment-key", "string-key"):
+                self.assertNotIn(private_text, serialized)
+            inspector = MCPDispatcher(BridgeClient(read_only=True))
+            self.assertFalse(inspector._invoke_tool("audit_datastore_safety", {
+                "localDir": str(root), "limit": 1,
+            })["isError"])
+
+    def test_multiline_xpcall_and_custom_profile_methods_are_not_misclassified(self):
+        from mcp_core import execute_tool
+
+        with tempfile.TemporaryDirectory(prefix="arena-datastore-xpcall-") as temp_dir:
+            root = Path(temp_dir)
+            (root / "ProfileStore.lua").write_text(
+                "local ok, result = xpcall(\n"
+                "    function()\n"
+                "        return data_store:UpdateAsync(key, transform)\n"
+                "    end,\n"
+                "    debug.traceback\n"
+                ")\n"
+                "function ProfileStore:GetAsync(key)\n"
+                "    return self:GetAsync(key)\n"
+                "end\n"
+                "local ok2, value = pcall(function()\n"
+                "    return self.data_store:GetAsync(key)\n"
+                "end)\n"
+                "local function attempt(fn)\n"
+                "    return pcall(fn)\n"
+                "end\n"
+                "attempt(function()\n"
+                "    return data_store:RemoveAsync(key)\n"
+                "end)\n",
+                encoding="utf-8",
+            )
+            result = execute_tool(None, "audit_datastore_safety", {"localDir": str(root)})
+            self.assertTrue(result["coverage"]["complete"])
+            self.assertEqual(result["summary"]["operationsByMethod"], {
+                "GetAsync": 1, "RemoveAsync": 1, "UpdateAsync": 1,
+            })
+            self.assertEqual(result["coverage"]["protectedCalls"], 2)
+            self.assertEqual(result["coverage"]["unprotectedCalls"], 1)
+            self.assertEqual(result["summary"]["findingsByRule"]["RBXDS001"], 1)
+
+    def test_finding_pagination_and_argument_validation(self):
+        from mcp_core import execute_tool, validate_action_arguments
+
+        with tempfile.TemporaryDirectory(prefix="arena-datastore-pages-") as temp_dir:
+            root = Path(temp_dir)
+            (root / "A.lua").write_text("store:GetAsync(key)\n", encoding="utf-8")
+            (root / "B.lua").write_text("data_store:SetAsync(key, value)\n", encoding="utf-8")
+            pages = [execute_tool(None, "audit_datastore_safety", {
+                "localDir": str(root), "cursor": cursor, "limit": 1,
+            }) for cursor in range(3)]
+            self.assertEqual([page["summary"]["totalFindings"] for page in pages], [3, 3, 3])
+            self.assertEqual([page["summary"]["nextCursor"] for page in pages], [1, 2, None])
+            self.assertEqual([page["findings"][0]["ruleId"] for page in pages], [
+                "RBXDS001", "RBXDS001", "RBXDS002",
+            ])
+            self.assertIn("between 1 and 1000", validate_action_arguments(
+                "audit_datastore_safety", {"localDir": str(root), "maxFiles": 1001}))
+            self.assertIn("between 1 and 30", validate_action_arguments(
+                "audit_datastore_safety", {"localDir": str(root), "timeBudgetSeconds": 0}))
+
+    def test_file_source_finding_and_symlink_bounds(self):
+        from mcp_core import execute_tool
+        import datastore_auditor
+
+        with tempfile.TemporaryDirectory(prefix="arena-datastore-bounds-") as temp_dir:
+            parent = Path(temp_dir)
+            file_root = parent / "file-cap"
+            file_root.mkdir()
+            (file_root / "A.lua").write_text("store:GetAsync(key)\n", encoding="utf-8")
+            (file_root / "B.lua").write_text("store:GetAsync(key)\n", encoding="utf-8")
+            file_limited = execute_tool(None, "audit_datastore_safety", {
+                "localDir": str(file_root), "maxFiles": 1,
+            })
+            self.assertFalse(file_limited["coverage"]["complete"])
+            self.assertEqual(file_limited["coverage"]["truncatedReason"], "file_limit")
+
+            source_root = parent / "source-cap"
+            source_root.mkdir()
+            (source_root / "Large.lua").write_text("store:GetAsync(key)\n", encoding="utf-8")
+            with mock.patch.object(datastore_auditor, "MAX_SINGLE_SOURCE_BYTES", 4):
+                source_limited = execute_tool(None, "audit_datastore_safety", {"localDir": str(source_root)})
+            self.assertEqual(source_limited["coverage"]["oversizeFiles"], 1)
+            self.assertEqual(source_limited["coverage"]["truncatedReason"], "file_size_limit")
+
+            finding_root = parent / "finding-cap"
+            finding_root.mkdir()
+            (finding_root / "Writes.lua").write_text("store:SetAsync(key, value)\n", encoding="utf-8")
+            with mock.patch.object(datastore_auditor, "MAX_FINDINGS", 1):
+                finding_limited = execute_tool(None, "audit_datastore_safety", {"localDir": str(finding_root)})
+            self.assertEqual(finding_limited["summary"]["totalFindings"], 1)
+            self.assertEqual(finding_limited["coverage"]["truncatedReason"], "finding_limit")
+
+            symlink_root = parent / "symlink"
+            symlink_root.mkdir()
+            outside = parent / "outside.lua"
+            outside.write_text("store:GetAsync(key)\n", encoding="utf-8")
+            try:
+                (symlink_root / "linked.lua").symlink_to(outside)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink test unavailable: {exc}")
+            symlink_result = execute_tool(None, "audit_datastore_safety", {"localDir": str(symlink_root)})
+            self.assertEqual(symlink_result["coverage"]["skippedSymlinks"], 1)
+            self.assertFalse(symlink_result["coverage"]["complete"])
+            self.assertEqual(symlink_result["coverage"]["filesScanned"], 0)
+
+
+class TestViewportQualityControls(unittest.TestCase):
+    def test_quality_preserves_output_size_and_reports_internal_resolution(self):
+        tree = {"name": "Workspace", "className": "Workspace", "children": [{
+            "name": "Center", "className": "Part", "properties": {
+                "Size": [4, 4, 4], "Position": [0, 0, 0], "Anchored": True,
+            },
+        }]}
+        for quality, expected in (("draft", (160, 100)), ("balanced", (240, 150)), ("high", (320, 200))):
+            with self.subTest(quality=quality):
+                png, meta = render_scene_png(tree, width=320, height=200, include_hud=False,
+                                             show_grid=False, quality=quality)
+                self.assertEqual(decode_png_rgba(png)[:2], (320, 200))
+                self.assertEqual((meta["internalWidth"], meta["internalHeight"]), expected)
+                self.assertEqual(meta["quality"], quality)
+        with self.assertRaisesRegex(ValueError, "quality"):
+            render_scene_png(tree, quality="ultra")
+
+    def test_offscreen_parts_are_culled_and_draft_quality_prunes_the_nearest_budget(self):
+        tree = {"name": "Workspace", "className": "Workspace", "children": [
+            {"name": "Near", "className": "Part", "properties": {
+                "Size": [4, 4, 4], "Position": [0, 0, 0], "Anchored": True,
+            }},
+            {"name": "Far", "className": "Part", "properties": {
+                "Size": [4, 4, 4], "Position": [10000, 0, 0], "Anchored": True,
+            }},
+        ]}
+        _, culled = render_scene_png(tree, width=320, height=200, include_hud=False,
+                                     show_grid=False, explicit_cam_pos=(0, 12, 28),
+                                     explicit_look_at=(0, 0, 0), quality="high")
+        self.assertEqual(culled["partsTotal"], 2)
+        self.assertGreaterEqual(culled["partsCulledByView"], 1)
+        self.assertGreater(culled["facesRasterized"], 0)
+
+        many = {"name": "Workspace", "className": "Workspace", "children": [
+            {"name": f"Part_{index:04d}", "className": "Part", "properties": {
+                "Size": [1, 1, 1], "Position": [index % 40, (index // 40) % 8, index // 320], "Anchored": True,
+            }} for index in range(1203)
+        ]}
+        _, draft = render_scene_png(many, width=240, height=160, include_hud=False,
+                                    show_grid=False, quality="draft")
+        self.assertEqual(draft["partsTotal"], 1203)
+        self.assertEqual(draft["partsRendered"], 1200)
+        self.assertEqual(draft["partsPrunedForQuality"], 3)
+
+    def test_quality_is_wired_through_offline_viewport_and_dashboard_metrics(self):
+        rendered = bridge_server._cached_offline_viewport(
+            "showcase:starter_village", 418093, "horror_mansion", "perspective",
+            False, True, True, 320, 200, 0.0, 0.0, 1.0, "draft", False,
+        )
+        self.assertTrue(rendered["ok"])
+        self.assertEqual(rendered["meta"]["quality"], "draft")
+        self.assertEqual((rendered["meta"]["width"], rendered["meta"]["internalWidth"]), (320, 160))
+        self.assertTrue(rendered["imageBase64"])
+
+        html = dashboard_source("index.html")
+        script = dashboard_source("dashboard.js")
+        self.assertIn('id="vp3d-quality"', html)
+        self.assertIn("quality,", script)
+        self.assertIn("Frustum-culled", script)
+        self.assertIn("Budget-pruned", script)
+        self.assertIn("sc.partsPrunedForQuality", script)
 
 
 LIVE_HTTP_CLASSES = (

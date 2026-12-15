@@ -8,7 +8,7 @@
 > audit-correlated (`no_peer` / `peer_busy` / `probe_timeout` with job and `auditSeq`
 > identifiers), proven by a mid-probe Studio-stop drill. Bundled Luau binaries are the
 > SHA-256-stamped official 0.748 release.
-> Current surface: **110 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> Current surface: **119 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
 > skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
 > (+20 `.rbxmx` models) and 4,320 licensed kit assets.
 

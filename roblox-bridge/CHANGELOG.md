@@ -2,6 +2,19 @@
 
 All notable changes for the Roblox Studio bridge are documented here.
 
+## Unreleased — V7.5 preparation
+
+### Added
+- **Virtual Studio release workflow** — compare drafts with bounded, content-hash-labeled structural diffs; fork candidates without stale receipts; hash-pin and confirm baseline restores; page a value-free instance inventory and source-free script inventory; resolve simple staged `ModuleScript` requires under source, time and result budgets; audit staged asset references against the local kit; run 20 source-redacted script security heuristics; generate, privately save, and verify source-free `arena-virtual-studio-manifest/1` evidence; and read back RBXLX bytes to verify stored size/SHA-256 receipts. Dashboard restore requires inspecting a diff for the selected pair first. Manifest checksums are not signatures; manifest creation does not re-read artifacts, while `verify_export` does not claim Studio/engine acceptance. Diff/restore remain local staged-JSON actions. Duplicate-name matches use sibling occurrence and can make duplicate reorders resemble field edits. Dependency findings are static heuristics, not a Luau parser or security certification.
+- **Local Luau module graph audit** — added the independent, read-only `audit_luau_module_graph` tool for a selected `.lua`/`.luau` directory. It resolves simple same-line `script.Parent` / literal `WaitForChild` paths, reports unresolved/ambiguous/external/dynamic references and ModuleScript cycles, returns only relative paths and line/column metadata, and enforces file, byte, directory-entry, reference and time budgets. Symlinks are skipped; source is never returned. This is not Luau compilation or runtime validation.
+- **Local Roblox API compatibility audit** — added the separate read-only `audit_luau_api_compatibility` MCP tool. Its curated rules catch common deprecated scheduler calls, Model pivots, ray/Region3 queries, raycast filter enum aliases and selected legacy BodyMover classes, with source-redacted relative-path findings and migration suggestions. It skips comments, is bounded and paginated, and explicitly does not claim to be a complete Roblox API database or engine validator.
+- **Offline WAV quality audit** — added `audit_wav_quality` as a distinct read-only MCP tool. It scans bounded local PCM WAVs and reports duration, sample rate, peak/RMS dBFS, clipping, channel DC offset, and edge silence, with configurable review thresholds. It never returns audio bytes or absolute paths; compressed audio and unsupported WAV formats are reported rather than decoded. Metrics are not listening tests or upload certification.
+- **Offline PNG asset audit** — added `audit_png_assets` as a separate read-only tool. It verifies bounded local PNG chunks, CRCs, zlib data and non-interlaced scanline framing, reports dimensions/color-mode/transparency metadata, and flags configurable dimension review thresholds. It returns no pixels or absolute paths; Adam7 and animated PNGs are reported unsupported, and threshold findings are not Roblox engine limits.
+- **Local DataStore safety audit** — added `audit_datastore_safety` as a bounded, read-only Luau heuristic for direct store-like API calls that are not syntactically nested in `pcall`/`xpcall`, plus an advisory `SetAsync` concurrency review. Findings redact source and literal keys. It does not infer receiver types or wrapper behavior, prove persistence/session safety, or replace isolated Studio tests.
+- **Pack-wide skill verification guidance** — added tailored `## Verification` sections to the 21 skills that lacked one and clarified limits in existing sections. A pack-wide regression now requires all 35 skills to end with one substantive, limitation-aware section; it validates documentation shape only, not live Studio behavior. Also corrected the `.rbxmx` example to keep `stripScripts=True` for untrusted imports.
+- **Truthful `perf_audit` coverage** — use the plugin's descendant class histogram for whole-subtree part/mesh/model counts when internally consistent, and return explicit hierarchy/property coverage for the bounded instance scan. Missing or inconsistent summaries now produce `mobileVerdict: "unmeasured"` instead of a potentially misleading low result; partial property counts carry a coverage flag and warning. This remains a structural estimate, not runtime profiling; triangle and texture-memory fields remain unavailable.
+- **Shared Studio plugin handoffs** — `manage_plugin_handoff` exposes a bounded `ArenaBridge_Handoff` tag/Attribute contract and shared Selection transfer so other plugins can voluntarily consume selected Instances or JSON metadata. Publishing is a persistent place edit; the bridge explicitly does not enumerate, launch, or invoke other plugins or their private APIs. See `docs/PLUGIN_INTEROP.md` for the schema, sample consumer, safety notes, and limits.
+
 ## 7.0.0 (2026-12-05)
 
 V7 release. Offline gates (checklist §0) all green; live Studio/tunnel acceptance
@@ -176,6 +189,7 @@ server-DM probes with zero `no_peer` races, truthful audit-correlated failures
 - `imagemesh.py` (stdlib only) holds masking, reconstruction, rigging, the mask PNG writer
   and the Luau builder; `image_to_mesh_tool.py` is the tool body; `test_imagemesh.py`
   (40 tests) covers masks, closures, determinism, classification, weight invariants,
+  Lua  (40 tests) covers masks, closures, determinism, classification, weight invariants,
   Luau compilation for both rigs, and every file/studio sink and fallback. Docs:
   `roblox-bridge/docs/IMAGE_TO_MESH.md`. `make image-test` runs it; it is part of
   `make test`/`test-fast`.
@@ -1142,12 +1156,10 @@ server-DM probes with zero `no_peer` races, truthful audit-correlated failures
   `roblox-observability-and-telemetry`; "migration", "schema version" and every natural
   save-format phrasing resolve to `roblox-save-migration` with `roblox-data-reliability`
   consistently second, so the pairing is visible instead of one skill hiding the other.
-- One assertion was scoped down after the pack disagreed with it: `## Verification` is **not**
-  universal — 14 of 35 skills have one (12 pre-existing plus these two) and 21 do not, while the
-  older test asserted it for three named skills only. Rewriting the other 21 is out of scope, so
-  the test pins the requirement where the handoff puts it, guards the skills that do carry one,
-  and asserts the count (14) so the number can only move deliberately. The gap and the ratchet
-  plan are recorded in `docs/SKILLS_ROADMAP.md` §5.
+- **Historical note from the v6.1.0 handoff, superseded by the Unreleased pack-wide update above:**
+  at that point `## Verification` was not universal — 14 of 35 skills had one, and the test was
+  scoped to selected skills. The remaining 21 were considered out of scope then; they now have
+  tailored sections, and the test enforces the requirement across all 35.
 
 ### Added (P5-U1/U2/U3 — the Ops tab shows what is exposed, hands out the right URL, and answers to a keyboard)
 

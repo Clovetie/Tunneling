@@ -14,5 +14,5 @@ Use when players report stutter, low frame rate, memory growth, long loading or 
 4. Identify one dominant cost and make the smallest reversible change consistent with server authority, accessibility and gameplay. Avoid blanket disabling collision, reducing visual quality, changing streaming or removing assets without understanding effects and getting authorization. Inspect cache/lifecycle behavior and cleanup, and use `luau_check` before script writes; persist approved edits in `dm="edit"`.
 5. Repeat the same scenario after the change and compare measurements with the baseline, including regressions in appearance and correctness. Use `run_playtest_scenario` and console checks when appropriate. If user load or network traffic matters, use controlled multi-client tests; a single mock or Play Solo session cannot validate concurrency, server scale or real network conditions.
 
-## Verification and reporting
+## Verification
 Document baseline, change, measured before/after, device and player count, limitations, and rollback path. Test representative physical devices where available; Studio emulation and offline audits do not prove physical-device performance. Report unsupported profilers, missing peers, untested devices and scenarios explicitly; do not claim speedups without comparable measurements.

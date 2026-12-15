@@ -20,3 +20,8 @@ Never trust client payloads on `.OnServerEvent` or `.OnServerInvoke`, and never 
    - Run `audit_network_security(includeStudio=True)` to verify a `100/100` `securityScore` before shipping.
 
 See `references/remote-security-and-replication.md` for `NetworkGuard` and client-replication patterns.
+
+## Verification
+
+- Run `luau_check` and `audit_network_security(includeStudio=True)`. In an isolated Studio server with multiple clients where available, send valid and forged payloads (wrong types, oversized values, NaN/Inf, out-of-range data, and bursts); confirm rejected requests do not mutate server state. For `UnreliableRemoteEvent`, verify clients tolerate missing/stale samples rather than requiring every update.
+- The audit score and a single-client mock are heuristics, not proof of exploit resistance or replication under real network conditions. Report client count, payload cases, and any network/device conditions not tested.

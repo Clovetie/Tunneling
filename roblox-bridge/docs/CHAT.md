@@ -97,9 +97,17 @@ blocked by Read-Only Inspector mode on writes).
 The page refreshes from `chat_snapshot` every 3 s and immediately after any
 action, and subscribes to the bridge SSE stream (`/api/events` through a
 single-use `/api/sse-ticket`) so a post from an agent usually appears at once.
-`chat.*` events — `chat.message`, `chat.server_created`, `chat.channel_created`,
-`chat.server_joined`, … — are forwarded as telemetry as well, so the Ops tab
-sees the same traffic.
+Chat message and server/channel writes through `/api/chat-servers`, `/api/bus`,
+and MCP's in-process `agent_bus` forward `chat.*` events (`chat.message`,
+`chat.server_created`, `chat.channel_created`, `chat.server_joined`, …) to
+telemetry. The chat UI listens for those events and refreshes the active
+conversation; polling remains the recovery path if the SSE connection is
+unavailable.
+
+The public mailbox is exposed to the UI as the canonical DM id `board` and is
+labelled **Broadcasts**. The composer can post to that same id; the bus normalizes
+`board`, `all`, `*`, and `broadcast` to one shared thread rather than trying to
+resolve `board` as a registered agent.
 
 ## Verification
 
@@ -108,9 +116,17 @@ sees the same traffic.
   polling, pagination, search, pins, DMs, unread counts and persistence.
 * `make chat-harness` — boots a throwaway bridge in a temp state dir, seeds two
   agents and a conversation, then runs the real `static/chat.js` against it in
-  Node with a minimal DOM shim (`tools/chat_smoke.js`) and asserts the rail,
-  channels, messages, member list, send-as list and DM pane all render, and that
-  the client contains no `innerHTML` sink. It also runs inside `make ci`.
+  Node with a minimal DOM shim (`tools/chat_smoke.js`). It checks rendering,
+  per-conversation draft isolation, stale-snapshot races, failure-safe channel
+  navigation, unloaded-DM handling, channel and Broadcasts sends, reply handling,
+  late New DM completion safety, search-result navigation out of a DM, text-node
+  safety, and the embedded-pane CSS guards. Run
+  `CHAT_SMOKE_FAIL_FIRST_REFRESH=1 make chat-harness` to inject a temporary
+  snapshot failure, `CHAT_SMOKE_FAIL_FIRST_SEND=1 make chat-harness` to
+  verify a rejected send restores its draft and reply target, or
+  `CHAT_SMOKE_FAIL_SSE_TICKET=1 make chat-harness` to verify the client never
+  opens an unticketed EventSource when ticket issuance fails and later reconnects.
+  The normal harness runs inside `make ci`.
 
 ## Persistence & safety
 

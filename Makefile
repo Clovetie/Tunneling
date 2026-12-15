@@ -85,7 +85,7 @@ kit:	## committed asset manifest matches the tree (writes nothing)
 harness:	## dashboard XSS/CSP contract (needs node)
 	node $(BRIDGE)/tools/dashboard_harness.js
 
-chat-harness:	## Agent Chat UI against a throwaway bridge (needs node, ~4 s)
+chat-harness:	## Agent Chat UI against a throwaway bridge (needs node, ~10 s)
 	bash $(BRIDGE)/tools/chat_smoke.sh
 
 secrets:	## nothing credential-shaped is tracked

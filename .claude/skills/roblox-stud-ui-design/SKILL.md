@@ -125,3 +125,8 @@ If the Roblox Studio MCP is connected: build with `execute_luau` (Edit), make th
 restore the original `Visible`), `screen_capture`, compare with the reference screenshot, fix, then clean up any temporary
 instances. For motion, `start_stop_play`, run a client check (blur 18, FOV +8, other GUIs hidden then restored), read
 `get_console_output`, stop Play. Never leave test instances or changed properties in the user's place.
+
+## Verification
+
+- Build in Edit mode, compare a Studio capture with the chosen reference and `references/checklist.md`, then test the actual client behavior: open/close/back, tab selection, button feedback, blur/FOV restoration, and cleanup of temporary test instances. Check representative viewport sizes and gamepad/touch paths where available; inspect client output.
+- A reference screenshot or one emulator size cannot prove animation timing, focus/input behavior, or legibility on physical devices. Record the viewports and interaction paths actually tested, and restore any temporarily changed properties.

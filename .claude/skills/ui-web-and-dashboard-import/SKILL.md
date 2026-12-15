@@ -29,3 +29,4 @@ description: Import UI directly from Web HTML/CSS/Tailwind/SVG/JSON or from the 
 
 ## Verification
 - Run `import_ui_from_web`, then call `audit_ui_layout` and `de_slop_audit` to confirm 0 overlaps, 0 off-screen overflows, and 100/100 visual clarity.
+- These heuristic results do not prove readability, localization, or input behavior on physical devices; verify the imported UI in Studio across the intended viewports and controls.

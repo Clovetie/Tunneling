@@ -14,3 +14,8 @@ description: Server security validation, exploit prevention, safe asset insertio
 - Confirm static `BasePart`s have `Anchored = true` so physics solver cost stays near zero.
 - Turn `CanQuery = false` and `CanTouch = false` on purely visual VFX / decoration parts so raycasts and `.Touched` events stay fast.
 - Reuse a bounded pool or `Maid` cleanup for projectiles and temporary VFX attachments (`Debris:AddItem(part, lifetime)`).
+
+## Verification
+
+- Run `luau_check`, `audit_network_security`, and `audit_3d_scene` on the intended scope. In an isolated Studio session, exercise forged remote inputs, inspect imported assets for embedded scripts, check static anchoring/VFX cleanup, and profile a representative scene on the target device before and after changes.
+- These bounded audits cannot certify exploit resistance, asset safety, or frame rate on physical devices. Record the scope, device, workload, and adversarial cases tested; leave unmeasured risks visible.
