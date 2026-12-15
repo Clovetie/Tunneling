@@ -15,6 +15,9 @@ All notable changes for the Roblox Studio bridge are documented here.
 - **Truthful `perf_audit` coverage** — use the plugin's descendant class histogram for whole-subtree part/mesh/model counts when internally consistent, and return explicit hierarchy/property coverage for the bounded instance scan. Missing or inconsistent summaries now produce `mobileVerdict: "unmeasured"` instead of a potentially misleading low result; partial property counts carry a coverage flag and warning. This remains a structural estimate, not runtime profiling; triangle and texture-memory fields remain unavailable.
 - **Shared Studio plugin handoffs** — `manage_plugin_handoff` exposes a bounded `ArenaBridge_Handoff` tag/Attribute contract and shared Selection transfer so other plugins can voluntarily consume selected Instances or JSON metadata. Publishing is a persistent place edit; the bridge explicitly does not enumerate, launch, or invoke other plugins or their private APIs. See `docs/PLUGIN_INTEROP.md` for the schema, sample consumer, safety notes, and limits.
 
+### Fixed
+- **Inspection cap accuracy and bounds** — `inspect_instance` now reports `childrenTruncated` only when there are actually more children than the returned cap, and clamps recursive depth and per-parent child limits even for direct REST jobs. The mock and boundary regression cover an exact-cap tree, one-over-cap truncation, and oversized requests.
+
 ## 7.0.0 (2026-12-05)
 
 V7 release. Offline gates (checklist §0) all green; live Studio/tunnel acceptance

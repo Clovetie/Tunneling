@@ -243,7 +243,19 @@ class MockWorld:
             raise RuntimeError(f"path not found: {path}")
         return inst
 
-    def describe_node(self, node: MockNode, depth: int, desc_summary: bool = False) -> dict:
+    def describe_node(self, node: MockNode, depth: int, desc_summary: bool = False, max_children: int = 100) -> dict:
+        try:
+            depth = int(depth)
+        except (TypeError, ValueError, OverflowError):
+            depth = 2
+        depth = max(0, min(depth, 10))
+        try:
+            if isinstance(max_children, bool):
+                raise TypeError("bool is not a child cap")
+            max_children = int(max_children)
+        except (TypeError, ValueError, OverflowError):
+            max_children = 100
+        max_children = max(1, min(max_children, 500))
         out = {
             "name": node.name,
             "className": node.class_name,
@@ -263,7 +275,12 @@ class MockWorld:
             out["sourceBytes"] = len(src.encode("utf-8"))
             out["hash"] = fnv1a_hex(src)
         if depth > 0 and node.children:
-            out["children"] = [self.describe_node(c, depth - 1, False) for c in node.children[:100]]
+            out["children"] = [
+                self.describe_node(c, depth - 1, False, max_children)
+                for c in node.children[:max_children]
+            ]
+            if len(node.children) > max_children:
+                out["childrenTruncated"] = True
         if desc_summary:
             counts = {}
             all_d = node.descendants()
@@ -409,7 +426,12 @@ class MockWorld:
 
         if kind == "inspect":
             node = self.must_resolve(p.get("path", "game"))
-            return self.describe_node(node, int(p.get("depth", 2)), bool(p.get("descendantSummary")))
+            return self.describe_node(
+                node,
+                p.get("depth", 2),
+                bool(p.get("descendantSummary")),
+                p.get("maxChildren", 100),
+            )
 
         if kind == "search_tree":
             root_node = self.must_resolve(p.get("root", "game"))
