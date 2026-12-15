@@ -1416,6 +1416,51 @@ PEER_PROP = {
 }
 
 
+_PERFORMANCE_SAMPLE_RUN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "schema": {"type": "string", "const": "arena-runtime-samples/1"},
+        "capture": {
+            "type": "object",
+            "properties": {
+                "scenarioId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "target": {"type": "string", "enum": ["client", "server"]},
+                "environment": {"type": "string", "minLength": 1, "maxLength": 128},
+                "deviceProfile": {"type": "string", "minLength": 1, "maxLength": 128},
+                "runtimeVersion": {"type": "string", "minLength": 1, "maxLength": 128},
+                "playerCount": {"type": "integer", "minimum": 1, "maximum": 100},
+                "graphicsQuality": {"type": "string", "minLength": 1, "maxLength": 128},
+                "networkProfile": {"type": "string", "minLength": 1, "maxLength": 128},
+                "profiler": {"type": "string", "minLength": 1, "maxLength": 128},
+                "profilerVersion": {"type": "string", "minLength": 1, "maxLength": 128},
+                "sampleIntervalSeconds": {"type": "number", "minimum": 0.01, "maximum": 3600},
+                "warmupSeconds": {"type": "number", "minimum": 0, "maximum": 600},
+                "durationSeconds": {"type": "number", "minimum": 1, "maximum": 3600},
+                "placeRevision": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
+            "required": ["scenarioId", "target", "environment", "deviceProfile", "runtimeVersion", "playerCount", "graphicsQuality", "networkProfile", "profiler", "profilerVersion", "sampleIntervalSeconds", "warmupSeconds", "durationSeconds", "placeRevision"],
+            "additionalProperties": False,
+        },
+        "metrics": {
+            "type": "object", "minProperties": 1, "maxProperties": 50,
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "unit": {"type": "string", "minLength": 1, "maxLength": 24},
+                    "direction": {"type": "string", "enum": ["lower_is_better", "higher_is_better"]},
+                    "samples": {"type": "array", "minItems": 5, "maxItems": 500,
+                                "items": {"type": "number", "minimum": 0, "maximum": 1000000000000}},
+                },
+                "required": ["unit", "direction", "samples"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["schema", "capture", "metrics"],
+    "additionalProperties": False,
+}
+
+
 TOOL_SPECS = [
     # --- Group A: Session, Peers & Studio State ---
     {
@@ -2294,17 +2339,21 @@ TOOL_SPECS = [
     },
     {
         "name": "audit_localization",
-        "description": "Offline, read-only audit of caller-supplied translation entries for duplicate keys, missing locale text and mismatched named/positional parameters, format differences and unrecognized brace syntax. Does not inspect Studio or validate translation quality, complete formatting syntax or layout.",
+        "description": "Offline, read-only audit of supplied translation entries or a bounded Roblox Cloud Localization Table CSV export. Checks duplicate non-empty keys and supplied Source+Context pairs, missing selected locale text, named/positional parameter mismatches, format differences, explicitly mixed numeric/string specifiers and unrecognized brace syntax. CSV input is never uploaded or changed; no Studio or cloud table is queried. Does not validate translation quality, complete formatting syntax or layout.",
         "inputSchema": {"type": "object", "properties": {
-            "entries": {"type": "array", "minItems": 1, "maxItems": 200, "items": {"type": "object", "properties": {
-                "key": {"type": "string"}, "source": {"type": "string"},
+            "entries": {"type": "array", "minItems": 1, "maxItems": 200, "description": "Existing entry format; provide exactly one of entries, csvText or csvPath.", "items": {"type": "object", "properties": {
+                "key": {"type": "string"}, "source": {"type": "string"}, "context": {"type": "string"},
                 "translations": {"type": "object", "additionalProperties": {"type": "string"}}
             }, "required": ["key", "source", "translations"]}},
-            "locales": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "string"}, "description": "Exact locale keys to check (no fallback inferred)."},
+            "csvText": {"type": "string", "maxLength": 2097152, "description": "UTF-8 Roblox localization CSV text, at most 2 MiB; provide exactly one of entries, csvText or csvPath."},
+            "csvPath": {"type": "string", "maxLength": 4096, "description": "Path to a .csv under the repository, system temp directory, or BRIDGE_IMPORT_ROOTS; only a bounded UTF-8 file is read."},
+            "locales": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "string"}, "description": "Exact locale keys/CSV column names to check (no fallback inferred)."},
             "cursor": {"type": "integer", "minimum": 0, "default": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
-        }, "required": ["entries", "locales"]},
-        "annotations": _ann("Audit Supplied Localization Entries", read_only=True, idempotent=True),
+        }, "required": ["locales"], "oneOf": [
+            {"required": ["entries"]}, {"required": ["csvText"]}, {"required": ["csvPath"]},
+        ]},
+        "annotations": _ann("Audit Supplied Localization Entries or CSV", read_only=True, idempotent=True),
     },
     {
         "name": "audit_onboarding_plan",
@@ -2751,6 +2800,32 @@ TOOL_SPECS = [
         "description": "Estimate structural mobile-performance risks from part/mesh counts, models, collision flags, unanchored parts, and StreamingEnabled. Uses the plugin's descendant class summary when valid and returns coverage metadata for the bounded hierarchy/property scan; this is not a runtime profiler.",
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "default": "Workspace"}, "peerId": PEER_PROP}},
         "annotations": _ann("Audit Scene Performance", read_only=True, destructive=False, idempotent=True),
+    },
+    {
+        "name": "compare_runtime_samples",
+        "description": (
+            "Offline comparison of caller-supplied Roblox runtime profile samples; it does not contact Studio or collect data. "
+            "Provide numeric series from Roblox's available profiler/Stats tools in the `arena-runtime-samples/1` shape. "
+            "The tool requires matching scenario, target, environment, device, runtime, player load, graphics, network, profiler, "
+            "warm-up, duration and sample interval labels, while allowing the place revision to differ for before/after comparison. "
+            "It reports min/median/nearest-rank p95/max and threshold signals using the caller's declared metric direction; matching "
+            "labels and threshold crossings are not proof that captures were equivalent, statistically significant, causal, or within "
+            "a universal Roblox budget. This complements, but does not change, structural `perf_audit`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "baseline": _PERFORMANCE_SAMPLE_RUN_SCHEMA,
+                "candidate": _PERFORMANCE_SAMPLE_RUN_SCHEMA,
+                "regressionThresholdPercent": {
+                    "type": "number", "minimum": 0, "maximum": 100, "default": 10,
+                    "description": "Caller-selected adverse percentage threshold for a descriptive review signal; not an engine budget.",
+                },
+            },
+            "required": ["baseline", "candidate"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann("Compare Supplied Runtime Samples", read_only=True, destructive=False, idempotent=True),
     },
     {
         "name": "batch_write",
@@ -4308,11 +4383,62 @@ def validate_arguments(schema: dict, args: dict) -> str:
     return ""
 
 
+def _read_localization_csv_file(csv_path: str) -> str:
+    """Read one bounded UTF-8 CSV from an operator-approved import root."""
+    from localization_auditor import MAX_LOCALIZATION_CSV_BYTES
+
+    path = safe_import_path(csv_path, must_exist=True, suffixes=(".csv",))
+    if not path.is_file():
+        raise ValueError("csvPath must name an existing regular .csv file")
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_LOCALIZATION_CSV_BYTES + 1)
+    except OSError:
+        raise ValueError("could not read the localization CSV file") from None
+    if len(raw) > MAX_LOCALIZATION_CSV_BYTES:
+        raise ValueError("CSV input must be at most 2 MiB")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("localization CSV file must be UTF-8 encoded") from None
+
+
 def validate_action_arguments(name: str, args: dict) -> str:
     """Validate compatibility-sensitive action semantics before gating or dispatch.
 
     This is deliberately targeted, not a complete JSON Schema implementation.
     """
+    if name == "audit_localization":
+        sources = [key for key in ("entries", "csvText", "csvPath")
+                   if key in args and args[key] is not None]
+        if len(sources) != 1:
+            return "provide exactly one of entries, csvText, or csvPath."
+        source = sources[0]
+        if source == "csvText":
+            from localization_auditor import MAX_LOCALIZATION_CSV_BYTES
+            try:
+                encoded_size = len(args[source].encode("utf-8"))
+            except (AttributeError, UnicodeEncodeError):
+                return "csvText must be valid UTF-8 text."
+            if encoded_size > MAX_LOCALIZATION_CSV_BYTES:
+                return "csvText must be at most 2 MiB when encoded as UTF-8."
+        elif source == "csvPath":
+            csv_path = args[source]
+            if not isinstance(csv_path, str) or not csv_path.strip() or len(csv_path) > 4096:
+                return "csvPath must be a non-empty path of at most 4096 characters."
+            try:
+                from localization_auditor import MAX_LOCALIZATION_CSV_BYTES
+                resolved = safe_import_path(csv_path, must_exist=True, suffixes=(".csv",))
+            except (TypeError, ValueError) as exc:
+                return str(exc)
+            if not resolved.is_file():
+                return "csvPath must name an existing regular .csv file."
+            try:
+                if resolved.stat().st_size > MAX_LOCALIZATION_CSV_BYTES:
+                    return "CSV input must be at most 2 MiB."
+            except OSError:
+                return "could not inspect the localization CSV file."
+        return ""
     if name in ("audit_luau_module_graph", "audit_luau_api_compatibility", "audit_wav_quality", "audit_png_assets", "audit_datastore_safety"):
         is_audio_audit = name == "audit_wav_quality"
         is_png_audit = name == "audit_png_assets"
@@ -5084,8 +5210,9 @@ SELF_TEST_DELEGATE_SUITES = {
     "test_webtools.py": (("web_fetch", "web_search", "web_download"), ()),
     "test_meshgen.py": (("generate_mesh",), ()),
     "test_imagemesh.py": (("image_to_mesh",), ()),
-    "test_bridge_mcp.py": (("build_rig_animation", "virtual_studio", "publish_staged_place"),
-                           ("TestAnimationAndVirtualStudio",)),
+    "test_bridge_mcp.py": (("build_rig_animation", "virtual_studio", "publish_staged_place",
+                             "compare_runtime_samples"),
+                           ("TestAnimationAndVirtualStudio", "TestPerformanceSampleComparison")),
 }
 
 
@@ -6047,9 +6174,25 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         return audit_onboarding_plan(args.get("milestones"), cursor=args.get("cursor", 0), limit=args.get("limit", 50))
 
     if name == "audit_localization":
-        from localization_auditor import audit_localization
-        return audit_localization(args.get("entries"), args.get("locales"),
-                                  args.get("cursor", 0), args.get("limit", 50))
+        from localization_auditor import audit_localization, audit_roblox_localization_csv
+        locales = args.get("locales")
+        cursor, limit = args.get("cursor", 0), args.get("limit", 50)
+        sources = [key for key in ("entries", "csvText", "csvPath")
+                   if key in args and args[key] is not None]
+        if len(sources) != 1:
+            raise ValueError("provide exactly one of entries, csvText, or csvPath")
+        source = sources[0]
+        if source == "entries":
+            return audit_localization(args["entries"], locales, cursor, limit)
+        csv_text = args["csvText"] if source == "csvText" else _read_localization_csv_file(args["csvPath"])
+        return audit_roblox_localization_csv(csv_text, locales, cursor, limit)
+
+    if name == "compare_runtime_samples":
+        from performance_samples import compare_performance_samples
+        return compare_performance_samples(
+            args.get("baseline"), args.get("candidate"),
+            args.get("regressionThresholdPercent", 10.0),
+        )
 
     if name == "skill_references":
         return skill_references_helper(args.get("name"), args.get("action", "list"),

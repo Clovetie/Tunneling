@@ -6,8 +6,9 @@ This is an incremental plan, not a statement that the whole connector has been a
 
 - **Discovery:** `search_tools` searches the visible catalog without a Studio connection; `tools/list` remains the authoritative schema. Inspector visibility and mixed-action restrictions still apply.
 - **Less context overhead:** `skill_references` can return a 1-based inclusive line range while preserving full reads for existing clients.
-- **Performance workflow:** `roblox-performance-profiling` guides baseline collection, cautious changes, and repeat measurements. `perf_audit` is a heuristic, not a profiler.
-- **Documentation polish:** remove stale fixed tool counts from the guide/dashboard and document these workflows.
+- **Performance workflow:** `roblox-performance-profiling` guides baseline collection, cautious changes, and repeat measurements. `perf_audit` is a structural estimate, not a profiler; the new offline `compare_runtime_samples` summarizes caller-collected runtime samples and refuses obvious cross-context comparisons, but does not capture or authenticate them. See [PERFORMANCE_SAMPLES.md](PERFORMANCE_SAMPLES.md).
+- **Control Center / Quality Bench:** grouped keyboard-operable navigation, searchable tool catalog, responsive page layouts, current kit/tool counts, and a dedicated UI for local Luau/DataStore/PNG/WAV/localization audits plus caller-supplied runtime-sample comparison. Source/pixel/audio payloads remain excluded, scan bounds are still enforced server-side, and every offline result carries its verification limit.
+- **Documentation polish:** remove stale fixed tool counts and numbered-tab references from the guide/dashboard and document these workflows.
 
 ## Connection diagnostics tranche
 

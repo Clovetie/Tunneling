@@ -22,7 +22,7 @@ const ACT_ADAPTER = {
   copyQuickOut: () => copyText((document.getElementById('quick-out') || {}).textContent || ''),
   copyTunnelUrl: () => copyText((document.getElementById('ops-tunnel-url') || {}).textContent || ''),
   applyActiveAtmo: () => applyAtmospherePreset(ACTIVE_ATMO_PRESET, true),
-  // The chat pane lives in tab 11; these two are the explicit escape hatches.
+  // The chat pane is available from the grouped Agent Chat tab.
   reloadChatPane: () => reloadChatPane(),
 };
 function copyPrompt(idx){
@@ -130,9 +130,8 @@ function bindDelegatedActions(){
      a path or the `r` in a Luau snippet is a defect, not a feature.
    - They never fire with a modifier held, so Ctrl+R stays the browser's reload and
      Cmd+/ stays the browser's own.
-   - `/` is honest about there being nothing to focus: the two filter inputs live in
-     the Studio Kit tab, so on any other tab it says so and offers to jump, rather
-     than silently focusing an unrelated field. */
+   - `/` is honest when there is nothing to focus on the active tab: it offers to
+   jump to the section with a search field rather than focusing an invisible one. */
 const CHORD_TARGETS = { o: 'ops', w: 'workflow' };
 let KEY_CHORD = null;
 let KEY_CHORD_TIMER = null;
@@ -169,6 +168,22 @@ function openTab(name){
   return true;
 }
 
+function onTablistKeydown(ev){
+  const current = ev.target && ev.target.closest ? ev.target.closest('.tab-btn[role="tab"]') : null;
+  if(!current || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(ev.key)) return;
+  const tabs = Array.from(document.querySelectorAll('.tab-btn[role="tab"]'));
+  const index = tabs.indexOf(current);
+  if(index < 0 || !tabs.length) return;
+  let nextIndex = index;
+  if(ev.key === 'Home') nextIndex = 0;
+  else if(ev.key === 'End') nextIndex = tabs.length - 1;
+  else nextIndex = (index + (ev.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+  const next = tabs[nextIndex];
+  ev.preventDefault();
+  next.focus();
+  runAction(next);
+}
+
 function dashboardSearchFields(){
   return Array.prototype.filter.call(document.querySelectorAll('input[type="text"], input[type="search"], input:not([type])'),
     el => /search|filter|-q$|query/i.test(String(el.id || '') + ' ' + String(el.placeholder || '')));
@@ -183,9 +198,9 @@ function focusDashboardSearch(){
   }
   const any = dashboardSearchFields();
   if(any.length){
-    // The filters live in the Studio Kit tab; jumping there is more useful than
-    // focusing an invisible field, and saying so keeps the shortcut predictable.
-    toast('No search field on this tab — opening the Studio Kit tab.');
+    // Jump to the section that owns the first available search control rather
+    // than focusing an invisible field on another tab.
+    toast('No search field on this tab — opening the first search section.');
     const host = any[0].closest('.tab-pane');
     if(host && openTab(String(host.id || '').replace(/^tab-/, ''))){
       any[0].focus();
@@ -224,7 +239,7 @@ function onDashboardKeydown(ev){
     ev.preventDefault();
     KEY_CHORD = 'g';
     KEY_CHORD_TIMER = setTimeout(() => { KEY_CHORD = null; }, 1200);
-    toast('g… — press o for the Ops tab, w for the Workflow canvas');
+    toast('g… — press o for Operations, w for the Workflow canvas');
   }
 }
 
@@ -233,6 +248,8 @@ function bindKeyboardShortcuts(){
   if(KEYS_BOUND) return;
   KEYS_BOUND = true;
   document.addEventListener('keydown', onDashboardKeydown);
+  const nav = document.getElementById('primary-nav');
+  if(nav) nav.addEventListener('keydown', onTablistKeydown);
 }
 
 let BOOT = { local:false, token:'', bridgeDir:'roblox-bridge', mcpServerPath:'roblox-bridge/mcp_server.py', tools:[] };
@@ -414,7 +431,7 @@ async function runSelfTest(){
 }
 
 function openChat(){
-  // Kept for links and muscle memory: the chat now lives in tab 11, in place.
+  // Kept for links and muscle memory: the chat now lives in the grouped Control Center.
   showTab('chat');
 }
 
@@ -465,10 +482,23 @@ function reloadChatPane(){
 function showTab(name, btn){
   const pane = document.getElementById('tab-' + name);
   if(!pane) return toast('No tab named "' + name + '".');
-  document.querySelectorAll('.tab-pane').forEach(el => el.classList.remove('active'));
-  document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
+  const tabButton = btn || tabButtonFor(name);
+  document.querySelectorAll('.tab-pane').forEach(el => {
+    el.classList.remove('active');
+    el.setAttribute('aria-hidden', 'true');
+  });
+  document.querySelectorAll('.tab-btn').forEach(el => {
+    el.classList.remove('active');
+    el.setAttribute('aria-selected', 'false');
+    el.setAttribute('tabindex', '-1');
+  });
   pane.classList.add('active');
-  if(btn) btn.classList.add('active');
+  pane.setAttribute('aria-hidden', 'false');
+  if(tabButton){
+    tabButton.classList.add('active');
+    tabButton.setAttribute('aria-selected', 'true');
+    tabButton.setAttribute('tabindex', '0');
+  }
   if(name === 'plugin') loadPluginDashboard();
   if(name === 'chat') loadChatPane();
   if(name === 'virtual') refreshVirtualStages();
@@ -573,6 +603,7 @@ async function runLiveLuau(){
 
 const SAMPLE_ARGS = {
   survey_place: { includeSource: false },
+  search_tools: { query: 'localization', readOnlyOnly: true, limit: 20 },
   inspect_instance: { path: 'Workspace', depth: 2, descendantSummary: true },
   search_game_tree: { query: 'Spawn', root: 'game', limit: 30 },
   get_properties: { paths: ['Workspace'] },
@@ -590,6 +621,27 @@ const SAMPLE_ARGS = {
   synthesize_sound_effect: { preset: 'horror_heartbeat', saveToRepo: false },
   manage_plugin_and_playtest: { action: 'status' },
   audit_network_security: { includeStudio: true },
+  audit_localization: { entries: [{ key: 'reward', source: 'Earn {amount} coins', translations: { fr: 'Gagnez {amount} pièces' } }], locales: ['fr'] },
+  audit_luau_module_graph: { localDir: 'roblox-bridge', maxFiles: 100 },
+  audit_luau_api_compatibility: { localDir: 'roblox-bridge', maxFiles: 100 },
+  audit_datastore_safety: { localDir: 'roblox-bridge', maxFiles: 100 },
+  audit_wav_quality: { localDir: 'roblox-kit/assets/audio', maxFiles: 100 },
+  audit_png_assets: { localDir: 'roblox-kit/assets/images', maxFiles: 100 },
+  compare_runtime_samples: {
+    baseline: { schema: 'arena-runtime-samples/1', capture: {
+      scenarioId: 'sample-match', target: 'client', environment: 'local-device', deviceProfile: 'test-device',
+      runtimeVersion: '0.700.0', playerCount: 1, graphicsQuality: 'level-4', networkProfile: 'wired',
+      profiler: 'MicroProfiler', profilerVersion: '0.700.0', sampleIntervalSeconds: 1,
+      warmupSeconds: 10, durationSeconds: 30, placeRevision: 'before',
+    }, metrics: { clientFrameMs: { unit: 'ms', direction: 'lower_is_better', samples: [16, 17, 16.5, 17.2, 16.8] } } },
+    candidate: { schema: 'arena-runtime-samples/1', capture: {
+      scenarioId: 'sample-match', target: 'client', environment: 'local-device', deviceProfile: 'test-device',
+      runtimeVersion: '0.700.0', playerCount: 1, graphicsQuality: 'level-4', networkProfile: 'wired',
+      profiler: 'MicroProfiler', profilerVersion: '0.700.0', sampleIntervalSeconds: 1,
+      warmupSeconds: 10, durationSeconds: 30, placeRevision: 'after',
+    }, metrics: { clientFrameMs: { unit: 'ms', direction: 'lower_is_better', samples: [15.5, 16, 16.2, 16.1, 16.4] } } },
+    regressionThresholdPercent: 10,
+  },
   build_cutscene_sequence: { preset: 'boss_awakening', letterbox: true, buildInStudio: false },
   build_rig_animation: { preset: 'idle_breathe', name: 'WorkbenchClip', previewTime: 0, installInStudio: false },
   virtual_studio: { action: 'list' },
@@ -605,6 +657,212 @@ const SAMPLE_ARGS = {
   generate_sfx_soundbank: { pack: 'combat_pack', installInStudio: false },
   operator_chat: { action: 'history', limit: 25 }
 };
+
+const QUALITY_OUTPUT_STATUS = {
+  'qa-code-result': 'qa-code-status',
+  'qa-asset-result': 'qa-asset-status',
+  'qa-loc-result': 'qa-loc-status',
+  'qa-runtime-result': 'qa-runtime-status',
+};
+const QUALITY_BUSY = Object.create(null);
+
+function qualityStatusFor(payload, isError){
+  if(isError) return 'Tool returned an error; inspect the bounded response below.';
+  const coverage = payload && payload.coverage;
+  if(coverage && coverage.complete === false){
+    return 'Partial coverage' + (coverage.truncatedReason ? ' · ' + coverage.truncatedReason : '') + ' — review the coverage fields before interpreting findings.';
+  }
+  const hasFindings = payload && (
+    payload.ok === false ||
+    (Array.isArray(payload.issues) && payload.issues.length > 0) ||
+    (Array.isArray(payload.findings) && payload.findings.length > 0)
+  );
+  if(hasFindings) return 'Review findings below. A static audit is not runtime verification.';
+  return 'Completed. Check the response coverage and limitations before relying on it.';
+}
+
+function qualityStatusState(statusText, isError){
+  const normalized = String(statusText || '').toLowerCase();
+  if(isError || normalized.includes('could not') || normalized.includes('error')) return 'error';
+  if(normalized.includes('running') || normalized.includes('checking') || normalized.includes('comparing')) return 'running';
+  if(normalized.includes('partial') || normalized.includes('review findings') ||
+      normalized.includes('not performed') || normalized.includes('resolve the listed')) return 'review';
+  return 'complete';
+}
+
+function showQualityResult(outputId, statusText, value, isError){
+  const output = document.getElementById(outputId);
+  const status = document.getElementById(QUALITY_OUTPUT_STATUS[outputId] || '');
+  const state = qualityStatusState(statusText, isError);
+  if(output) {
+    output.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    output.dataset.state = state;
+  }
+  if(status){
+    status.textContent = statusText;
+    status.dataset.state = state;
+  }
+}
+
+function buildFolderQualityArgs(toolName){
+  const allowed = new Set([
+    'audit_luau_module_graph', 'audit_luau_api_compatibility', 'audit_datastore_safety',
+    'audit_png_assets', 'audit_wav_quality',
+  ]);
+  if(!allowed.has(toolName)) throw new Error('That tool is not a folder-based Quality Bench audit.');
+  const localDir = (document.getElementById('qa-local-dir').value || '').trim();
+  if(!localDir) throw new Error('Choose a local project folder first.');
+  const rawMax = Number(document.getElementById('qa-max-files').value || 100);
+  if(!Number.isInteger(rawMax) || rawMax < 1 || rawMax > 500) throw new Error('File cap must be an integer from 1 to 500.');
+  const args = { localDir, maxFiles: rawMax, cursor: 0, limit: 100, timeBudgetSeconds: 20 };
+  if(toolName === 'audit_png_assets') Object.assign(args, { maxDimension: 4096, maxPixels: 8388608 });
+  if(toolName === 'audit_wav_quality') Object.assign(args, {
+    silenceThresholdDbFS: -50, maxEdgeSilenceMs: 250, maxDcOffset: 0.05,
+  });
+  return args;
+}
+
+async function runFolderQualityAudit(toolName, outputId){
+  if(!Object.prototype.hasOwnProperty.call(QUALITY_OUTPUT_STATUS, outputId) ||
+      !['qa-code-result', 'qa-asset-result'].includes(outputId)) return;
+  if(QUALITY_BUSY[outputId]) return;
+  QUALITY_BUSY[outputId] = true;
+  showQualityResult(outputId, 'Running bounded, read-only ' + toolName + '…', 'Waiting for the local audit…', false);
+  try {
+    const args = buildFolderQualityArgs(toolName);
+    const res = await callMcp(toolName, args);
+    const payload = mcpStructured(res);
+    showQualityResult(outputId, qualityStatusFor(payload, !!(res && res.isError)), payload, !!(res && res.isError));
+  } catch(err){
+    showQualityResult(outputId, 'Could not run this audit.', String(err), true);
+  } finally {
+    QUALITY_BUSY[outputId] = false;
+  }
+}
+
+function onChangeLocalizationInput(){
+  const mode = document.getElementById('qa-loc-mode').value;
+  for(const [key, id] of [
+    ['csvText', 'qa-loc-csv-input'], ['csvPath', 'qa-loc-path-input'], ['entries', 'qa-loc-entries-input'],
+  ]){
+    const panel = document.getElementById(id);
+    if(panel) panel.hidden = key !== mode;
+  }
+}
+
+function buildLocalizationAuditArgs(){
+  const mode = document.getElementById('qa-loc-mode').value;
+  const locales = Array.from(new Set((document.getElementById('qa-locales').value || '')
+    .split(',').map(value => value.trim()).filter(Boolean)));
+  if(!locales.length || locales.length > 20) throw new Error('Enter between 1 and 20 exact locale keys, separated by commas.');
+  const args = { locales, cursor: 0, limit: 100 };
+  if(mode === 'csvText'){
+    const csvText = document.getElementById('qa-localization-csv').value || '';
+    if(!csvText.trim()) throw new Error('Paste a CSV export first.');
+    const bytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(csvText).length : csvText.length;
+    if(bytes > 2097152) throw new Error('CSV text exceeds the 2 MiB input limit.');
+    args.csvText = csvText;
+  } else if(mode === 'csvPath'){
+    const csvPath = (document.getElementById('qa-localization-path').value || '').trim();
+    if(!csvPath || !/\.csv$/i.test(csvPath)) throw new Error('Enter a local .csv path under an approved import root.');
+    args.csvPath = csvPath;
+  } else if(mode === 'entries'){
+    const parsed = JSON.parse(document.getElementById('qa-localization-entries').value || '{}');
+    const entries = Array.isArray(parsed) ? parsed : parsed && parsed.entries;
+    if(!Array.isArray(entries) || !entries.length || entries.length > 200){
+      throw new Error('Supply an entries array containing 1 to 200 entries.');
+    }
+    args.entries = entries;
+  } else {
+    throw new Error('Choose CSV text, CSV path or entries JSON.');
+  }
+  return args;
+}
+
+async function runLocalizationAudit(){
+  if(QUALITY_BUSY['qa-loc-result']) return;
+  QUALITY_BUSY['qa-loc-result'] = true;
+  showQualityResult('qa-loc-result', 'Checking the supplied localization data…', 'Running offline audit…', false);
+  try {
+    const res = await callMcp('audit_localization', buildLocalizationAuditArgs());
+    const payload = mcpStructured(res);
+    showQualityResult('qa-loc-result', qualityStatusFor(payload, !!(res && res.isError)), payload, !!(res && res.isError));
+  } catch(err){
+    showQualityResult('qa-loc-result', 'Could not run the localization audit.', String(err), true);
+  } finally {
+    QUALITY_BUSY['qa-loc-result'] = false;
+  }
+}
+
+function buildRuntimeSampleArgs(){
+  const baseline = JSON.parse(document.getElementById('qa-runtime-baseline').value || '{}');
+  const candidate = JSON.parse(document.getElementById('qa-runtime-candidate').value || '{}');
+  if(!baseline || Array.isArray(baseline) || typeof baseline !== 'object' ||
+      !candidate || Array.isArray(candidate) || typeof candidate !== 'object'){
+    throw new Error('Baseline and candidate must each be a JSON object.');
+  }
+  const regressionThresholdPercent = Number(document.getElementById('qa-runtime-threshold').value);
+  if(!Number.isFinite(regressionThresholdPercent) || regressionThresholdPercent < 0 || regressionThresholdPercent > 100){
+    throw new Error('Review threshold must be between 0 and 100 percent.');
+  }
+  return { baseline, candidate, regressionThresholdPercent };
+}
+
+async function runRuntimeSampleComparison(){
+  if(QUALITY_BUSY['qa-runtime-result']) return;
+  QUALITY_BUSY['qa-runtime-result'] = true;
+  showQualityResult('qa-runtime-result', 'Comparing caller-supplied distributions…', 'Checking sample records…', false);
+  try {
+    const res = await callMcp('compare_runtime_samples', buildRuntimeSampleArgs());
+    const payload = mcpStructured(res);
+    const status = res && res.isError ? qualityStatusFor(payload, true)
+      : (payload.comparable === false
+        ? 'Comparison not performed. Resolve the listed input/context mismatches before reviewing distributions.'
+        : 'Descriptive comparison complete. Matching labels and threshold signals are not proof of equivalent captures or causality.');
+    showQualityResult('qa-runtime-result', status, payload, !!(res && res.isError));
+  } catch(err){
+    showQualityResult('qa-runtime-result', 'Could not compare runtime samples.', String(err), true);
+  } finally {
+    QUALITY_BUSY['qa-runtime-result'] = false;
+  }
+}
+
+function filterTools(){
+  const select = document.getElementById('tool-select');
+  const query = String(document.getElementById('tool-filter').value || '').trim().toLowerCase();
+  const catalog = Array.isArray(BOOT.tools) ? BOOT.tools : [];
+  const matches = catalog.filter(tool => [
+    tool.name, tool.title, tool.description,
+    Array.isArray(tool.properties) ? tool.properties.join(' ') : '',
+  ].join(' ').toLowerCase().includes(query));
+  const previous = select.value;
+  select.replaceChildren();
+  const count = document.getElementById('tool-filter-count');
+  if(count) count.textContent = matches.length
+    ? matches.length + ' of ' + catalog.length + ' tools'
+    : (catalog.length ? 'No matches (0 of ' + catalog.length + ' tools)' : 'Tool catalog unavailable');
+  if(!matches.length){
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = catalog.length ? 'No matching tools' : 'No tools loaded';
+    empty.disabled = true;
+    select.appendChild(empty);
+    select.value = '';
+    document.getElementById('tool-desc').textContent = catalog.length
+      ? 'No tool matches this search. Clear the filter to browse the catalog.'
+      : 'The tool catalog is not available. Refresh after the bridge finishes loading.';
+    document.getElementById('tool-args').value = '{}';
+    return;
+  }
+  matches.forEach(tool => {
+    const option = document.createElement('option');
+    option.value = tool.name;
+    option.textContent = tool.name + (tool.readOnly ? ' (read-only)' : '');
+    select.appendChild(option);
+  });
+  select.value = matches.some(tool => tool.name === previous) ? previous : matches[0].name;
+  onSelectTool();
+}
 
 function onSelectTool(){
   const sel = document.getElementById('tool-select').value;
@@ -1220,7 +1478,7 @@ function tunnelHttpMcpConfig(url){
 }
 
 /* The tunnel card reflects the *live* tunnel from /api/ops, falling back to a URL
-   the operator typed into the prompts tab. With neither, it says so instead of
+   the operator typed into Handoff. With neither, it says so instead of
    emitting a config that cannot work. */
 function renderTunnelConfig(){
   const pre = document.getElementById('cfg-http-tunnel');
@@ -1236,7 +1494,7 @@ function renderTunnelConfig(){
   }
   pre.textContent = url
     ? JSON.stringify(tunnelHttpMcpConfig(url), null, 2)
-    : 'No public tunnel URL is known.\n\nStart the tunnel in the Ops tab (or paste its URL\ninto "Next-Agent Handoff & Prompts"), then copy this.\n\nThis card deliberately does not fall back to '
+    : 'No public tunnel URL is known.\n\nStart the tunnel in Operations (or paste its URL\ninto Handoff), then copy this.\n\nThis card deliberately does not fall back to '
       + window.location.origin + ': a config labelled "tunnel" that points at localhost\nfails on the remote client with an error that never mentions the tunnel.';
 }
 
@@ -1298,8 +1556,8 @@ codex mcp add roblox-studio -- python "${mcpPath}" --auto-install-plugin`;
     [".\\ab.ps1 audit-ui --path StarterGui", "Lint responsive UI bounds across Desktop, Tablet & Mobile"],
     [".\\ab.ps1 export-rbxmx StarterGui --out ./ui.rbxmx", "Export live Studio hierarchy to .rbxmx XML model file"],
     [".\\ab.ps1 template full_stud_ui_suite", "Install full HUD + Shop + Daily + Rebirth + Index + Economy"],
-    [".\\ab.ps1 install-module all --parent ReplicatedStorage.Shared", "Install all 19 reusable Luau modules (StudUI, ModernUI, WidgetKit, etc.)"],
-    [".\\ab.ps1 prefab ui_minimap_radar", "Spawn Minimap Radar / Ability Hotbar / Quest NPC / Kenney Shop prefab"],
+    [".\\ab.ps1 install-module all --parent ReplicatedStorage.Shared", "Install all 35 reusable Luau modules (StudUI, ModernUI, WidgetKit, etc.)"],
+    [".\\ab.ps1 prefab ui_minimap_radar", "Browse and spawn any of the 36 prefabs, including Minimap Radar / Ability Hotbar / Quest NPC / Kenney Shop"],
     [".\\ab.ps1 scenario --mode play --server-code \"return {ok=true}\"", "Run automated Play Solo test & stop cleanly"]
   ];
   document.getElementById('cmd-list').innerHTML = cmds.map(([c, d]) => `
@@ -1321,7 +1579,7 @@ function renderPrompts(){
      live tunnel from /api/ops, then a URL the operator typed, then a placeholder
      that cannot be mistaken for something that works. */
   const typedUrl = String((document.getElementById('tunnel-url') || {}).value || '').trim();
-  const pubUrl = (LAST_TUNNEL.publicUrl || typedUrl || '<NO_TUNNEL_URL — start it in the Ops tab>')
+  const pubUrl = (LAST_TUNNEL.publicUrl || typedUrl || '<NO_TUNNEL_URL — start it in Operations>')
     .replace(/\/+$/, '');
 
   const prompts = [
@@ -1353,7 +1611,7 @@ Start by running a quick recon (\`.\\ab.ps1 state\` and \`.\\ab.ps1 survey\`) so
 - Auth Header: \`Authorization: Bearer ${tok}\` (or \`X-Arena-Token: ${tok}\`)
 - Native MCP Streamable HTTP Endpoint: \`POST ${pubUrl}/mcp\` (MCP tools, bundled skills, multimodal 3D viewport vision, 3D physics auditor, runtime mesh capability probe, .rbxlx place export, 14 LiveOps/Monetization systems, 520 3D models, 3,705 raster images + 50 LDR skies (300 cube faces), 45 CC0 WAVs, 4,811 cloud icons)
 - Agent Onboarding & Live State Endpoint: \`GET ${pubUrl}/api/agent-guide\`
-- Built-in Repo Kit: call \`browse_kit\` for bundled skills, 19 modules, 6 templates, 20 prefabs, 3,755 image/sky-face files, 50 LDR sky panoramas, 520 models, and 45 CC0 audio files. Use \`search_assets\` for paginated type/category/source/license/provenance filters; exact Git blob matches and pack-level attestations are distinguished. Send supported images/audio/models into Studio with \`import_image\`, \`import_audio\`, and \`import_rbxmx\`.
+- Built-in Repo Kit: call \`browse_kit\` for bundled skills, 35 modules, 6 templates, 36 prefabs, 3,705 images, 50 LDR sky panoramas, 520 models, and 45 CC0 audio files. Use \`search_assets\` for paginated type/category/source/license/provenance filters; exact Git blob matches and pack-level attestations are distinguished. Send supported images/audio/models into Studio with \`import_image\`, \`import_audio\`, and \`import_rbxmx\`.
 
 Rules of engagement:
 1. Inspect live ground truth first (\`get_studio_state\`, \`survey_place\` with \`includeSource=false\`, and \`browse_kit\`).
@@ -1441,7 +1699,7 @@ function renderTips(){
     ["Always Pre-Flight Luau with `luau_check`",
      "In non-strict Luau, deleting a helper function leaves callers compiling cleanly while crashing at runtime with `attempt to call a nil value`. `luau_check` runs both `luau-compile` and `luau-analyze` to catch undefined globals before code ever reaches Studio."],
     ["Open Script Editor Tabs & >200 KB Scripts",
-     "ArenaBridge v4.1.0 uses `ScriptEditorService:GetEditorSource` and `UpdateSourceAsync` with CRLF -> LF normalization instead of raw `.Source` assignment — safely supporting scripts over 200 KB and keeping open Studio tabs synchronized without cursor corruption."],
+     "The bridge uses `ScriptEditorService:GetEditorSource` and `UpdateSourceAsync` with CRLF -> LF normalization instead of raw `.Source` assignment — safely supporting scripts over 200 KB and keeping open Studio tabs synchronized without cursor corruption."],
     ["Single-Step Undo (`Ctrl+Z`) + Multi-Script Snapshots",
      "Every mutating tool wraps inside a `ChangeHistoryService` recording so one `Ctrl+Z` in Studio undoes an entire build or batch sync. Before sweeping refactors, call `manage_snapshots(action='create')` for instant 1-command rollback."],
     ["Toolbox Asset Review Boundary",
@@ -1449,12 +1707,12 @@ function renderTips(){
     ["Zero-Drift Local Folder <-> Studio Workflow",
      "`drift_and_sync` computes identical 53-bit-safe 32-bit FNV-1a hashes in Python and Luau. Always run `mode='check'` first to inspect modified/local-only/studio-only scripts before running `mode='push'` or `mode='pull'`."],
     ["Keyboard Shortcuts (P5-U3)",
-     "`/` focuses a search field (the filters live in the Studio Kit tab, so on another tab it says so and jumps there), `r` re-reads the bridge (jobs, ops, posture, fleet, bus), `g` then `o` opens the Ops tab, and `g` then `w` opens the Workflow canvas. None of them fire while you are typing in a field, and none fire with Ctrl/Cmd/Alt held, so Ctrl+R is still the browser's reload."],
-    ["Workflow Canvas (tab 9) — push and pull agent work",
+     "`/` focuses a visible search field, or opens the section with the first search field if this tab has none, `r` re-reads the bridge (jobs, ops, posture, fleet, bus), `g` then `o` opens Operations, and `g` then `w` opens the Workflow canvas. Arrow keys, Home and End move through grouped tabs when the tab strip is focused. None of these shortcuts fire while you are typing in a field or with Ctrl/Cmd/Alt held, so Ctrl+R remains the browser's reload."],
+    ["Workflow Canvas — push and pull agent work",
      "One board of every agent and task: agents on the left, tasks in queued / active / blocked / needs-review / done lanes, with the assignment and dependency edges drawn between them. It is not a read-only picture — **push** work onto an agent (Push work, or a card's Assign / Directive controls), **pull** a finished result off the board into the tray, then Approve it or Request changes. Drag cards to place them (the layout is remembered per browser, and Auto layout puts them back). `GET`/`POST /api/workflow` and the `workflow_board` MCP tool hit the same board, so an agent and the operator see identical state."],
-    ["Security Posture Panel (Ops tab)",
-     "The first card in the Ops tab is `GET /api/policy` — the same `policy_report()` behind `mcp://bridge/policy` and `bridge_ops {\"action\":\"policy\"}`, so the three cannot disagree. The red banner fires only on `auth.mode == \"open\"` or `confirmGate.mode == \"off\"`; everything else is a colour-coded risk row with its fix. `riskLevel` is the worst *actionable* finding, so `ok` never hides a review or info row. If the report cannot be read the panel says UNAVAILABLE instead of keeping stale numbers, because green cards that no longer describe the bridge are worse than none."],
-    ["MCP Config Per Transport (Commands tab)",
+    ["Security Posture Panel (Operations)",
+     "The first card in Operations is `GET /api/policy` — the same `policy_report()` behind `mcp://bridge/policy` and `bridge_ops {\"action\":\"policy\"}`, so the three cannot disagree. The red banner fires only on `auth.mode == \"open\"` or `confirmGate.mode == \"off\"`; everything else is a colour-coded risk row with its fix. `riskLevel` is the worst *actionable* finding, so `ok` never hides a review or info row. If the report cannot be read the panel says UNAVAILABLE instead of keeping stale numbers, because green cards that no longer describe the bridge are worse than none."],
+    ["MCP Config Per Transport (MCP Setup)",
      "Three configs, each with the URL it actually means: `stdio` (python + `mcp_server.py`, for Claude Code / Cursor / Claude Desktop), Streamable HTTP for *this machine* (the origin this page was served from), and Streamable HTTP for the *public tunnel* (the live URL from `/api/ops`). The tunnel card refuses to fall back to localhost — a config labelled tunnel that points at 127.0.0.1 fails remotely with an error that never mentions the tunnel."],
     ["Why the Bridge Runs on Your Machine (Not Inside Cloud Preview URLs)",
      "Cloud sandbox preview hosts require browser session headers that Roblox Studio `HttpService` cannot attach. Running `server.py` locally on `:8077` works out-of-the-box for all local MCP clients, and adding `--tunnel` exposes `/mcp` + `/api/*` cleanly when a remote cloud agent needs direct access."]
@@ -2301,9 +2559,9 @@ async function loadKitGallery(){
     const setKpi = (id, v) => { const el = document.getElementById(id); if(el) el.textContent = v.toLocaleString(); };
     setKpi('kit-cnt-assets', totalLicensed || 4320);
     setKpi('kit-cnt-icons', data.cloudIconsCount || 4811);
-    setKpi('kit-cnt-modules', modules.length || 25);
-    setKpi('kit-cnt-systems', systems.length || 20);
-    setKpi('kit-cnt-prefabs', prefabs.length || 26);
+    setKpi('kit-cnt-modules', modules.length || 35);
+    setKpi('kit-cnt-systems', systems.length || 27);
+    setKpi('kit-cnt-prefabs', prefabs.length || 36);
     setKpi('kit-cnt-models', ALL_KIT_MODELS.length || 520);
 
     const catCounts = data.imageCategories || {};
@@ -2428,11 +2686,7 @@ async function initBoot(){
         'This credential is ' + (BOOT.role || 'read') + '-scoped, so admin surfaces stay locked. '
         + 'Paste the owner token from bridge.token for full access.');
     }
-    const sel = document.getElementById('tool-select');
-    sel.innerHTML = BOOT.tools.map(t =>
-      `<option value="${esc(t.name)}">${esc(t.name)}${t.readOnly ? ' (read-only)' : ''}</option>`
-    ).join('');
-    onSelectTool();
+    filterTools();
   } catch(_){}
   bindViewportInteractiveControls();
   bindKeyboardShortcuts();
@@ -2452,11 +2706,11 @@ async function loadPluginDashboard(){
     const setEl = (id, v) => { const el = document.getElementById(id); if(el) el.textContent = v; };
     setEl('plg-bundled-ver', 'v' + (d.bundledPluginVersion || PAGE_VERSION));
     setEl('plg-peer-cnt', (d.onlinePeerCount || 0) + ' online');
-    setEl('plg-compat-state', d.outdatedPeerCount > 0 ? (d.outdatedPeerCount + ' outdated') : 'All v6 Up-to-Date');
+    setEl('plg-compat-state', d.outdatedPeerCount > 0 ? (d.outdatedPeerCount + ' outdated') : 'All up-to-date');
     const ptActive = d.playtestState && d.playtestState.playtestActive;
     setEl('plg-playtest-state', ptActive ? 'RUNNING (' + (d.playtestState.serverPeersOnline || 0) + ' srv)' : 'Idle / Clean');
     const tel = d.livePluginTelemetry || {};
-    setEl('plg-dockwidget', tel.dashboardAvailable ? 'DockWidget v6 Ready' : (d.onlinePeerCount ? 'Toolbar Active' : 'Connect Studio'));
+    setEl('plg-dockwidget', tel.dashboardAvailable ? 'DockWidget Ready' : (d.onlinePeerCount ? 'Toolbar Active' : 'Connect Studio'));
     setEl('plg-jobs-run', String(tel.jobsProcessed != null ? tel.jobsProcessed : 0));
 
     const ptb = document.getElementById('plg-peer-table');
@@ -2470,7 +2724,7 @@ async function loadPluginDashboard(){
           <td><code>${esc(p.dm)}</code></td>
           <td>${esc(p.place || '')}</td>
           <td><code>v${esc(p.pluginVersion || '?')}</code></td>
-          <td class="${p.upToDate ? 's-done' : 's-error'}">${p.upToDate ? '&#10003; v6 Up-to-Date' : '&#9888; Update to v' + esc(d.bundledPluginVersion || PAGE_VERSION)}</td>
+          <td class="${p.upToDate ? 's-done' : 's-error'}">${p.upToDate ? '&#10003; Current' : '&#9888; Update to v' + esc(d.bundledPluginVersion || PAGE_VERSION)}</td>
         </tr>`).join('');
       }
     }
@@ -2590,8 +2844,8 @@ async function evictGhostPeersUI(){
   }
 }
 
-async function runV6ToolPreview(toolName, argsObj){
-  const out = document.getElementById('v6-tool-out');
+async function runFeatureToolPreview(toolName, argsObj){
+  const out = document.getElementById('feature-tool-out');
   if(out) out.textContent = `Running ${toolName}…`;
   try {
     const res = await callMcp(toolName, argsObj);
@@ -2649,10 +2903,10 @@ async function tick(){
     } else {
       ptb.innerHTML = peers.map(p => {
         const pv = String(p.pluginVersion || '?');
-        const isV6 = pv.startsWith('6.');
-        const pvBadge = isV6
+        const isCurrent = pv === PAGE_VERSION;
+        const pvBadge = isCurrent
           ? `<span class="s-done">v${esc(pv)} &#10003;</span>`
-          : `<span class="s-error" title="Update ArenaBridge.lua to v${PAGE_VERSION} in Tab 8">v${esc(pv)} &#9888;</span>`;
+          : `<span class="s-error" title="Update ArenaBridge.lua to v${PAGE_VERSION} from Plugin &amp; Playtest">v${esc(pv)} &#9888;</span>`;
         return `<tr>
           <td><code>${esc(p.peerId)}</code></td>
           <td><code>${esc(p.dm)}</code></td>
@@ -3243,7 +3497,7 @@ async function copyMcpConfig(transport){
       // renderTunnelConfig() for why the fallback was wrong.
       const ops = await opsJson('/api/ops');
       const url = String(((ops.tunnel || {}).publicUrl) || '').trim();
-      if(!url) throw new Error('Tunnel is not online — start it in the Ops tab, then copy. '
+      if(!url) throw new Error('Tunnel is not online — start it in Operations, then copy. '
         + 'Refusing to hand out a localhost URL labelled "tunnel".');
       await copyText(JSON.stringify(tunnelHttpMcpConfig(url), null, 2));
       return toast('Copied the tunnel config for ' + url + '.');
@@ -3373,7 +3627,7 @@ initBoot().then(() => { tick(); refreshOps(); refreshBus(); refreshFleet(); refr
   setInterval(refreshDirectChat, 2500);
   setInterval(() => {
     const active = document.getElementById('tab-ops').classList.contains('active');
-    // P5-U1: the posture panel refreshes with the rest of the Ops tab, so it cannot
+    // P5-U1: the posture panel refreshes with the Operations section, so it cannot
     // sit there describing a bridge configuration that changed ten minutes ago.
     if(active){ refreshOps(); refreshPolicy(); refreshBus(); }
   }, 4000);

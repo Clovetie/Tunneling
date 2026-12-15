@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-server.py — Multi-Peer HTTP Bridge + Native Streamable HTTP MCP Server (v6.1.0)
+server.py — Multi-Peer HTTP Bridge + Native Streamable HTTP MCP Server (v7.0.0)
 
 Runs locally on your PC (127.0.0.1:8077 by default) with ZERO pip dependencies.
 Simultaneously serves:

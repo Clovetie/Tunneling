@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/static/dashboard.css?v=__BRIDGE_ASSET_HASH__"></head><body>
 
-<header>
+<header class="app-header">
   <h1><span class="logo" aria-hidden="true"></span><span class="brand">Roblox Studio MCP &amp; Bridge</span> <span class="sub">v__BRIDGE_VERSION__</span></h1>
   <span id="status" class="pill off live">checking&hellip;</span>
   <span id="fleet-badge" class="pill info-pill" style="display:none">0 studios</span>
@@ -44,25 +44,49 @@
   <button class="primary sm" data-act="reload">Reload</button>
 </div>
 
-<nav>
-  <button class="tab-btn active" data-act="showTab" data-args='["monitor"]' data-act-el>1. Live Monitor</button>
-  <button class="tab-btn" data-act="showTab" data-args='["kit"]' data-act-el>2. Image Importer &amp; Studio Kit</button>
-  <button class="tab-btn" data-act="showTab" data-args='["prompts"]' data-act-el>3. Next-Agent Handoff &amp; Prompts</button>
-  <button class="tab-btn" data-act="showTab" data-args='["commands"]' data-act-el>4. Commands &amp; MCP Config</button>
-  <button class="tab-btn" data-act="showTab" data-args='["playground"]' data-act-el>5. Live Tool &amp; Luau Runner</button>
-  <button class="tab-btn" data-act="showTab" data-args='["tips"]' data-act-el>6. Helpful Tips &amp; Gotchas</button>
-  <button class="tab-btn" data-act="showTab" data-args='["ops"]' data-act-el>7. Ops Console &amp; Agent Bus</button>
-  <button class="tab-btn" data-act="showTab" data-args='["plugin"]' data-act-el>8. Studio Plugin &amp; Playtest v6</button>
-  <button class="tab-btn" data-act="showTab" data-args='["workflow"]' data-act-el>9. Workflow Canvas</button>
-  <button class="tab-btn" data-act="showTab" data-args='["facility"]' data-act-el>10. Facility</button>
-  <button class="tab-btn" data-act="showTab" data-args='["chat"]' data-act-el title="Discord-style agent chat: servers, channels and the live roster">&#128172; 11. Agent Chat</button>
-  <button class="tab-btn" data-act="showTab" data-args='["virtual"]' data-act-el title="Create, preflight, preview and export local place drafts before a separately gated Open Cloud upload">12. Virtual Draft Studio</button>
+<nav id="primary-nav" class="primary-nav" role="tablist" aria-label="Control Center sections">
+  <div class="nav-group" role="presentation">
+    <span class="nav-group-label">Build</span>
+    <button id="nav-monitor" class="tab-btn active" role="tab" aria-selected="true" tabindex="0" aria-controls="tab-monitor" data-act="showTab" data-args='["monitor"]' data-act-el>Overview</button>
+    <button id="nav-kit" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-kit" data-act="showTab" data-args='["kit"]' data-act-el>Studio Kit</button>
+    <button id="nav-virtual" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-virtual" data-act="showTab" data-args='["virtual"]' data-act-el title="Create, preflight, preview and export local place drafts before a separately gated Open Cloud upload">Virtual Studio</button>
+    <button id="nav-quality" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-quality" data-act="showTab" data-args='["quality"]' data-act-el title="Run bounded, read-only local QA audits and compare caller-collected runtime samples">Quality Bench</button>
+  </div>
+  <div class="nav-group" role="presentation">
+    <span class="nav-group-label">Operate</span>
+    <button id="nav-ops" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-ops" data-act="showTab" data-args='["ops"]' data-act-el>Operations</button>
+    <button id="nav-plugin" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-plugin" data-act="showTab" data-args='["plugin"]' data-act-el>Plugin &amp; Playtest</button>
+    <button id="nav-playground" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-playground" data-act="showTab" data-args='["playground"]' data-act-el>Tool Runner</button>
+    <button id="nav-commands" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-commands" data-act="showTab" data-args='["commands"]' data-act-el>MCP Setup</button>
+  </div>
+  <div class="nav-group" role="presentation">
+    <span class="nav-group-label">Coordinate</span>
+    <button id="nav-workflow" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-workflow" data-act="showTab" data-args='["workflow"]' data-act-el>Workflow</button>
+    <button id="nav-facility" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-facility" data-act="showTab" data-args='["facility"]' data-act-el>Facility</button>
+    <button id="nav-chat" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-chat" data-act="showTab" data-args='["chat"]' data-act-el title="Agent chat: servers, channels and the live roster">Agent Chat</button>
+  </div>
+  <div class="nav-group" role="presentation">
+    <span class="nav-group-label">Guides</span>
+    <button id="nav-prompts" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-prompts" data-act="showTab" data-args='["prompts"]' data-act-el>Handoff</button>
+    <button id="nav-tips" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-tips" data-act="showTab" data-args='["tips"]' data-act-el>Tips</button>
+  </div>
 </nav>
 
 <main>
-  <!-- ==================== TAB 1: LIVE MONITOR ==================== -->
-  <section id="tab-monitor" class="tab-pane active">
-    <div class="grid">
+  <!-- ==================== LIVE WORKSPACE OVERVIEW ==================== -->
+  <section id="tab-monitor" class="tab-pane active" role="tabpanel" aria-labelledby="nav-monitor" aria-hidden="false" tabindex="0">
+    <div class="page-heading monitor-heading">
+      <div>
+        <span class="eyebrow">STUDIO CONTROL PLANE</span>
+        <h2>Live workspace</h2>
+        <p class="sub">A real-time view of connected Studio peers, MCP activity and the current place. Offline previews and audits are clearly labeled in their workbenches.</p>
+      </div>
+      <div class="page-heading-actions">
+        <button class="sm" data-act="refreshDashboard">Refresh overview</button>
+        <button class="sm primary" data-act="showTab" data-args='["quality"]'>Open Quality Bench</button>
+      </div>
+    </div>
+    <div class="grid monitor-stats">
       <div class="card"><div class="k">Studio Peers</div><div class="v" id="c-peers">0 online</div></div>
       <div class="card"><div class="k">MCP Tools</div><div class="v" id="c-tools">—</div></div>
       <div class="card"><div class="k">Queued</div><div class="v" id="c-queued">0</div></div>
@@ -180,14 +204,24 @@
     </table>
   </section>
 
-  <!-- ==================== TAB 2: IMAGE IMPORTER & STUDIO KIT ==================== -->
-  <section id="tab-kit" class="tab-pane">
-    <div class="grid" style="margin-bottom:16px">
+  <!-- ==================== STUDIO KIT ==================== -->
+  <section id="tab-kit" class="tab-pane" role="tabpanel" aria-labelledby="nav-kit" aria-hidden="true" tabindex="0">
+    <div class="page-heading">
+      <div>
+        <span class="eyebrow">ASSETS &amp; BUILDING BLOCKS</span>
+        <h2>Studio Kit</h2>
+        <p class="sub">Reusable modules, prefabs, licensed assets and generation tools. Preview locally before choosing an explicit Studio write.</p>
+      </div>
+      <div class="page-heading-actions">
+        <button class="sm" data-act="showTab" data-args='["quality"]'>Open Quality Bench</button>
+      </div>
+    </div>
+    <div class="grid kit-stats" style="margin-bottom:16px">
       <div class="card"><div class="k">Licensed Registry</div><div class="v" id="kit-cnt-assets">4,320</div></div>
       <div class="card"><div class="k">Cloud Icons</div><div class="v" id="kit-cnt-icons">4,811</div></div>
-      <div class="card"><div class="k">Luau Modules</div><div class="v" id="kit-cnt-modules">25</div></div>
-      <div class="card"><div class="k">Drop-In Systems</div><div class="v" id="kit-cnt-systems">20</div></div>
-      <div class="card"><div class="k">Prefabs</div><div class="v" id="kit-cnt-prefabs">26</div></div>
+      <div class="card"><div class="k">Luau Modules</div><div class="v" id="kit-cnt-modules">35</div></div>
+      <div class="card"><div class="k">Drop-In Systems</div><div class="v" id="kit-cnt-systems">27</div></div>
+      <div class="card"><div class="k">Prefabs</div><div class="v" id="kit-cnt-prefabs">36</div></div>
       <div class="card"><div class="k">3D .rbxmx Models</div><div class="v" id="kit-cnt-models">520</div></div>
     </div>
 
@@ -370,7 +404,7 @@
       </div>
 
       <div class="card">
-        <h2>20 Drop-In Server/Client Game Systems (<code>roblox-kit/systems/</code>)</h2>
+        <h2>27 Drop-In Server/Client Game Systems (<code>roblox-kit/systems/</code>)</h2>
         <div class="sub" style="margin-bottom:8px">Horror Director, Co-op Round Survival, Stamina/Stealth, Slot Inventory, Ability Combat, Dynamic Weather, LiveOps, Monetization &amp; ProfileStore Data.</div>
         <div id="dropin-system-list" style="display:flex;flex-direction:column;gap:6px;max-height:360px;overflow:auto"></div>
       </div>
@@ -411,7 +445,7 @@
       </div>
 
       <div class="card">
-        <h2>25 Reusable Luau Gameplay &amp; UI Modules (<code>roblox-kit/modules/</code>)</h2>
+        <h2>35 Reusable Luau Gameplay &amp; UI Modules (<code>roblox-kit/modules/</code>)</h2>
         <div class="sub" style="margin-bottom:8px">StateMachine, CooldownManager, LootTable, QuestTracker, CombatPipeline, DungeonGenerator, StudUI, ModernUI, Maid, Signal &amp; more.</div>
         <div id="module-list" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:6px;max-height:320px;overflow:auto"></div>
       </div>
@@ -420,7 +454,7 @@
     <div class="card">
       <div class="prompt-head">
         <div>
-          <h2>26 Prefabs &amp; Drag-and-Drop <code>.rbxmx</code> Models (<code>roblox-kit/prefabs/</code> &amp; <code>models/</code>)</h2>
+          <h2>36 Prefabs &amp; Drag-and-Drop <code>.rbxmx</code> Models (<code>roblox-kit/prefabs/</code> &amp; <code>models/</code>)</h2>
           <div class="sub">Spawn directly into Studio OR export any live Studio path to a standalone <code>.rbxmx</code> model file.</div>
         </div>
         <div style="display:flex;gap:6px;align-items:center">
@@ -432,8 +466,8 @@
     </div>
   </section>
 
-  <!-- ==================== TAB 3: NEXT-AGENT PROMPTS ==================== -->
-  <section id="tab-prompts" class="tab-pane">
+  <!-- ==================== HANDOFF & PROMPTS ==================== -->
+  <section id="tab-prompts" class="tab-pane" role="tabpanel" aria-labelledby="nav-prompts" aria-hidden="true" tabindex="0">
     <div class="card" style="margin-bottom:16px">
       <div class="prompt-head" style="align-items:center;flex-wrap:wrap">
         <div>
@@ -461,8 +495,8 @@
     <div class="two-col" id="prompt-grid"></div>
   </section>
 
-  <!-- ==================== TAB 3: COMMANDS & MCP CONFIG ==================== -->
-  <section id="tab-commands" class="tab-pane">
+  <!-- ==================== MCP SETUP ==================== -->
+  <section id="tab-commands" class="tab-pane" role="tabpanel" aria-labelledby="nav-commands" aria-hidden="true" tabindex="0">
     <div class="two-col">
       <div class="prompt-card">
         <div class="prompt-head">
@@ -519,8 +553,8 @@
     </div>
   </section>
 
-  <!-- ==================== TAB 4: LIVE TOOL & LUAU RUNNER ==================== -->
-  <section id="tab-playground" class="tab-pane">
+  <!-- ==================== TOOL RUNNER ==================== -->
+  <section id="tab-playground" class="tab-pane" role="tabpanel" aria-labelledby="nav-playground" aria-hidden="true" tabindex="0">
     <div class="two-col">
       <div class="prompt-card">
         <h3>Run Live Luau in Roblox Studio</h3>
@@ -545,19 +579,24 @@
       <div class="prompt-card">
         <h3>Invoke MCP Tools Directly</h3>
         <div class="sub" id="tool-desc">Select any MCP tool to inspect its fields and call it over <code>POST /mcp</code>.</div>
-        <div style="display:flex;gap:8px;align-items:center">
-          <select id="tool-select" data-act="onSelectTool" data-act-on="change"></select>
+        <label class="tool-picker" for="tool-filter">
+          <span class="sub">Find by tool name or capability</span>
+          <input id="tool-filter" type="search" placeholder="e.g. localization, DataStore, animation" autocomplete="off" data-act="filterTools" data-act-on="input">
+        </label>
+        <div class="tool-runner-row">
+          <select id="tool-select" aria-label="MCP tool" data-act="onSelectTool" data-act-on="change"></select>
           <button class="primary" data-act="callSelectedTool">Call MCP Tool</button>
         </div>
+        <div id="tool-filter-count" class="sub" role="status" aria-live="polite">Loading tool catalog…</div>
         <textarea id="tool-args">{}</textarea>
         <pre id="tool-out">Structured MCP output will appear here.</pre>
       </div>
     </div>
   </section>
 
-  <!-- ==================== TAB 5: HELPFUL TIPS & GOTCHAS ==================== -->
-  <!-- ==================== TAB 7: OPS CONSOLE & AGENT BUS ==================== -->
-  <section id="tab-ops" class="tab-pane">
+  <!-- ==================== GUIDES & TIPS ==================== -->
+  <!-- ==================== OPERATIONS ==================== -->
+  <section id="tab-ops" class="tab-pane" role="tabpanel" aria-labelledby="nav-ops" aria-hidden="true" tabindex="0">
     <!-- P5-U1: the posture report where an operator will actually see it. Same
          BridgeState.policy_report() as mcp://bridge/policy and
          bridge_ops {"action":"policy"}, so the three surfaces cannot disagree. -->
@@ -715,18 +754,18 @@
     </div>
   </section>
 
-  <section id="tab-tips" class="tab-pane">
+  <section id="tab-tips" class="tab-pane" role="tabpanel" aria-labelledby="nav-tips" aria-hidden="true" tabindex="0">
     <div class="two-col" id="tips-grid"></div>
   </section>
 
-  <!-- ==================== TAB 8: STUDIO PLUGIN & PLAYTEST V6 ==================== -->
-  <section id="tab-plugin" class="tab-pane">
+  <!-- ==================== PLUGIN & PLAYTEST ==================== -->
+  <section id="tab-plugin" class="tab-pane" role="tabpanel" aria-labelledby="nav-plugin" aria-hidden="true" tabindex="0">
     <div class="grid" style="margin-bottom:14px">
       <div class="card"><div class="k">Bundled Plugin</div><div class="v" id="plg-bundled-ver">v__BRIDGE_VERSION__</div></div>
       <div class="card"><div class="k">Connected Peers</div><div class="v" id="plg-peer-cnt">0 online</div></div>
       <div class="card"><div class="k">Version Status</div><div class="v" id="plg-compat-state">Checking&hellip;</div></div>
       <div class="card"><div class="k">Playtest State</div><div class="v" id="plg-playtest-state">Idle</div></div>
-      <div class="card"><div class="k">In-Studio UI</div><div class="v" id="plg-dockwidget">DockWidget v6</div></div>
+      <div class="card"><div class="k">In-Studio UI</div><div class="v" id="plg-dockwidget">Checking&hellip;</div></div>
       <div class="card"><div class="k">Plugin Jobs Run</div><div class="v" id="plg-jobs-run">0</div></div>
     </div>
 
@@ -735,7 +774,7 @@
         <div class="prompt-head">
           <div>
             <h3>Studio Plugin Version &amp; Fleet Upgrade Center (<code>ArenaBridge.lua v__BRIDGE_VERSION__</code>)</h3>
-            <div class="sub">Compares every connected Studio peer&rsquo;s <code>pluginVersion</code> against bundled <code>v__BRIDGE_VERSION__</code>. Includes the new in-Studio <code>ArenaBridgeDashboardV6</code> DockWidget panel, <code>plugin_info</code> telemetry, and <code>/api/poll?goodbye=1</code> instant peer eviction.</div>
+            <div class="sub">Compares every connected Studio peer&rsquo;s <code>pluginVersion</code> against bundled <code>v__BRIDGE_VERSION__</code>. Includes the in-Studio <code>ArenaBridgeDashboardV6</code> DockWidget panel, <code>plugin_info</code> telemetry, and <code>/api/poll?goodbye=1</code> instant peer eviction.</div>
           </div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button class="sm primary" data-act="downloadPluginFile">&#11015; Download ArenaBridge.lua v__BRIDGE_VERSION__</button>
@@ -770,21 +809,21 @@
     <div class="prompt-card" style="margin-bottom:14px">
       <div class="prompt-head">
         <div>
-          <h3>V6 Systems, Web UI Importer, Mesh-First &amp; De-Slop Quick-Launcher (118 Total MCP Tools)</h3>
-          <div class="sub">Test-drive the V6 tools (<code>import_ui_from_web</code>, <code>export_ui_to_web</code>, <code>de_slop_audit</code>, <code>spawn_kit_mesh</code>, <code>kitbash_mesh_prop</code>, <code>build_vfx_emitter</code>, <code>build_combat_hitbox</code>, <code>configure_camera_rig</code>, <code>generate_sfx_soundbank</code>, <code>operator_chat</code>, <code>audit_network_security</code>, <code>build_cutscene_sequence</code>, <code>generate_ui_theme_pack</code>, <code>manage_plugin_and_playtest</code>) + 33 reusable Luau modules.</div>
+          <h3>Feature quick-launcher <span class="pill info-pill">120 MCP tools</span></h3>
+          <div class="sub">Preview selected UI, mesh, VFX, combat, camera and audio-generation tools here. The full catalog is available in Tool Runner; the new offline localization, Luau, DataStore, PNG, WAV and runtime-sample checks are grouped in Quality Bench.</div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button class="sm primary" data-act="runV6ToolPreview" data-args='["import_ui_from_web", {"preset": "rpg_hud", "deSlop": true, "installInStudio": false}]'>&#127760; Import UI from Web</button>
-          <button class="sm primary" data-act="runV6ToolPreview" data-args='["export_ui_to_web", {"path": "StarterGui", "deSlop": true}]'>&#128228; Export UI to Web</button>
-          <button class="sm primary" data-act="runV6ToolPreview" data-args='["de_slop_audit", {"texts": ["Furthermore \u2014 delve into this seamless quest!"], "includeStudio": true}]'>&#10024; De-Slop Audit</button>
-          <button class="sm primary" data-act="runV6ToolPreview" data-args='["kitbash_mesh_prop", {"preset": "runic_obelisk", "scale": 1.2, "spawnInStudio": false}]'>&#128142; Kitbash 3D Mesh Prop</button>
-          <button class="sm primary" data-act="runV6ToolPreview" data-args='["build_combat_hitbox", {"preset": "melee_combo", "installInStudio": false}]'>&#9876; Build Combat Hitbox</button>
-          <button class="sm primary" data-act="runV6ToolPreview" data-args='["configure_camera_rig", {"preset": "over_shoulder_action", "installInStudio": false}]'>&#127909; Configure Camera Rig</button>
-          <button class="sm primary" data-act="runV6ToolPreview" data-args='["generate_sfx_soundbank", {"pack": "combat_pack", "installInStudio": false}]'>&#128266; Generate SFX Bank</button>
-          <button class="sm primary" data-act="runV6ToolPreview" data-args='["build_vfx_emitter", {"preset": "portal_swirl", "burstCount": 32, "buildInStudio": false}]'>&#9889; Build VFX Emitter</button>
+          <button class="sm primary" data-act="runFeatureToolPreview" data-args='["import_ui_from_web", {"preset": "rpg_hud", "deSlop": true, "installInStudio": false}]'>&#127760; Import UI from Web</button>
+          <button class="sm primary" data-act="runFeatureToolPreview" data-args='["export_ui_to_web", {"path": "StarterGui", "deSlop": true}]'>&#128228; Export UI to Web</button>
+          <button class="sm primary" data-act="runFeatureToolPreview" data-args='["de_slop_audit", {"texts": ["Furthermore \u2014 delve into this seamless quest!"], "includeStudio": true}]'>&#10024; De-Slop Audit</button>
+          <button class="sm primary" data-act="runFeatureToolPreview" data-args='["kitbash_mesh_prop", {"preset": "runic_obelisk", "scale": 1.2, "spawnInStudio": false}]'>&#128142; Kitbash 3D Mesh Prop</button>
+          <button class="sm primary" data-act="runFeatureToolPreview" data-args='["build_combat_hitbox", {"preset": "melee_combo", "installInStudio": false}]'>&#9876; Build Combat Hitbox</button>
+          <button class="sm primary" data-act="runFeatureToolPreview" data-args='["configure_camera_rig", {"preset": "over_shoulder_action", "installInStudio": false}]'>&#127909; Configure Camera Rig</button>
+          <button class="sm primary" data-act="runFeatureToolPreview" data-args='["generate_sfx_soundbank", {"pack": "combat_pack", "installInStudio": false}]'>&#128266; Generate SFX Bank</button>
+          <button class="sm primary" data-act="runFeatureToolPreview" data-args='["build_vfx_emitter", {"preset": "portal_swirl", "burstCount": 32, "buildInStudio": false}]'>&#9889; Build VFX Emitter</button>
         </div>
       </div>
-      <pre id="v6-tool-out" style="max-height:220px">Select any V6 tool above to inspect its structured output.</pre>
+      <pre id="feature-tool-out" style="max-height:220px">Select a feature above to inspect its structured output.</pre>
     </div>
 
     <div class="two-col">
@@ -839,8 +878,8 @@
     </div>
   </section>
 
-  <!-- ==================== TAB 9: WORKFLOW CANVAS ==================== -->
-  <section class="tab-pane" id="tab-workflow">
+  <!-- ==================== WORKFLOW ==================== -->
+  <section class="tab-pane" id="tab-workflow" role="tabpanel" aria-labelledby="nav-workflow" aria-hidden="true" tabindex="0">
     <div class="card wf-head">
       <div class="wf-head-row">
         <div class="wf-head-copy">
@@ -970,7 +1009,7 @@
     </div>
   </section>
 
-  <section class="tab-pane" id="tab-chat">
+  <section class="tab-pane" id="tab-chat" role="tabpanel" aria-labelledby="nav-chat" aria-hidden="true" tabindex="0">
     <div class="card">
       <div class="row" style="justify-content:space-between;align-items:flex-start;gap:12px">
         <div>
@@ -988,7 +1027,7 @@
     </div>
   </section>
 
-  <section class="tab-pane" id="tab-facility">
+  <section class="tab-pane" id="tab-facility" role="tabpanel" aria-labelledby="nav-facility" aria-hidden="true" tabindex="0">
     <div class="card facility-card">
       <div class="facility-head">
         <div>
@@ -1163,19 +1202,168 @@
     </div>
   </section>
 
-  <section class="tab-pane" id="tab-virtual">
-    <div class="prompt-card" style="margin-bottom:14px">
-      <div class="prompt-head" style="flex-wrap:wrap;gap:8px">
-        <div>
-          <h2>Virtual Draft Studio <span class="pill ro">offline preflight</span></h2>
-          <div class="sub">Create and revise a local place draft, inspect it, run static checks, preview the scene and export RBXLX. This is <strong>not</strong> Roblox Studio: it does not run a Luau VM, physics, replication, network ownership or a live playtest.</div>
-        </div>
-        <button class="sm" data-act="refreshVirtualStages">Refresh drafts</button>
+  <section class="tab-pane qa-page" id="tab-quality" role="tabpanel" aria-labelledby="nav-quality" aria-hidden="true" tabindex="0">
+    <div class="page-heading qa-heading">
+      <div>
+        <span class="eyebrow">BOUNDED · READ-ONLY · OFFLINE</span>
+        <h2>Quality Bench</h2>
+        <p class="sub">Run local code and asset audits, check supplied localization data, or compare runtime samples you collected yourself. No Studio project is changed and no profiler data is collected here.</p>
+      </div>
+      <div class="page-heading-actions">
+        <button class="sm" data-act="showTab" data-args='["playground"]'>Open full MCP Tool Runner</button>
       </div>
     </div>
 
-    <div class="two-col" style="margin-bottom:14px">
-      <div class="prompt-card">
+    <div class="qa-notice" role="note">
+      <span class="qa-notice-icon" aria-hidden="true">i</span>
+      <div><strong>Evidence, not certification.</strong> Local audits return bounded, source-free findings; use a repository-relative folder or an approved import root. Localization checks only the entries you supply. Runtime comparisons summarize self-reported samples and do not prove equivalent captures or causality.</div>
+    </div>
+
+    <div class="qa-root-card card">
+      <div class="qa-root-copy">
+        <span class="eyebrow">LOCAL PROJECT INPUT</span>
+        <strong>Choose the folder to inspect</strong>
+        <span class="sub">Only matching file types are scanned. The bridge confines reads to the repository, system temp or configured <code>BRIDGE_IMPORT_ROOTS</code>.</span>
+      </div>
+      <label class="qa-root-control" for="qa-local-dir">
+        <span class="sub">Folder path</span>
+        <input id="qa-local-dir" value="roblox-bridge" autocomplete="off" spellcheck="false" aria-label="Local folder path for code and asset audits">
+      </label>
+      <label class="qa-max-control" for="qa-max-files">
+        <span class="sub">File cap</span>
+        <input id="qa-max-files" type="number" min="1" max="500" value="100" aria-label="Maximum files to scan">
+      </label>
+    </div>
+
+    <div class="qa-grid">
+      <article class="qa-card prompt-card">
+        <div class="qa-card-heading">
+          <span class="qa-index">01</span>
+          <div><h3>Luau source review</h3><p class="sub">Three separate bounded heuristics. Results include relative paths and locations, never source text.</p></div>
+        </div>
+        <div class="qa-actions">
+          <button class="sm primary" data-act="runFolderQualityAudit" data-args='["audit_luau_module_graph","qa-code-result"]'>Module graph</button>
+          <button class="sm" data-act="runFolderQualityAudit" data-args='["audit_luau_api_compatibility","qa-code-result"]'>API compatibility</button>
+          <button class="sm" data-act="runFolderQualityAudit" data-args='["audit_datastore_safety","qa-code-result"]'>DataStore safety</button>
+        </div>
+        <div id="qa-code-status" class="qa-status" role="status" aria-live="polite">Ready. Select a local folder, then choose an audit.</div>
+        <pre id="qa-code-result" class="qa-result">Luau audit results will appear here.</pre>
+        <p class="qa-limit">Static patterns can miss wrappers, types and runtime behavior; review findings and verify with Luau/Studio.</p>
+      </article>
+
+      <article class="qa-card prompt-card">
+        <div class="qa-card-heading">
+          <span class="qa-index">02</span>
+          <div><h3>Asset integrity &amp; signal checks</h3><p class="sub">Inspect local PNG structure or uncompressed PCM WAV metrics without returning pixels or audio bytes.</p></div>
+        </div>
+        <div class="qa-actions">
+          <button class="sm primary" data-act="runFolderQualityAudit" data-args='["audit_png_assets","qa-asset-result"]'>Audit PNG assets</button>
+          <button class="sm" data-act="runFolderQualityAudit" data-args='["audit_wav_quality","qa-asset-result"]'>Audit WAV quality</button>
+        </div>
+        <div id="qa-asset-status" class="qa-status" role="status" aria-live="polite">Ready. Image dimension thresholds and audio metrics are review signals, not Roblox upload limits or listening tests.</div>
+        <pre id="qa-asset-result" class="qa-result">Asset audit results will appear here.</pre>
+        <p class="qa-limit">Animated/interlaced PNG and compressed/unsupported WAV variants are reported as unsupported rather than decoded.</p>
+      </article>
+
+      <article class="qa-card prompt-card qa-localization-card">
+        <div class="qa-card-heading">
+          <span class="qa-index">03</span>
+          <div><h3>Localization audit</h3><p class="sub">Audit caller-supplied entries or a read-only Roblox Cloud Localization Table CSV export. Nothing is uploaded or synced.</p></div>
+        </div>
+        <div class="qa-loc-controls">
+          <label class="qa-field"><span>Input format</span>
+            <select id="qa-loc-mode" data-act="onChangeLocalizationInput" data-act-on="change">
+              <option value="csvText">Paste CSV text</option>
+              <option value="csvPath">Local CSV path</option>
+              <option value="entries">Entries JSON</option>
+            </select>
+          </label>
+          <label class="qa-field"><span>Exact locale keys <small>(comma-separated)</small></span>
+            <input id="qa-locales" value="fr" placeholder="fr, ja-JP" autocomplete="off">
+          </label>
+        </div>
+        <div id="qa-loc-csv-input" class="qa-loc-input">
+          <label class="qa-field" for="qa-localization-csv"><span>CSV contents</span>
+            <textarea id="qa-localization-csv" maxlength="2097152" spellcheck="false" aria-label="Localization CSV input">Source,Context,Key,fr
+Hello,,hello,Bonjour</textarea>
+          </label>
+        </div>
+        <div id="qa-loc-path-input" class="qa-loc-input" hidden>
+          <label class="qa-field" for="qa-localization-path"><span>CSV file path</span>
+            <input id="qa-localization-path" placeholder="roblox-kit/localization.csv" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <div id="qa-loc-entries-input" class="qa-loc-input" hidden>
+          <label class="qa-field" for="qa-localization-entries"><span>Entries object</span>
+            <textarea id="qa-localization-entries" spellcheck="false" aria-label="Localization entries JSON">{
+  "entries": [
+    {"key": "reward", "source": "Earn {amount} coins", "translations": {"fr": "Gagnez {amount} pièces"}}
+  ]
+}</textarea>
+          </label>
+        </div>
+        <div class="qa-actions">
+          <button class="sm primary" data-act="runLocalizationAudit">Run localization audit</button>
+          <span class="qa-inline-limit">Max 2 MiB CSV · 10,000 rows · 20 locales</span>
+        </div>
+        <div id="qa-loc-status" class="qa-status" role="status" aria-live="polite">Source+Context checks use the supplied context; locale fallback and translation quality are not inferred.</div>
+        <pre id="qa-loc-result" class="qa-result">Localization findings will appear here.</pre>
+      </article>
+
+      <article class="qa-card prompt-card qa-performance-card">
+        <div class="qa-card-heading">
+          <span class="qa-index">04</span>
+          <div><h3>Runtime sample comparison</h3><p class="sub">Compare two caller-collected sample records with matching scenario and device context. This form never contacts Studio or captures telemetry.</p></div>
+        </div>
+        <details class="qa-details">
+          <summary>Review baseline and candidate records</summary>
+          <div class="qa-sample-grid">
+            <label class="qa-field"><span>Baseline sample JSON</span>
+              <textarea id="qa-runtime-baseline" spellcheck="false" aria-label="Baseline runtime sample JSON">{
+  "schema": "arena-runtime-samples/1",
+  "capture": {"scenarioId":"sample-match","target":"client","environment":"local-device","deviceProfile":"test-device","runtimeVersion":"0.700.0","playerCount":1,"graphicsQuality":"level-4","networkProfile":"wired","profiler":"MicroProfiler","profilerVersion":"0.700.0","sampleIntervalSeconds":1,"warmupSeconds":10,"durationSeconds":30,"placeRevision":"before"},
+  "metrics": {"clientFrameMs":{"unit":"ms","direction":"lower_is_better","samples":[16,17,16.5,17.2,16.8]}}
+}</textarea>
+            </label>
+            <label class="qa-field"><span>Candidate sample JSON</span>
+              <textarea id="qa-runtime-candidate" spellcheck="false" aria-label="Candidate runtime sample JSON">{
+  "schema": "arena-runtime-samples/1",
+  "capture": {"scenarioId":"sample-match","target":"client","environment":"local-device","deviceProfile":"test-device","runtimeVersion":"0.700.0","playerCount":1,"graphicsQuality":"level-4","networkProfile":"wired","profiler":"MicroProfiler","profilerVersion":"0.700.0","sampleIntervalSeconds":1,"warmupSeconds":10,"durationSeconds":30,"placeRevision":"after"},
+  "metrics": {"clientFrameMs":{"unit":"ms","direction":"lower_is_better","samples":[15.5,16,16.2,16.1,16.4]}}
+}</textarea>
+            </label>
+          </div>
+        </details>
+        <div class="qa-actions qa-compare-controls">
+          <label class="qa-field qa-threshold"><span>Review threshold (%)</span><input id="qa-runtime-threshold" type="number" min="0" max="100" step="0.5" value="10"></label>
+          <button class="sm primary" data-act="runRuntimeSampleComparison">Compare samples</button>
+        </div>
+        <div id="qa-runtime-status" class="qa-status" role="status" aria-live="polite">Example values are illustrative. Replace them with measurements from the same repeatable scenario.</div>
+        <pre id="qa-runtime-result" class="qa-result">Distribution summary and threshold signals will appear here.</pre>
+        <p class="qa-limit">Percentiles and threshold signals are descriptive only; matching labels do not establish statistical significance, equivalence or causality.</p>
+      </article>
+    </div>
+  </section>
+
+  <section class="tab-pane vs-page" id="tab-virtual" role="tabpanel" aria-labelledby="nav-virtual" aria-hidden="true" tabindex="0">
+    <div class="feature-hero vs-hero">
+      <div class="vs-hero-copy">
+        <span class="eyebrow">LOCAL DRAFTS · NO ENGINE RUNTIME</span>
+        <h2>Virtual Draft Studio <span class="pill ro">offline preflight</span></h2>
+        <p class="sub">Shape a local place draft, inspect its structure, run static checks and render an offline preview before exporting. This is <strong>not</strong> Roblox Studio: there is no Luau VM, physics, replication, network ownership or live playtest.</p>
+      </div>
+      <div class="vs-hero-actions">
+        <button class="sm" data-act="refreshVirtualStages">Refresh drafts</button>
+        <button class="sm" data-act="showTab" data-args='["quality"]'>Open Quality Bench</button>
+      </div>
+      <ol class="vs-stepper" aria-label="Draft release workflow">
+        <li><span>01</span> Draft</li><li><span>02</span> Preflight</li><li><span>03</span> Review</li><li><span>04</span> Release</li>
+      </ol>
+    </div>
+
+    <div class="two-col vs-workspace-grid" style="margin-bottom:14px">
+      <div class="prompt-card vs-card vs-draft-card">
+        <span class="step-kicker">01 · BUILD &amp; COMPARE</span>
         <h3>Draft workspace</h3>
         <div class="sub">Create a new draft or replace the selected draft’s Workspace hierarchy; a tree-only update preserves other services. Use <strong>Inspect / load Workspace</strong> before editing an existing draft. Supply <code>{"services":...}</code> to replace the full service map. Updating invalidates any earlier simulation/export receipt.</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0">
@@ -1212,7 +1400,8 @@
         </div>
       </div>
 
-      <div class="prompt-card">
+      <div class="prompt-card vs-card vs-preflight-card">
+        <span class="step-kicker">02 · CHECK &amp; EXPORT</span>
         <h3>Static preflight &amp; offline preview</h3>
         <div class="sub">Preflight reuses the scene auditor, viewport-based responsive UI audit and available Luau checkers. “Passed” means those static checks found no blocking issue; it is not an engine simulation.</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 10px">
@@ -1248,8 +1437,9 @@
       </div>
     </div>
 
-    <div class="two-col" style="margin-bottom:14px">
-      <div class="prompt-card">
+    <div class="two-col vs-release-grid" style="margin-bottom:14px">
+      <div class="prompt-card vs-card vs-release-card">
+        <span class="step-kicker">03 · HUMAN REVIEW REQUIRED</span>
         <h3>Reviewed Open Cloud upload</h3>
         <div class="sub"><strong>Published</strong> uploads a version intended to become live. The bridge requires a passing preflight for the exact content hash and a second explicit acknowledgement. Prefer Saved first; open the RBXLX in Roblox Studio and run a private playtest before any live release.</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
@@ -1262,7 +1452,8 @@
         <pre id="vs-publish-report" style="max-height:180px;margin-top:8px">Publishing also requires ROBLOX_OPEN_CLOUD_API_KEY on the bridge host.</pre>
       </div>
 
-      <div class="prompt-card">
+      <div class="prompt-card vs-card vs-animation-card">
+        <span class="step-kicker">CREATION TOOL · MOTOR6D</span>
         <h3>Animation Workbench</h3>
         <div class="sub">Build a small code-driven Motor6D clip and sample a pose at a chosen time. This generates a Luau ModuleScript using <code>Motor6D.Transform</code> — it is <strong>not</strong> an uploaded Roblox Animation asset and must be checked against the intended rig.</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">

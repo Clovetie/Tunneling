@@ -192,6 +192,13 @@ function loadDashboard() {
     renderTunnelConfig: typeof renderTunnelConfig === 'function' ? renderTunnelConfig : null,
     isTypingTarget: typeof isTypingTarget === 'function' ? isTypingTarget : null,
     onDashboardKeydown: typeof onDashboardKeydown === 'function' ? onDashboardKeydown : null,
+    onTablistKeydown: typeof onTablistKeydown === 'function' ? onTablistKeydown : null,
+    buildFolderQualityArgs: typeof buildFolderQualityArgs === 'function' ? buildFolderQualityArgs : null,
+    buildLocalizationAuditArgs: typeof buildLocalizationAuditArgs === 'function' ? buildLocalizationAuditArgs : null,
+    buildRuntimeSampleArgs: typeof buildRuntimeSampleArgs === 'function' ? buildRuntimeSampleArgs : null,
+    filterTools: typeof filterTools === 'function' ? filterTools : null,
+    showQualityResult: typeof showQualityResult === 'function' ? showQualityResult : null,
+    setDashboardTools: list => { BOOT.tools = list; },
     copyMcpConfig: typeof copyMcpConfig === 'function' ? copyMcpConfig : null,
     POLICY_PILL_CLASS: typeof POLICY_PILL_CLASS === 'object' ? POLICY_PILL_CLASS : null,
     CHORD_TARGETS: typeof CHORD_TARGETS === 'object' ? CHORD_TARGETS : null,
@@ -532,6 +539,103 @@ function policyFixture(over) {
 }
 const el = id => ctx.document.getElementById(id);
 
+check('Control Center groups the expanded workbenches with accessible tabs', () => {
+  const html = fs.readFileSync(path.join(STATIC, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(STATIC, 'dashboard.css'), 'utf8');
+  assert(/id="primary-nav"[^>]*role="tablist"/.test(html), 'primary navigation has no tablist semantics');
+  for (const group of ['Build', 'Operate', 'Coordinate', 'Guides']) {
+    assert(new RegExp(`class="nav-group-label">${group}<\\/span>`).test(html), `missing navigation group ${group}`);
+  }
+  for (const name of ['monitor', 'kit', 'virtual', 'quality', 'ops', 'plugin', 'playground', 'commands', 'workflow', 'facility', 'chat', 'prompts', 'tips']) {
+    assert(new RegExp(`id="nav-${name}"[^>]*role="tab"`).test(html), `missing accessible tab ${name}`);
+    assert(new RegExp(`id="tab-${name}"[^>]*role="tabpanel"[^>]*aria-labelledby="nav-${name}"`).test(html), `missing labelled panel ${name}`);
+  }
+  assert(/\.nav-group/.test(css) && /@media\(max-width:760px\)/.test(css), 'grouped navigation has no responsive treatment');
+  assert(/id="tab-quality"/.test(html) && /120 MCP tools/.test(html), 'Quality Bench or current tool count is missing');
+  assert(!/118 Total MCP Tools|33 reusable Luau modules/.test(html), 'stale dashboard counts remain visible');
+  return '13 named panels, grouped navigation, roving tab semantics and current tool inventory';
+});
+
+check('Quality Bench builds bounded local audit, localization and sample payloads', () => {
+  const html = fs.readFileSync(path.join(STATIC, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(STATIC, 'dashboard.css'), 'utf8');
+  for (const tool of ['audit_luau_module_graph', 'audit_luau_api_compatibility', 'audit_datastore_safety', 'audit_png_assets', 'audit_wav_quality']) {
+    assert(html.includes(`"${tool}"`), `${tool} is not surfaced in the Quality Bench`);
+  }
+  for (const action of ['runFolderQualityAudit', 'runLocalizationAudit', 'runRuntimeSampleComparison', 'onChangeLocalizationInput']) {
+    assert(ctx.resolveAction(action), `Quality Bench action ${action} does not resolve`);
+  }
+  for (const id of ['qa-local-dir', 'qa-max-files', 'qa-locales', 'qa-localization-csv', 'qa-localization-path', 'qa-localization-entries', 'qa-runtime-baseline', 'qa-runtime-candidate']) {
+    assert(new RegExp(`id="${id}"`).test(html), `Quality Bench input ${id} is missing`);
+  }
+  assert(/source-free findings/i.test(html) && /nothing is uploaded or synced/i.test(html), 'read-only/output limits are not explained');
+  assert(/\.qa-grid/.test(css) && /\.qa-sample-grid/.test(css) && /@media\(max-width:1060px\)/.test(css), 'Quality Bench is not responsive');
+
+  el('qa-local-dir').value = 'roblox-bridge';
+  el('qa-max-files').value = '42';
+  const png = ctx.buildFolderQualityArgs('audit_png_assets');
+  assert(png.localDir === 'roblox-bridge' && png.maxFiles === 42 && png.maxDimension === 4096 && png.maxPixels === 8388608, 'PNG request does not preserve bounded settings');
+  const wav = ctx.buildFolderQualityArgs('audit_wav_quality');
+  assert(wav.maxFiles === 42 && wav.maxEdgeSilenceMs === 250 && wav.maxDcOffset === 0.05, 'WAV thresholds are missing');
+  el('qa-max-files').value = '501';
+  let bounded = false;
+  try { ctx.buildFolderQualityArgs('audit_datastore_safety'); } catch (_) { bounded = true; }
+  assert(bounded, 'folder audit accepted a file cap above 500');
+  el('qa-max-files').value = '42';
+
+  el('qa-loc-mode').value = 'csvText';
+  el('qa-locales').value = 'fr, ja-JP,fr';
+  el('qa-localization-csv').value = 'Source,Context,Key,fr\nHello,,hello,Bonjour';
+  const csv = ctx.buildLocalizationAuditArgs();
+  assert(csv.csvText.includes('Source,Context') && csv.locales.length === 2 && csv.locales[1] === 'ja-JP', 'CSV text/locales are not normalized');
+  el('qa-loc-mode').value = 'csvPath';
+  el('qa-localization-path').value = 'roblox-kit/localization.csv';
+  assert(ctx.buildLocalizationAuditArgs().csvPath === 'roblox-kit/localization.csv', 'CSV file mode did not produce csvPath');
+  el('qa-loc-mode').value = 'entries';
+  el('qa-localization-entries').value = JSON.stringify({ entries: [{ key: 'reward', source: 'Earn {amount}', context: 'toast', translations: { fr: 'Gagnez {amount}' } }] });
+  assert(ctx.buildLocalizationAuditArgs().entries[0].context === 'toast', 'entries mode dropped supplied Source+Context context');
+
+  el('qa-runtime-baseline').value = JSON.stringify({ schema: 'arena-runtime-samples/1' });
+  el('qa-runtime-candidate').value = JSON.stringify({ schema: 'arena-runtime-samples/1' });
+  el('qa-runtime-threshold').value = '7.5';
+  assert(ctx.buildRuntimeSampleArgs().regressionThresholdPercent === 7.5, 'runtime threshold was not parsed');
+  return 'folder caps, PNG/WAV thresholds, CSV/path/entries modes, context preservation and sample threshold validated';
+});
+
+check('Quality Bench keeps progress, review and error states aligned', () => {
+  ctx.showQualityResult('qa-loc-result', 'Checking the supplied localization data…', 'Running offline audit…', false);
+  assert(el('qa-loc-status').dataset.state === 'running', 'status is not marked running');
+  assert(el('qa-loc-result').dataset.state === 'running', 'result is not marked running with its status');
+  ctx.showQualityResult('qa-runtime-result', 'Comparison not performed. Resolve the listed input/context mismatches.', { comparable: false }, false);
+  assert(el('qa-runtime-status').dataset.state === 'review', 'non-comparable samples are not marked for review');
+  assert(el('qa-runtime-result').dataset.state === 'review', 'runtime result styling state diverges from its status');
+  ctx.showQualityResult('qa-code-result', 'Could not run this audit.', 'bounded failure', true);
+  assert(el('qa-code-status').dataset.state === 'error' && el('qa-code-result').dataset.state === 'error', 'error state is not synchronized');
+  const css = fs.readFileSync(path.join(STATIC, 'dashboard.css'), 'utf8');
+  assert(/\.qa-result\[data-state="running"\]/.test(css) && /\.qa-result\[data-state="review"\]/.test(css) && /\.qa-result\[data-state="error"\]/.test(css),
+    'Quality Bench result styles do not cover progress, review and error states');
+  return 'running, non-comparable review and error states reach both status and result panels';
+});
+
+check('Tool Runner searches the current catalog by name, description and fields', () => {
+  const html = fs.readFileSync(path.join(STATIC, 'index.html'), 'utf8');
+  assert(/id="tool-filter"[^>]*data-act="filterTools"/.test(html), 'searchable tool filter is missing or unwired');
+  assert(ctx.resolveAction('filterTools'), 'filterTools does not resolve through delegated actions');
+  ctx.setDashboardTools([
+    { name: 'audit_localization', title: 'Localization audit', description: 'offline CSV entries', readOnly: true, properties: ['csvText', 'csvPath'] },
+    { name: 'build_rig_animation', title: 'Animation', description: 'Motor6D keyframes', readOnly: false, properties: ['preset'] },
+  ]);
+  el('tool-filter').value = 'csvpath';
+  ctx.filterTools();
+  assert(el('tool-select').value === 'audit_localization', 'field-name search did not select the matching tool');
+  assert(el('tool-filter-count').textContent === '1 of 2 tools', 'filtered catalog count is inaccurate');
+  assert(/offline CSV/.test(el('tool-desc').textContent), 'tool description did not refresh after filtering');
+  el('tool-filter').value = 'no-such-tool';
+  ctx.filterTools();
+  assert(el('tool-select').value === '' && /No matches/.test(el('tool-filter-count').textContent), 'empty search results are not surfaced');
+  return 'searches names/descriptions/fields, updates read-only schemas and reports empty results';
+});
+
 check('U1: the posture banner fires on open auth and on an off gate, and only on those', () => {
   const cases = [
     ['scoped + write gate', policyFixture(), false],
@@ -680,14 +784,14 @@ check('U3: shortcuts never fire while typing or with a modifier held', () => {
   ctx.onDashboardKeydown(ev({ key: '/' }));
   assert(prevented === 1, `slash did not preventDefault the browser's quick-find (prevented=${prevented})`);
   assert(/no search field/i.test(el('toast').textContent), el('toast').textContent);
-  assert(ctx.CHORD_TARGETS.o === 'ops', 'g+o must open the Ops tab');
+  assert(ctx.CHORD_TARGETS.o === 'ops', 'g+o must open the Operations section');
   assert(ctx.CHORD_TARGETS.w === 'workflow', 'g+w must open the Workflow canvas');
   assert(Object.keys(ctx.CHORD_TARGETS).length === 2,
-    'an unbound chord was added without documenting it in the tips tab');
+    'an unbound chord was added without documenting it in the Tips section');
   const tipsSrc = fs.readFileSync(path.join(STATIC, 'dashboard.js'), 'utf8');
   assert(/`g` then `w` opens the Workflow canvas/.test(tipsSrc),
-    'the tips tab does not mention the g+w chord');
-  return '5 guard cases inert, / prevents quick-find and toasts, g+o → ops, g+w → workflow';
+    'the Tips section does not mention the g+w chord');
+  return '5 guard cases inert, / prevents quick-find and toasts, g+o → Operations, g+w → Workflow';
 });
 
 check('the page keeps its token out of URLs', () => {
