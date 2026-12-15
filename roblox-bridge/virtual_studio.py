@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import time
 import uuid
@@ -26,11 +27,70 @@ SCHEMA_VERSION = 1
 MAX_STAGE_BYTES = 8 * 1024 * 1024
 MAX_STAGE_RECORD_BYTES = 16 * 1024 * 1024
 MAX_RBXLX_BYTES = 32 * 1024 * 1024
+MAX_MANIFEST_BYTES = 64 * 1024
 MAX_NODES = 5000
 MAX_AUDIT_PARTS = 2000
 MAX_STAGE_FILES = 100
 MAX_SCRIPTS_DEFAULT = 50
 MAX_SCRIPT_TIME_DEFAULT = 20.0
+MAX_SECURITY_SOURCE_BYTES = 4 * 1024 * 1024
+MAX_DEPENDENCY_REFERENCES = 10_000
+_SECURITY_RULES = (
+    ("DYNAMIC_CODE_EXECUTION", "Dynamic code execution", "high", re.compile(r"\bloadstring\s*\(", re.I),
+     "Review dynamic source execution; it can turn data or remote content into executable code."),
+    ("NUMERIC_ASSET_REQUIRE", "Numeric asset require", "high", re.compile(r"\brequire\s*\(\s*\d+\s*\)", re.I),
+     "Review externally hosted module IDs and pin/inspect the module before use."),
+    ("DYNAMIC_ENVIRONMENT_ACCESS", "Dynamic environment access", "medium", re.compile(r"\b(?:getfenv|setfenv)\s*\(", re.I),
+     "Environment mutation can obscure dependencies and trust boundaries."),
+    ("HARDCODED_CREDENTIAL_ASSIGNMENT", "Possible embedded credential", "high",
+     re.compile(r"\b(?:api[_-]?key|access[_-]?token|client[_-]?secret|password|webhook)\s*=\s*[\"'][^\"'\r\n]{12,}[\"']", re.I),
+     "A credential-like assignment appears in source; rotate any real secret and move it to an approved secret store."),
+    ("INSECURE_HTTP_URL", "Insecure HTTP URL", "medium", re.compile(r"\bhttp://[^\s\"']+", re.I),
+     "Plain HTTP may expose data in transit; verify that the endpoint is intentional and trusted."),
+    ("HTTP_SERVICE_REQUEST", "Outbound HttpService request", "review",
+     re.compile(r"\bHttpService\s*:\s*(?:GetAsync|PostAsync|RequestAsync)\s*\(", re.I),
+     "Review external requests, response validation, rate limits, and data minimization."),
+    ("INSERT_SERVICE_LOAD_ASSET", "InsertService asset load", "review",
+     re.compile(r"\bInsertService\s*:\s*LoadAsset\s*\(", re.I),
+     "Review asset provenance, permissions, and whether inserted content is trusted."),
+    ("CLIENT_REMOTE_REQUEST", "Client remote request", "info",
+     re.compile(r"\b[A-Za-z_]\w*\s*:\s*(?:FireServer|InvokeServer)\s*\(", re.I),
+     "Client-originated arguments must be validated and authorized on the server."),
+    ("SERVER_REMOTE_EVENT_HANDLER", "Server remote event handler", "review",
+     re.compile(r"\.\s*OnServerEvent\s*:\s*Connect\s*\(", re.I),
+     "Review server-side type, ownership, range, rate, and permission checks for each client argument."),
+    ("SERVER_REMOTE_FUNCTION_HANDLER", "Server remote function handler", "review",
+     re.compile(r"\.\s*OnServerInvoke\s*=", re.I),
+     "Review server-side validation, authorization, and bounded work for client invocations."),
+    ("TELEPORT_SERVICE_CALL", "TeleportService call", "review",
+     re.compile(r"\bTeleportService\s*:\s*(?:Teleport|TeleportAsync|TeleportToPrivateServer)\s*\(", re.I),
+     "Review destination IDs, failure handling, and user/session authorization."),
+    ("NETWORK_OWNERSHIP_OVERRIDE", "Network ownership override", "review",
+     re.compile(r"\bSetNetworkOwner\s*\(", re.I),
+     "Review whether client network ownership is appropriate for the affected physics assembly."),
+    ("DATASTORE_SERVICE_ACCESS", "DataStore service access", "info",
+     re.compile(r"\bDataStoreService\s*:\s*(?:GetDataStore|GetOrderedDataStore)\s*\(", re.I),
+     "Review key design, budgets, retries, and privacy for persisted player data."),
+    ("DATASTORE_WRITE_WITHOUT_PCALL", "DataStore write without visible pcall", "review", None,
+     "A write call exists but no pcall/xpcall was found anywhere in this script; this is a heuristic, not control-flow analysis."),
+    ("PURCHASE_PROMPT", "Marketplace purchase prompt", "review",
+     re.compile(r"\b(?:PromptProductPurchase|PromptGamePassPurchase|PromptPurchase)\s*\(", re.I),
+     "Review server-side receipt fulfillment and ensure client prompts cannot grant rewards directly."),
+    ("RECEIPT_HANDLER", "Marketplace receipt handler", "info",
+     re.compile(r"\bProcessReceipt\s*=", re.I),
+     "Verify receipt processing is idempotent and grants products only after a confirmed receipt."),
+    ("UNBOUNDED_LOOP_NO_YIELD", "Potential loop without task yield", "review", None,
+     "A `while true do` loop was found without any task.wait/yield call in the script; review for CPU or server stalls."),
+    ("FRAME_EVENT_HANDLER", "Per-frame RunService handler", "info",
+     re.compile(r"\b(?:Heartbeat|Stepped|RenderStepped)\s*:\s*Connect\s*\(", re.I),
+     "Profile per-frame work on target devices and disconnect handlers when their owner is destroyed."),
+    ("BACKGROUND_TASK_CREATION", "Background task creation", "info",
+     re.compile(r"\b(?:task\.(?:spawn|defer)|coroutine\.wrap)\s*\(", re.I),
+     "Ensure background work has bounded lifetime, cancellation, and error handling."),
+    ("TODO_FIXME_MARKER", "Unresolved TODO/FIXME marker", "info",
+     re.compile(r"\b(?:TODO|FIXME|HACK)\b", re.I),
+     "Confirm the marker is resolved or tracked before release."),
+)
 SUPPORTED_SERVICES = (
     "Workspace", "Players", "Lighting", "ReplicatedFirst", "ReplicatedStorage",
     "ServerScriptService", "ServerStorage", "StarterGui", "StarterPack",
@@ -369,6 +429,52 @@ def update_stage(stage_id: str, *, services: Any = None, tree: Any = None) -> di
             "instanceCount": sum(1 for _ in _walk_nodes(stage["services"]))}
 
 
+def clone_stage(stage_id: str, name: str = None) -> dict:
+    """Fork a draft's current content without carrying over its receipts."""
+    source = _read_stage(stage_id)
+    clone_name = name if name is not None else (source["name"][:74].rstrip() + " copy")
+    if not isinstance(clone_name, str) or not clone_name.strip() or len(clone_name.strip()) > 80:
+        raise ValueError("clone name must be a non-empty string of at most 80 characters")
+    cloned = create_stage(clone_name, services=copy.deepcopy(source["services"]))
+    cloned["clonedFrom"] = {"stageId": stage_id, "contentHash": content_hash(source["services"])}
+    return cloned
+
+
+def restore_stage(stage_id: str, base_stage_id: str, expected_hash: str,
+                  expected_base_hash: str, confirm_restore: bool) -> dict:
+    """Replace a draft with a reviewed baseline, guarded by the target's observed hash."""
+    if confirm_restore is not True:
+        raise ValueError("confirmRestore=true is required to replace the target draft")
+    if not isinstance(stage_id, str) or not _STAGE_ID_RE.fullmatch(stage_id):
+        raise ValueError("stageId must contain only letters, numbers, underscores or hyphens")
+    if not isinstance(base_stage_id, str) or not _STAGE_ID_RE.fullmatch(base_stage_id):
+        raise ValueError("baseStageId must contain only letters, numbers, underscores or hyphens")
+    if stage_id == base_stage_id:
+        raise ValueError("stageId and baseStageId must identify different drafts")
+    if not isinstance(expected_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_hash):
+        raise ValueError("expectedHash must be the 64-character contentHash of the target draft")
+    if not isinstance(expected_base_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_base_hash):
+        raise ValueError("expectedBaseHash must be the 64-character contentHash of the baseline draft")
+    with _LOCK:
+        target = _read_stage_locked(stage_id)
+        baseline = _read_stage_locked(base_stage_id)
+        current_hash = content_hash(target["services"])
+        baseline_hash = content_hash(baseline["services"])
+        if expected_hash != current_hash:
+            raise ValueError("target draft changed since review; diff it again before restoring")
+        if expected_base_hash != baseline_hash:
+            raise ValueError("baseline draft changed since review; diff it again before restoring")
+        changed = baseline_hash != current_hash
+        if changed:
+            target["services"] = copy.deepcopy(baseline["services"])
+            target["revision"] = int(target.get("revision", 1)) + 1
+            target["simulation"] = None
+            target["export"] = None
+            _save_stage(target)
+    return {"ok": True, **_summary(target), "changed": changed,
+            "restoredFrom": {"stageId": base_stage_id, "contentHash": baseline_hash}}
+
+
 def list_stages(limit: int = 50) -> dict:
     limit = max(1, min(int(limit), MAX_STAGE_FILES))
     root = _state_root()
@@ -420,6 +526,853 @@ def inspect_stage(stage_id: str, service: str = None, include_source: bool = Fal
             counts["parts"] += 1
     return {"ok": True, **_summary(stage), "counts": counts, "services": selected,
             "simulation": copy.deepcopy(stage.get("simulation"))}
+
+
+def stage_manifest(stage_id: str) -> dict:
+    """Return a compact, source-free evidence manifest for a staged draft."""
+    stage = _read_stage(stage_id)
+    current_hash = content_hash(stage["services"])
+    simulation = stage.get("simulation") if isinstance(stage.get("simulation"), dict) else {}
+    export = stage.get("export") if isinstance(stage.get("export"), dict) else {}
+    simulation_has_receipt = bool(simulation)
+    simulation_matches = simulation_has_receipt and simulation.get("contentHash") == current_hash
+    simulation_status = simulation.get("status")
+    if not simulation_has_receipt:
+        simulation_status = "not_run"
+    elif not simulation_matches:
+        simulation_status = "stale"
+    elif simulation_status not in ("passed", "blocked"):
+        simulation_status = "invalid"
+    summary = simulation.get("summary") if simulation_matches and isinstance(simulation.get("summary"), dict) else {}
+    safe_summary = {}
+    for key in ("errors", "warnings", "parts", "meshParts", "scripts", "scriptsChecked"):
+        value = summary.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_NODES * 10:
+            safe_summary[key] = value
+    script_statuses = {key: 0 for key in ("pass", "fail", "unverified", "source_missing")}
+    script_rows = simulation.get("scripts") if simulation_matches and isinstance(simulation.get("scripts"), list) else []
+    for row in script_rows[:MAX_NODES]:
+        if isinstance(row, dict) and row.get("status") in script_statuses:
+            script_statuses[row["status"]] += 1
+    export_hash = export.get("artifactSha256")
+    if not isinstance(export_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", export_hash):
+        export_hash = None
+    export_bytes = export.get("bytes")
+    if isinstance(export_bytes, bool) or not isinstance(export_bytes, int) or not 0 <= export_bytes <= MAX_RBXLX_BYTES:
+        export_bytes = None
+    export_matches = bool(export) and export.get("contentHash") == current_hash
+    manifest = {
+        "schema": "arena-virtual-studio-manifest/1",
+        "generatedAt": _utc_now(),
+        "stage": {
+            "stageId": stage["stageId"], "name": stage["name"],
+            "revision": stage.get("revision", 1), "createdAt": stage["createdAt"],
+            "updatedAt": stage["updatedAt"], "contentHash": current_hash,
+            "instanceCount": sum(1 for _ in _walk_nodes(stage["services"])),
+        },
+        "preflight": {
+            "status": simulation_status,
+            "matchesCurrentContent": bool(simulation_matches),
+            "passed": bool(simulation_matches and simulation_status == "passed"),
+            "engine": simulation.get("engine") if simulation_matches and isinstance(simulation.get("engine"), str) else None,
+            "summary": safe_summary,
+            "scriptStatuses": script_statuses,
+            "checkedAt": simulation.get("simulatedAt") if simulation_matches and isinstance(simulation.get("simulatedAt"), str) else None,
+        },
+        "artifact": {
+            "recorded": bool(export), "matchesCurrentContent": bool(export_matches),
+            "sha256": export_hash, "bytes": export_bytes,
+            "exportedAt": export.get("exportedAt") if isinstance(export.get("exportedAt"), str) else None,
+            "format": "Roblox XML place (RBXLX)" if export else None,
+            "note": "This reports the stored export receipt; it does not re-read or verify artifact bytes.",
+        },
+        "limits": [
+            "This manifest records local static preflight/export evidence, not Roblox engine or live Studio acceptance.",
+            "No script source, local artifact path, credentials, Universe ID or Place ID is included.",
+        ],
+    }
+    manifest["manifestSha256"] = hashlib.sha256(_canonical_json(manifest)).hexdigest()
+    return {"ok": True, **manifest}
+
+
+def _manifest_path(stage_id: str) -> Path:
+    if not isinstance(stage_id, str) or not _STAGE_ID_RE.fullmatch(stage_id):
+        raise ValueError("stageId must contain only letters, numbers, underscores or hyphens")
+    root = _state_root().resolve()
+    manifest_root = root / "manifests"
+    path = manifest_root / f"{stage_id}.json"
+    if path.parent != manifest_root:
+        raise ValueError("stageId resolves outside the manifest workspace")
+    return path
+
+
+def save_stage_manifest(stage_id: str) -> dict:
+    """Persist the portable source-free manifest under the private draft workspace."""
+    with _LOCK:
+        response = stage_manifest(stage_id)
+        manifest = {key: value for key, value in response.items() if key != "ok"}
+        stored_size = len((json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8"))
+        if stored_size > MAX_MANIFEST_BYTES:
+            raise ValueError(f"release manifest exceeds the {MAX_MANIFEST_BYTES} byte storage limit")
+        path = _manifest_path(stage_id)
+        _atomic_write(path, manifest)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    return {"ok": True, "saved": True, "manifestFile": path.name,
+            "bytes": stored_size, "manifestSha256": manifest["manifestSha256"],
+            "contentHash": manifest["stage"]["contentHash"],
+            "note": "The filename is relative to the private virtual_studio/manifests directory; no artifact path is exposed."}
+
+
+def verify_saved_manifest(stage_id: str, expected_sha256: str) -> dict:
+    """Verify the saved manifest digest, identity and freshness without exposing its path."""
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+        raise ValueError("manifestSha256 must be a lowercase 64-character SHA-256 value")
+    with _LOCK:
+        stage = _read_stage_locked(stage_id)
+        path = _manifest_path(stage_id)
+        if path.is_symlink() or not path.is_file():
+            return {"ok": True, "verified": False, "status": "missing",
+                    "manifestSha256": expected_sha256, "issues": ["MANIFEST_NOT_FOUND"]}
+        try:
+            if path.stat().st_size > MAX_MANIFEST_BYTES:
+                return {"ok": True, "verified": False, "status": "invalid",
+                        "manifestSha256": expected_sha256, "issues": ["MANIFEST_SIZE_LIMIT"]}
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
+            return {"ok": True, "verified": False, "status": "invalid",
+                    "manifestSha256": expected_sha256, "issues": ["MANIFEST_UNREADABLE"]}
+        if not isinstance(saved, dict):
+            return {"ok": True, "verified": False, "status": "invalid",
+                    "manifestSha256": expected_sha256, "issues": ["MANIFEST_SHAPE_INVALID"]}
+        stored_sha256 = saved.get("manifestSha256")
+        unsigned = {key: value for key, value in saved.items() if key != "manifestSha256"}
+        try:
+            calculated = hashlib.sha256(_canonical_json(unsigned)).hexdigest()
+        except (TypeError, ValueError, RecursionError):
+            calculated = None
+        digest_valid = isinstance(stored_sha256, str) and bool(re.fullmatch(r"[a-f0-9]{64}", stored_sha256)) and stored_sha256 == calculated
+        expected_matches = stored_sha256 == expected_sha256
+        identity_valid = (saved.get("schema") == "arena-virtual-studio-manifest/1" and
+                          isinstance(saved.get("stage"), dict) and saved["stage"].get("stageId") == stage_id)
+        current_hash = content_hash(stage["services"])
+        current_match = identity_valid and saved["stage"].get("contentHash") == current_hash
+        if not digest_valid or not identity_valid:
+            status = "invalid"
+            issues = ["MANIFEST_DIGEST_INVALID"] if not digest_valid else ["MANIFEST_STAGE_MISMATCH"]
+        elif not expected_matches:
+            status = "digest_mismatch"
+            issues = ["EXPECTED_DIGEST_MISMATCH"]
+        elif not current_match:
+            status = "stale"
+            issues = ["STAGE_CONTENT_CHANGED"]
+        else:
+            status = "verified"
+            issues = []
+        return {"ok": True, "verified": status == "verified", "status": status,
+                "stageId": stage_id, "manifestSha256": stored_sha256 if digest_valid else None,
+                "expectedSha256Matches": bool(expected_matches),
+                "matchesCurrentContent": bool(current_match), "issues": issues,
+                "note": "A SHA-256 checksum detects edits but does not authenticate who created the manifest."}
+
+
+def verify_export(stage_id: str) -> dict:
+    """Read back an RBXLX receipt from an allowed root and verify its bytes."""
+    with _LOCK:
+        stage = _read_stage_locked(stage_id)
+        current_hash = content_hash(stage["services"])
+        export = stage.get("export") if isinstance(stage.get("export"), dict) else None
+        if not export:
+            return {"ok": True, "verified": False, "status": "no_receipt",
+                    "stageId": stage_id, "contentHash": current_hash,
+                    "issues": ["EXPORT_RECEIPT_MISSING"]}
+        receipt_hash = export.get("artifactSha256")
+        if not isinstance(receipt_hash, str) or not re.fullmatch(r"[a-f0-9]{64}", receipt_hash):
+            return {"ok": True, "verified": False, "status": "invalid_receipt",
+                    "stageId": stage_id, "contentHash": current_hash,
+                    "issues": ["EXPORT_HASH_INVALID"]}
+        receipt_bytes = export.get("bytes")
+        if isinstance(receipt_bytes, bool) or not isinstance(receipt_bytes, int) or not 0 <= receipt_bytes <= MAX_RBXLX_BYTES:
+            return {"ok": True, "verified": False, "status": "invalid_receipt",
+                    "stageId": stage_id, "contentHash": current_hash,
+                    "receiptSha256": receipt_hash, "issues": ["EXPORT_SIZE_INVALID"]}
+        if export.get("contentHash") != current_hash:
+            return {"ok": True, "verified": False, "status": "stale_receipt",
+                    "stageId": stage_id, "contentHash": current_hash,
+                    "receiptSha256": receipt_hash, "receiptBytes": receipt_bytes,
+                    "issues": ["EXPORT_CONTENT_HASH_STALE"]}
+        raw_path = export.get("path")
+        if not isinstance(raw_path, str) or not raw_path or len(raw_path) > 4096 or "\x00" in raw_path:
+            return {"ok": True, "verified": False, "status": "unavailable",
+                    "stageId": stage_id, "contentHash": current_hash,
+                    "receiptSha256": receipt_hash, "receiptBytes": receipt_bytes,
+                    "issues": ["EXPORT_PATH_UNAVAILABLE"]}
+        try:
+            candidate = Path(raw_path).expanduser()
+            if candidate.is_symlink():
+                raise ValueError("symbolic-link artifacts are not verified")
+            resolved = candidate.resolve(strict=True)
+            state_root = _state_root().resolve()
+            if resolved != state_root and state_root not in resolved.parents:
+                from mcp_core import safe_import_path
+                resolved = safe_import_path(str(resolved), must_exist=True, suffixes=(".rbxlx",))
+            if resolved.suffix.lower() != ".rbxlx":
+                raise ValueError("artifact format is not RBXLX")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(resolved), flags)
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RBXLX_BYTES:
+                    raise ValueError("artifact type or size is outside the verification limit")
+                raw = handle.read(MAX_RBXLX_BYTES + 1)
+            if len(raw) > MAX_RBXLX_BYTES:
+                raise ValueError("artifact exceeds the verification size limit")
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return {"ok": True, "verified": False, "status": "unavailable",
+                    "stageId": stage_id, "contentHash": current_hash,
+                    "receiptSha256": receipt_hash, "receiptBytes": receipt_bytes,
+                    "issues": ["ARTIFACT_UNAVAILABLE_OR_UNSAFE"]}
+        actual_hash = hashlib.sha256(raw).hexdigest()
+        size_matches = len(raw) == receipt_bytes
+        hash_matches = actual_hash == receipt_hash
+        verified = size_matches and hash_matches
+        issues = []
+        if not size_matches:
+            issues.append("ARTIFACT_SIZE_MISMATCH")
+        if not hash_matches:
+            issues.append("ARTIFACT_HASH_MISMATCH")
+        return {"ok": True, "verified": verified,
+                "status": "verified" if verified else "mismatch",
+                "stageId": stage_id, "contentHash": current_hash,
+                "receiptSha256": receipt_hash, "actualSha256": actual_hash,
+                "receiptBytes": receipt_bytes, "actualBytes": len(raw),
+                "sizeMatches": size_matches, "sha256Matches": hash_matches,
+                "issues": issues,
+                "note": "This verifies stored bytes only; it does not prove Roblox engine or Studio acceptance."}
+
+
+def instance_inventory(stage_id: str, *, cursor: int = 0, limit: int = 100,
+                      service: str = None, class_name: str = None,
+                      name_contains: str = None, tag: str = None) -> dict:
+    """Page a value-free inventory of staged instances with stable duplicate-name paths."""
+    if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor <= MAX_NODES:
+        raise ValueError(f"cursor must be an integer between 0 and {MAX_NODES}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+        raise ValueError("limit must be an integer between 1 and 200")
+    if service is not None and service not in SUPPORTED_SERVICES:
+        raise ValueError("service must be a supported staged Roblox service")
+    if class_name is not None and (not isinstance(class_name, str) or not _NODE_CLASS_RE.fullmatch(class_name)):
+        raise ValueError("className must be a valid Roblox class identifier")
+    if name_contains is not None and (not isinstance(name_contains, str) or len(name_contains) > 100):
+        raise ValueError("nameContains must be a string of at most 100 characters")
+    if tag is not None and (not isinstance(tag, str) or not tag.strip() or len(tag) > 80):
+        raise ValueError("tag must be a non-empty string of at most 80 characters")
+    stage = _read_stage(stage_id)
+    rows = []
+    for service_name in sorted(stage["services"]):
+        if service and service != service_name:
+            continue
+        roots = _diff_child_entries(stage["services"][service_name].get("children") or [])
+        stack = [(node, f"/{service_name}/{segment}") for _, node, segment in reversed(roots)]
+        while stack:
+            node, path = stack.pop()
+            node_tags = node.get("tags") if isinstance(node.get("tags"), list) else []
+            if ((class_name is None or node.get("className") == class_name) and
+                    (name_contains is None or name_contains.casefold() in node.get("name", "").casefold()) and
+                    (tag is None or tag in node_tags)):
+                rows.append({"path": path, "service": service_name,
+                             "name": node.get("name"), "className": node.get("className"),
+                             "childCount": len(node.get("children") or []),
+                             "tags": list(node_tags), "hasSource": isinstance(node.get("source"), str)})
+            children = _diff_child_entries(node.get("children") or [])
+            for _, child, segment in reversed(children):
+                stack.append((child, path + "/" + segment))
+    rows.sort(key=lambda row: row["path"])
+    page = rows[cursor:cursor + limit]
+    next_cursor = cursor + len(page)
+    total_instances = sum(1 for _ in _walk_nodes(stage["services"]))
+    return {"ok": True, "stageId": stage_id, "contentHash": content_hash(stage["services"]),
+            "filters": {"service": service, "className": class_name,
+                        "nameContains": name_contains, "tag": tag},
+            "summary": {"totalInstances": total_instances, "matches": len(rows),
+                        "returned": len(page), "cursor": cursor,
+                        "nextCursor": next_cursor if next_cursor < len(rows) else None},
+            "instances": page,
+            "note": "Property values and script source are not returned; duplicate sibling names include one-based occurrence paths."}
+
+
+def script_inventory(stage_id: str, *, cursor: int = 0, limit: int = 100) -> dict:
+    """List staged scripts with hashes and sizes, never returning their source."""
+    if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor <= MAX_NODES:
+        raise ValueError(f"cursor must be an integer between 0 and {MAX_NODES}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+        raise ValueError("limit must be an integer between 1 and 200")
+    stage = _read_stage(stage_id)
+    rows = []
+    for service in sorted(stage["services"]):
+        roots = _diff_child_entries(stage["services"][service].get("children") or [])
+        stack = [(node, f"/{service}/{segment}") for _, node, segment in reversed(roots)]
+        while stack:
+            node, path = stack.pop()
+            if node.get("className") in SCRIPT_CLASSES:
+                source = node.get("source")
+                encoded = source.encode("utf-8") if isinstance(source, str) else None
+                rows.append({
+                    "path": path, "className": node["className"],
+                    "sourceStatus": "present" if encoded is not None else "missing",
+                    "sourceBytes": len(encoded) if encoded is not None else None,
+                    "lineCount": (source.count("\n") + 1) if isinstance(source, str) and source else 0,
+                    "sourceSha256": hashlib.sha256(encoded).hexdigest() if encoded is not None else None,
+                })
+            children = _diff_child_entries(node.get("children") or [])
+            for _, child, segment in reversed(children):
+                stack.append((child, path + "/" + segment))
+    rows.sort(key=lambda row: row["path"])
+    page = rows[cursor:cursor + limit]
+    next_cursor = cursor + len(page)
+    return {"ok": True, "stageId": stage_id, "contentHash": content_hash(stage["services"]),
+            "summary": {"totalScripts": len(rows),
+                        "withSource": sum(1 for row in rows if row["sourceStatus"] == "present"),
+                        "sourceMissing": sum(1 for row in rows if row["sourceStatus"] == "missing"),
+                        "returned": len(page), "cursor": cursor,
+                        "nextCursor": next_cursor if next_cursor < len(rows) else None},
+            "scripts": page,
+            "note": "Source text is never returned; hashes identify source versions but are not signatures."}
+
+
+def audit_stage_security(stage_id: str, *, cursor: int = 0, limit: int = 100,
+                         script_limit: int = MAX_SCRIPTS_DEFAULT,
+                         time_budget_seconds: float = 20.0) -> dict:
+    """Run bounded source-redacted security/release heuristics over staged scripts."""
+    if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor <= MAX_NODES * 20:
+        raise ValueError(f"cursor must be an integer between 0 and {MAX_NODES * 20}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+        raise ValueError("limit must be an integer between 1 and 200")
+    if isinstance(script_limit, bool) or not isinstance(script_limit, int) or not 1 <= script_limit <= 200:
+        raise ValueError("scriptLimit must be an integer between 1 and 200")
+    if (isinstance(time_budget_seconds, bool) or not isinstance(time_budget_seconds, (int, float)) or
+            not 1 <= float(time_budget_seconds) <= 30):
+        raise ValueError("timeBudgetSeconds must be between 1 and 30")
+
+    stage = _read_stage(stage_id)
+    scripts = []
+    for service in sorted(stage["services"]):
+        roots = _diff_child_entries(stage["services"][service].get("children") or [])
+        stack = [(node, f"/{service}/{segment}") for _, node, segment in reversed(roots)]
+        while stack:
+            node, path = stack.pop()
+            if node.get("className") in SCRIPT_CLASSES:
+                scripts.append({"path": path, "className": node["className"], "source": node.get("source")})
+            for _, child, segment in reversed(_diff_child_entries(node.get("children") or [])):
+                stack.append((child, path + "/" + segment))
+
+    finding_rows = []
+    rule_counts = {rule[0]: 0 for rule in _SECURITY_RULES}
+    started = time.monotonic()
+    scanned_count = 0
+    missing_sources = 0
+    scanned_bytes = 0
+    considered_count = 0
+    truncated_reason = None
+    for entry in scripts:
+        if considered_count >= script_limit:
+            truncated_reason = "script_limit"
+            break
+        if time.monotonic() - started >= float(time_budget_seconds):
+            truncated_reason = "time_budget"
+            break
+        source = entry["source"]
+        considered_count += 1
+        if not isinstance(source, str):
+            missing_sources += 1
+            continue
+        encoded = source.encode("utf-8")
+        if scanned_bytes + len(encoded) > MAX_SECURITY_SOURCE_BYTES:
+            considered_count -= 1
+            truncated_reason = "source_byte_budget"
+            break
+        scanned_count += 1
+        scanned_bytes += len(encoded)
+        source_hash = hashlib.sha256(encoded).hexdigest()
+        lines = source.splitlines()
+        line_matches = {}
+        for rule in _SECURITY_RULES:
+            code, pattern = rule[0], rule[3]
+            if pattern is None:
+                continue
+            for line_number, line in enumerate(lines, start=1):
+                if pattern.search(line):
+                    line_matches.setdefault(code, []).append(line_number)
+        datastore_write = re.search(r"\b(?:SetAsync|UpdateAsync|IncrementAsync|RemoveAsync)\s*\(", source, re.I)
+        has_error_boundary = bool(re.search(r"\b(?:pcall|xpcall)\s*\(", source, re.I))
+        if datastore_write and not has_error_boundary:
+            line_matches.setdefault("DATASTORE_WRITE_WITHOUT_PCALL", []).append(
+                source.count("\n", 0, datastore_write.start()) + 1)
+        infinite_loop = re.search(r"\bwhile\s+(?:true|1\s*==\s*1)\s+do\b", source, re.I)
+        yields = bool(re.search(r"\b(?:task\.wait|coroutine\.yield|wait)\s*\(", source, re.I))
+        if infinite_loop and not yields:
+            line_matches.setdefault("UNBOUNDED_LOOP_NO_YIELD", []).append(
+                source.count("\n", 0, infinite_loop.start()) + 1)
+        for code, line_numbers in line_matches.items():
+            rule = next(item for item in _SECURITY_RULES if item[0] == code)
+            rule_counts[code] += len(line_numbers)
+            for line_number in line_numbers:
+                finding_rows.append({
+                    "code": code, "title": rule[1], "severity": rule[2],
+                    "path": entry["path"], "line": line_number,
+                    "sourceSha256": source_hash, "message": rule[4],
+                })
+    if considered_count < len(scripts) and truncated_reason is None:
+        truncated_reason = "budget"
+    finding_rows.sort(key=lambda row: (row["path"], row["line"], row["code"]))
+    total_findings = len(finding_rows)
+    page = finding_rows[cursor:cursor + limit]
+    next_cursor = cursor + len(page)
+    coverage_complete = considered_count == len(scripts) and missing_sources == 0
+    rules = []
+    for code, title, severity, _, rationale in _SECURITY_RULES:
+        count = rule_counts[code]
+        rules.append({"code": code, "title": title, "severity": severity,
+                      "findingCount": count,
+                      "status": "review" if count else "clear" if coverage_complete else "partial",
+                      "guidance": rationale})
+    high_findings = sum(1 for row in finding_rows if row["severity"] == "high")
+    status = "blocked" if high_findings else "review" if total_findings else "clear"
+    if not coverage_complete and not total_findings:
+        status = "partial"
+    return {"ok": True, "passed": high_findings == 0, "status": status,
+            "stage": {"stageId": stage_id, "revision": stage.get("revision", 1),
+                      "contentHash": content_hash(stage["services"])},
+            "coverage": {"totalScripts": len(scripts), "consideredScripts": considered_count,
+                         "scannedScripts": scanned_count, "missingSourceScripts": missing_sources,
+                         "unscannedScripts": max(0, len(scripts) - considered_count),
+                         "scannedSourceBytes": scanned_bytes, "complete": coverage_complete,
+                         "truncatedReason": truncated_reason},
+            "summary": {"rulesRun": len(_SECURITY_RULES), "totalFindings": total_findings,
+                        "highFindings": high_findings, "returned": len(page),
+                        "cursor": cursor, "nextCursor": next_cursor if next_cursor < total_findings else None},
+            "rules": rules, "findings": page,
+            "warnings": [
+                "These 20 source-pattern checks are static heuristics, not a Luau parser, exploit proof, or runtime security review.",
+                "Review each finding and test authorization, data validation, rate limits, and failure paths in a private Studio place.",
+                "Script source and matched text are never returned; paths, line numbers and source hashes identify findings only.",
+            ]}
+
+
+def audit_stage_dependencies(stage_id: str, *, cursor: int = 0, limit: int = 100,
+                             script_limit: int = MAX_SCRIPTS_DEFAULT,
+                             time_budget_seconds: float = 20.0) -> dict:
+    """Resolve simple staged `require` paths to ModuleScripts without returning source."""
+    if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor <= MAX_NODES * 20:
+        raise ValueError(f"cursor must be an integer between 0 and {MAX_NODES * 20}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+        raise ValueError("limit must be an integer between 1 and 200")
+    if isinstance(script_limit, bool) or not isinstance(script_limit, int) or not 1 <= script_limit <= 200:
+        raise ValueError("scriptLimit must be an integer between 1 and 200")
+    if (isinstance(time_budget_seconds, bool) or not isinstance(time_budget_seconds, (int, float)) or
+            not 1 <= float(time_budget_seconds) <= 30):
+        raise ValueError("timeBudgetSeconds must be between 1 and 30")
+
+    stage = _read_stage(stage_id)
+    instances = []
+    scripts = []
+    children_by_parent = {}
+    by_path = {}
+    for service_name in sorted(stage["services"]):
+        service_root = "/" + service_name
+        roots = _diff_child_entries(stage["services"][service_name].get("children") or [])
+        stack = [(node, service_root + "/" + segment) for _, node, segment in reversed(roots)]
+        while stack:
+            node, path = stack.pop()
+            entry = {"node": node, "path": path, "service": service_name}
+            instances.append(entry)
+            by_path[path] = entry
+            parent = path.rsplit("/", 1)[0]
+            children_by_parent.setdefault(parent, []).append(entry)
+            if node.get("className") in SCRIPT_CLASSES:
+                scripts.append(entry)
+            for _, child, segment in reversed(_diff_child_entries(node.get("children") or [])):
+                stack.append((child, path + "/" + segment))
+    modules = [entry for entry in instances if entry["node"].get("className") == "ModuleScript"]
+
+    require_pattern = re.compile(r"\brequire\s*\(", re.I)
+    references = []
+    scanned_scripts = 0
+    missing_sources = 0
+    considered_scripts = 0
+    scanned_bytes = 0
+    started = time.monotonic()
+    truncated_reason = None
+    reference_limit_reached = False
+
+    def require_expressions(line: str):
+        """Extract bounded same-line require arguments without evaluating Luau."""
+        for match in require_pattern.finditer(line):
+            start = match.end()
+            depth = 1
+            quote = None
+            escaped = False
+            expression = None
+            end_limit = min(len(line), start + 2048)
+            for position in range(start, end_limit):
+                char = line[position]
+                if quote is not None:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == quote:
+                        quote = None
+                    continue
+                if char in ("'", '"'):
+                    quote = char
+                elif char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                    if depth == 0:
+                        raw = line[start:position].strip()
+                        expression = raw if len(raw) <= 1024 else None
+                        break
+            yield expression, match.start() + 1
+
+    def resolve_local_path(expression: str, caller_path: str):
+        parts = expression.split(".")
+        if not parts or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part) for part in parts):
+            return "dynamic", None, None
+        if parts[0] == "script":
+            current = caller_path
+            parts = parts[1:]
+        elif parts[0] in SUPPORTED_SERVICES:
+            current = "/" + parts[0]
+            parts = parts[1:]
+        else:
+            return "dynamic", None, None
+        for part in parts:
+            if part == "Parent":
+                parent = current.rsplit("/", 1)[0]
+                if not parent or parent == current:
+                    return "unresolved", None, None
+                current = parent
+                continue
+            candidates = [entry for entry in children_by_parent.get(current, [])
+                          if entry["node"].get("name") == part]
+            if not candidates:
+                return "unresolved", part, None
+            if len(candidates) > 1:
+                return "ambiguous", part, None
+            current = candidates[0]["path"]
+        target = by_path.get(current)
+        if target is None:
+            return "unresolved", parts[-1] if parts else None, None
+        module_name = target["node"].get("name")
+        if target["node"].get("className") != "ModuleScript":
+            return "not_module", module_name, current
+        return "resolved", module_name, current
+
+    for entry in scripts:
+        if considered_scripts >= script_limit:
+            truncated_reason = "script_limit"
+            break
+        if time.monotonic() - started >= float(time_budget_seconds):
+            truncated_reason = "time_budget"
+            break
+        source = entry["node"].get("source")
+        considered_scripts += 1
+        if not isinstance(source, str):
+            missing_sources += 1
+            continue
+        encoded = source.encode("utf-8")
+        if scanned_bytes + len(encoded) > MAX_SECURITY_SOURCE_BYTES:
+            considered_scripts -= 1
+            truncated_reason = "source_byte_budget"
+            break
+        scanned_scripts += 1
+        scanned_bytes += len(encoded)
+        for line_number, line in enumerate(source.splitlines(), start=1):
+            for expression, column in require_expressions(line):
+                if len(references) >= MAX_DEPENDENCY_REFERENCES:
+                    reference_limit_reached = True
+                    truncated_reason = "reference_limit"
+                    break
+                if expression is not None and re.fullmatch(r"[0-9]{1,20}", expression):
+                    references.append({"status": "external", "callerPath": entry["path"],
+                                       "line": line_number, "column": column,
+                                       "externalAssetId": expression})
+                    continue
+                if expression is None:
+                    status, module_name, target_path = "dynamic", None, None
+                else:
+                    status, module_name, target_path = resolve_local_path(expression, entry["path"])
+                references.append({"status": status, "callerPath": entry["path"],
+                                   "line": line_number, "column": column, "moduleName": module_name,
+                                   "targetPath": target_path})
+            if reference_limit_reached:
+                break
+        if reference_limit_reached:
+            break
+    references.sort(key=lambda row: (row["callerPath"], row["line"], row["column"], row["status"]))
+    total = len(references)
+    page = references[cursor:cursor + limit]
+    next_cursor = cursor + len(page)
+    counts = {status: sum(1 for row in references if row["status"] == status)
+              for status in ("resolved", "ambiguous", "unresolved", "not_module", "external", "dynamic")}
+    if considered_scripts < len(scripts) and truncated_reason is None:
+        truncated_reason = "budget"
+    return {"ok": True, "stage": {"stageId": stage_id,
+                                    "revision": stage.get("revision", 1),
+                                    "contentHash": content_hash(stage["services"])},
+            "coverage": {"scriptsFound": len(scripts), "scriptsConsidered": considered_scripts,
+                         "scriptsScanned": scanned_scripts, "missingSourceScripts": missing_sources,
+                         "unscannedScripts": max(0, len(scripts) - considered_scripts),
+                         "scannedSourceBytes": scanned_bytes,
+                         "complete": considered_scripts == len(scripts) and missing_sources == 0 and truncated_reason is None,
+                         "truncatedReason": truncated_reason},
+            "summary": {"moduleScripts": len(modules), "totalRequires": total,
+                        **counts, "returned": len(page), "cursor": cursor,
+                        "nextCursor": next_cursor if next_cursor < total else None},
+            "references": page,
+            "note": "Only simple same-line `script.Parent.*` or direct service-root paths are resolved; dynamic expressions are labeled, never executed. Comments and strings can cause false positives, while multiline calls may be missed. Script source is never returned."}
+
+
+def audit_staged_assets(stage_id: str, *, limit: int = 50) -> dict:
+    """Run the existing offline kit-reference audit across every staged service."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer between 1 and 100")
+    stage = _read_stage(stage_id)
+    service_roots = [
+        {"name": service, "className": service,
+         "properties": copy.deepcopy(payload.get("properties") or {}),
+         "children": copy.deepcopy(payload.get("children") or [])}
+        for service, payload in sorted(stage["services"].items())
+    ]
+    from asset_reference_audit import audit_asset_reference_report
+    report = audit_asset_reference_report(tree=service_roots, limit=limit)
+    report.pop("kitRoot", None)
+    report["stage"] = {"stageId": stage_id, "revision": stage.get("revision", 1),
+                       "contentHash": content_hash(stage["services"])}
+    report["scanned"]["instances"] = sum(1 for _ in _walk_nodes(stage["services"]))
+    report["scanned"]["scripts"] = sum(
+        1 for node, _ in _walk_nodes(stage["services"]) if node.get("className") in SCRIPT_CLASSES)
+    report["offline"] = True
+    report["warnings"] = [
+        "This scans staged JSON and the local kit manifest only; it makes no Studio or network request.",
+        "Cloud rbxassetid references are informational unless the kit manifest tracks cloud IDs.",
+    ]
+    return report
+
+
+def _diff_hash(value: Any, present: bool = True) -> str:
+    wrapped = {"present": bool(present), "value": value if present else None}
+    return hashlib.sha256(_canonical_json(wrapped)).hexdigest()
+
+
+def _diff_preview(value: Any) -> Any:
+    raw = _canonical_json(value)
+    if len(raw) <= 512:
+        return json.loads(raw.decode("utf-8"))
+    return {"omitted": True, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _diff_child_entries(children: list) -> list:
+    occurrences = {}
+    entries = []
+    for node in children:
+        name = node["name"]
+        occurrence = occurrences.get(name, 0) + 1
+        occurrences[name] = occurrence
+        # JSON-Pointer escaping keeps unusual but valid instance names unambiguous.
+        segment = name.replace("~", "~0").replace("/", "~1") + f"[{occurrence}]"
+        entries.append(((name, occurrence), node, segment))
+    return entries
+
+
+def _diff_subtree_size(node: dict) -> int:
+    total = 0
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        total += 1
+        stack.extend(current.get("children") or [])
+    return total
+
+
+def diff_stages(base_stage_id: str, stage_id: str, *, limit: int = 100,
+                include_values: bool = False) -> dict:
+    """Compare two persistent drafts without emitting source or modifying staged content.
+
+    Paths are JSON-Pointer-like and same-named siblings receive a one-based
+    occurrence suffix. `include_values` exposes only small property/attribute
+    values; script source is always represented by hashes, never returned.
+    """
+    if not isinstance(base_stage_id, str) or not _STAGE_ID_RE.fullmatch(base_stage_id):
+        raise ValueError("baseStageId must contain only letters, numbers, underscores or hyphens")
+    if not isinstance(stage_id, str) or not _STAGE_ID_RE.fullmatch(stage_id):
+        raise ValueError("stageId must contain only letters, numbers, underscores or hyphens")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+        raise ValueError("limit must be an integer between 1 and 200")
+    if not isinstance(include_values, bool):
+        raise ValueError("includeValues must be a boolean")
+
+    # Keep both reads in one in-process critical section so a concurrent update
+    # cannot make a single comparison combine two different stage revisions.
+    with _LOCK:
+        base = _read_stage_locked(base_stage_id)
+        target = _read_stage_locked(stage_id)
+
+    changes = []
+    counts = {"added": 0, "removed": 0, "modified": 0,
+              "addedInstances": 0, "removedInstances": 0}
+    max_fields_per_change = 25
+
+    def append_change(change: str, path: str, class_name: str, fields: list = None,
+                      subtree_nodes: int = None):
+        counts[change] += 1
+        record = {"change": change, "path": path, "className": class_name}
+        if subtree_nodes is not None:
+            key = "addedInstances" if change == "added" else "removedInstances"
+            counts[key] += subtree_nodes
+            record["subtreeNodeCount"] = subtree_nodes
+        if fields is not None:
+            record["changedFieldCount"] = len(fields)
+            record["fieldChanges"] = fields[:max_fields_per_change]
+            record["fieldsChanged"] = [entry["field"] for entry in fields[:max_fields_per_change]]
+            if len(fields) > max_fields_per_change:
+                record["fieldsTruncated"] = True
+        if len(changes) < limit:
+            changes.append(record)
+
+    def map_field_changes(prefix: str, before: dict, after: dict) -> list:
+        fields = []
+        keys = sorted(set(before) | set(after), key=lambda item: str(item))
+        for key in keys:
+            before_present = key in before
+            after_present = key in after
+            old_value = before.get(key)
+            new_value = after.get(key)
+            if before_present == after_present and _canonical_json(old_value) == _canonical_json(new_value):
+                continue
+            key_text = str(key)
+            if len(key_text) > 160:
+                key_text = key_text[:157] + "..."
+            field = f"{prefix}[{json.dumps(key_text, ensure_ascii=False)}]"
+            entry = {
+                "field": field,
+                "beforeSha256": _diff_hash(old_value, before_present) if before_present else None,
+                "afterSha256": _diff_hash(new_value, after_present) if after_present else None,
+                "beforePresent": before_present,
+                "afterPresent": after_present,
+            }
+            if include_values:
+                if before_present:
+                    entry["beforeValue"] = _diff_preview(old_value)
+                if after_present:
+                    entry["afterValue"] = _diff_preview(new_value)
+            fields.append(entry)
+        return fields
+
+    def compare_children(parent_path: str, before_children: list, after_children: list) -> bool:
+        old_entries = _diff_child_entries(before_children)
+        new_entries = _diff_child_entries(after_children)
+        old_by_key = {key: (node, segment) for key, node, segment in old_entries}
+        new_by_key = {key: (node, segment) for key, node, segment in new_entries}
+        common = set(old_by_key) & set(new_by_key)
+        old_common_order = [key for key, _, _ in old_entries if key in common]
+        new_common_order = [key for key, _, _ in new_entries if key in common]
+        reordered = old_common_order != new_common_order
+
+        for key, (node, segment) in old_by_key.items():
+            if key not in new_by_key:
+                append_change("removed", parent_path + "/" + segment,
+                              str(node.get("className") or "Instance"),
+                              subtree_nodes=_diff_subtree_size(node))
+        for key, (node, segment) in new_by_key.items():
+            if key not in old_by_key:
+                append_change("added", parent_path + "/" + segment,
+                              str(node.get("className") or "Instance"),
+                              subtree_nodes=_diff_subtree_size(node))
+        for key in sorted(common):
+            old_node, old_segment = old_by_key[key]
+            new_node, _ = new_by_key[key]
+            compare_node(parent_path + "/" + old_segment, old_node, new_node)
+        return reordered
+
+    def compare_node(path: str, before: dict, after: dict):
+        fields = []
+        if before.get("className") != after.get("className"):
+            fields.append({"field": "className",
+                           "beforeSha256": _diff_hash(before.get("className")),
+                           "afterSha256": _diff_hash(after.get("className"))})
+        fields.extend(map_field_changes("properties", before.get("properties") or {},
+                                        after.get("properties") or {}))
+        fields.extend(map_field_changes("attributes", before.get("attributes") or {},
+                                        after.get("attributes") or {}))
+        if before.get("tags", []) != after.get("tags", []):
+            fields.append({"field": "tags",
+                           "beforeSha256": _diff_hash(before.get("tags", [])),
+                           "afterSha256": _diff_hash(after.get("tags", []))})
+        old_source_present = "source" in before
+        new_source_present = "source" in after
+        if (old_source_present != new_source_present or
+                before.get("source") != after.get("source")):
+            fields.append({"field": "source",
+                           "beforeSha256": _diff_hash(before.get("source"), old_source_present) if old_source_present else None,
+                           "afterSha256": _diff_hash(after.get("source"), new_source_present) if new_source_present else None,
+                           "sourceContentReturned": False})
+        reordered = compare_children(path, before.get("children") or [], after.get("children") or [])
+        if reordered:
+            old_order = [key for key, _, _ in _diff_child_entries(before.get("children") or [])]
+            new_order = [key for key, _, _ in _diff_child_entries(after.get("children") or [])]
+            fields.append({"field": "children.order",
+                           "beforeSha256": _diff_hash(old_order),
+                           "afterSha256": _diff_hash(new_order)})
+        if fields:
+            append_change("modified", path, str(after.get("className") or "Instance"), fields)
+
+    for service in sorted(set(base["services"]) | set(target["services"])):
+        base_service = base["services"].get(service)
+        target_service = target["services"].get(service)
+        service_path = "/" + service.replace("~", "~0").replace("/", "~1")
+        if base_service is None:
+            count = sum(_diff_subtree_size(node) for node in target_service.get("children", []))
+            append_change("added", service_path, service, subtree_nodes=count)
+            continue
+        if target_service is None:
+            count = sum(_diff_subtree_size(node) for node in base_service.get("children", []))
+            append_change("removed", service_path, service, subtree_nodes=count)
+            continue
+        fields = map_field_changes("properties", base_service.get("properties") or {},
+                                   target_service.get("properties") or {})
+        if compare_children(service_path, base_service.get("children") or [],
+                            target_service.get("children") or []):
+            old_order = [key for key, _, _ in _diff_child_entries(base_service.get("children") or [])]
+            new_order = [key for key, _, _ in _diff_child_entries(target_service.get("children") or [])]
+            fields.append({"field": "children.order",
+                           "beforeSha256": _diff_hash(old_order),
+                           "afterSha256": _diff_hash(new_order)})
+        if fields:
+            append_change("modified", service_path, service, fields)
+
+    total = counts["added"] + counts["removed"] + counts["modified"]
+    return {
+        "ok": True,
+        "base": {"stageId": base_stage_id, "name": base["name"],
+                 "revision": base.get("revision", 1), "contentHash": content_hash(base["services"])},
+        "target": {"stageId": stage_id, "name": target["name"],
+                   "revision": target.get("revision", 1), "contentHash": content_hash(target["services"])},
+        "summary": {**counts, "totalChanges": total, "returned": len(changes),
+                    "truncated": total > len(changes), "limit": limit},
+        "changes": changes,
+        "includeValues": include_values,
+        "warnings": [
+            "This compares staged JSON structure only; it does not compare live Studio state or runtime behavior.",
+            "Nodes are matched by name and one-based same-name sibling occurrence; without authored IDs, reordering duplicate names can appear as field edits.",
+            "Reading a stage externally modified on disk may run the existing integrity repair, refreshing its content hash and invalidating stale simulation/export receipts.",
+            "Script source is never returned. includeValues=true may expose small property or attribute values from the drafts.",
+        ],
+    }
 
 
 def delete_stage(stage_id: str) -> dict:

@@ -38,3 +38,8 @@ These lessons and the reusable systems live in the public `roblox-hub` repo (usu
 | `references/ai-workflow.md` | Habits that keep AI development honest: verification, tooling traps, untrusted content |
 
 When a game teaches a new lesson, add it to the right reference file (and to the top ten if it bites hard).
+
+## Verification
+
+- Treat each lesson as a risk checklist: open its linked reference, confirm the affected code/configuration in the current project, and run the matching isolated Studio workflow before changing a place. For DataStores, purchases, or Open Cloud, use a disposable test target and obtain explicit operator approval for any external write.
+- These notes cannot establish current platform policy, a creator's permissions, or the state of a live experience. Record the source/workflow checked and distinguish repository evidence from a platform or operator check that was not available.

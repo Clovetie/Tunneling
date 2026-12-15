@@ -51,5 +51,10 @@ Build HUDs and menus that stay correct on a phone in landscape, a desktop monito
 
 Related: `game-feel` (pops and transitions on top of this layout), `roblox-lessons`.
 
+## Verification
+
+- Run `audit_ui_layout` for the target UI, then inspect and exercise it in Studio at phone landscape, tablet, and desktop sizes. Test safe-area clearance, touch targets, long labels, panel-stack/back behavior, initial gamepad focus and navigation, and input-device switching; inspect client output.
+- The layout audit and a screenshot do not prove touch usability, focus behavior, localization quality, or physical-device rendering. Record the sizes and input modes actually tested and call out unavailable devices/locales.
+
 ---
 Adapted from awesome-gamedev-agent-skills (Apache-2.0). Modified; see `SOURCE.md`.

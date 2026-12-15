@@ -20,3 +20,8 @@ Build NPCs that navigate complex 3D mesh environments reliably without getting s
    - Set `npcRoot:SetNetworkOwner(nil)` on server-controlled AI rigs so nearby players cannot physics-spoof or freeze the NPC.
 
 See `references/pathfinding-and-state-machines.md` for complete Luau FSM and blocked-waypoint recovery patterns.
+
+## Verification
+
+- Run `luau_check`, then test the NPC in a connected Studio Play session on representative collision geometry: clear and blocked routes, a moving/unreachable target, line-of-sight loss, target removal/respawn, and `path.Blocked` recovery. Confirm server network ownership, bounded repath cadence, and clean server output; repeat with representative NPC counts if scale matters.
+- A viewport or generated path alone cannot prove that the rig traverses the real mesh/collision setup or remains responsive under server load. Report which routes, NPC counts, and Studio/device conditions were exercised.

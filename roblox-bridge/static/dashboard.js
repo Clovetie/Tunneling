@@ -637,6 +637,7 @@ async function callSelectedTool(){
 
 let VIRTUAL_STAGES = [];
 let ACTIVE_VIRTUAL_HASH = '';
+let ACTIVE_VIRTUAL_DIFF = null;
 let ACTIVE_VIRTUAL_RENDER_STAGE = '';
 let ACTIVE_VIRTUAL_RENDER_HASH = '';
 let ACTIVE_VIRTUAL_EDITOR_STAGE = '';
@@ -654,7 +655,28 @@ function virtualReport(targetId, res){
   target.textContent = JSON.stringify(payload, null, 2);
 }
 
+function refreshVirtualBaselineOptions(targetStageId){
+  const select = document.getElementById('vs-base-stage');
+  if(!select) return;
+  const previous = select.value;
+  const candidates = VIRTUAL_STAGES.filter(stage => stage.stageId !== targetStageId);
+  select.replaceChildren();
+  const empty = document.createElement('option');
+  empty.value = '';
+  empty.textContent = candidates.length ? 'Select a baseline draft' : 'Create another draft to compare';
+  select.appendChild(empty);
+  candidates.forEach(stage => {
+    const option = document.createElement('option');
+    option.value = stage.stageId;
+    option.textContent = `${stage.name} · r${stage.revision}`;
+    select.appendChild(option);
+  });
+  select.value = candidates.some(stage => stage.stageId === previous)
+    ? previous : (candidates[0] && candidates[0].stageId) || '';
+}
+
 async function refreshVirtualStages(keepId, preserveReport){
+  ACTIVE_VIRTUAL_DIFF = null;
   const out = document.getElementById('vs-report');
   const select = document.getElementById('vs-stage');
   if(!select) return;
@@ -677,6 +699,7 @@ async function refreshVirtualStages(keepId, preserveReport){
       select.appendChild(option);
     });
     select.value = nextId;
+    refreshVirtualBaselineOptions(nextId);
     const selectedStage = VIRTUAL_STAGES.find(stage => stage.stageId === nextId);
     ACTIVE_VIRTUAL_HASH = selectedStage ? selectedStage.contentHash : '';
     if(ACTIVE_VIRTUAL_EDITOR_STAGE && !VIRTUAL_STAGES.some(stage => stage.stageId === ACTIVE_VIRTUAL_EDITOR_STAGE)) {
@@ -702,6 +725,7 @@ function onSelectVirtualStage(){
   const select = document.getElementById('vs-stage');
   const stageId = select && select.value || '';
   const stage = VIRTUAL_STAGES.find(item => item.stageId === stageId);
+  refreshVirtualBaselineOptions(stageId);
   ACTIVE_VIRTUAL_HASH = stage ? stage.contentHash : '';
   const report = document.getElementById('vs-report');
   const img = document.getElementById('vs-preview');
@@ -712,6 +736,204 @@ function onSelectVirtualStage(){
     ACTIVE_VIRTUAL_RENDER_HASH = '';
   }
   if(report && stage) report.textContent = JSON.stringify(stage, null, 2);
+}
+
+async function diffVirtualStages(){
+  const stageId = document.getElementById('vs-stage').value;
+  const baseStageId = document.getElementById('vs-base-stage').value;
+  ACTIVE_VIRTUAL_DIFF = null;
+  if(!stageId || !baseStageId) return toast('Select both a target draft and a different baseline draft.');
+  if(stageId === baseStageId) return toast('Choose a different baseline draft.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Comparing the two local draft hashes and hierarchies…';
+  try {
+    const res = await callMcp('virtual_studio', {
+      action: 'diff', baseStageId, stageId, limit: 100,
+    });
+    virtualReport('vs-report', res);
+    if(res && res.isError) return;
+    const data = mcpStructured(res);
+    const hashPattern = /^[a-f0-9]{64}$/;
+    if(!data.base || !data.target || data.base.stageId !== baseStageId || data.target.stageId !== stageId ||
+        !hashPattern.test(data.base.contentHash || '') || !hashPattern.test(data.target.contentHash || '') ||
+        !data.summary || !['totalChanges', 'added', 'removed', 'modified'].every(key =>
+          Number.isInteger(data.summary[key]) && data.summary[key] >= 0)) {
+      throw new Error('The diff response did not contain valid reviewed draft identities, hashes, and counts.');
+    }
+    ACTIVE_VIRTUAL_DIFF = {
+      stageId, baseStageId, targetHash: data.target.contentHash,
+      baseHash: data.base.contentHash, summary: data.summary,
+    };
+    tick();
+  } catch(err) { ACTIVE_VIRTUAL_DIFF = null; report.textContent = String(err); }
+}
+
+async function cloneVirtualStage(){
+  const stageId = document.getElementById('vs-stage').value;
+  const name = (document.getElementById('vs-clone-name').value || '').trim();
+  if(!stageId) return toast('Select a draft to fork first.');
+  if(!name) return toast('Enter a name for the fork first.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Forking the selected draft without copying stale receipts…';
+  try {
+    const res = await callMcp('virtual_studio', { action: 'clone', stageId, name });
+    virtualReport('vs-report', res);
+    if(res && res.isError) return;
+    const data = mcpStructured(res);
+    document.getElementById('vs-clone-name').value = '';
+    await refreshVirtualStages(data.stageId, true);
+    tick();
+  } catch(err) { report.textContent = String(err); }
+}
+
+async function restoreVirtualStage(){
+  const stageId = document.getElementById('vs-stage').value;
+  const baseStageId = document.getElementById('vs-base-stage').value;
+  const target = VIRTUAL_STAGES.find(item => item.stageId === stageId);
+  const baseline = VIRTUAL_STAGES.find(item => item.stageId === baseStageId);
+  const reviewed = ACTIVE_VIRTUAL_DIFF;
+  if(!stageId || !baseStageId || !target || !baseline) return toast('Select a target and a different baseline draft.');
+  if(stageId === baseStageId) return toast('Choose a different baseline draft.');
+  if(!reviewed || reviewed.stageId !== stageId || reviewed.baseStageId !== baseStageId) {
+    return toast('Compare these exact drafts first, review the diff report, then restore.');
+  }
+  if(!/^[a-f0-9]{64}$/.test(reviewed.targetHash) || !/^[a-f0-9]{64}$/.test(reviewed.baseHash)) {
+    ACTIVE_VIRTUAL_DIFF = null;
+    return toast('The reviewed diff hashes are invalid. Compare the drafts again.');
+  }
+  const counts = reviewed.summary;
+  if(counts.totalChanges === 0) return toast('The target already matches the baseline; nothing to restore.');
+  if(!window.confirm(`Replace “${target.name}” with baseline “${baseline.name}”? The reviewed diff reported ${counts.totalChanges} changes (${counts.added} added, ${counts.removed} removed, ${counts.modified} modified). Prior preflight/export receipts for the changed draft will be cleared.`)) return;
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Rechecking both reviewed content hashes before restoring the baseline…';
+  try {
+    const res = await callMcp('virtual_studio', {
+      action: 'restore', stageId, baseStageId,
+      expectedHash: reviewed.targetHash, expectedBaseHash: reviewed.baseHash,
+      confirmRestore: true,
+    });
+    virtualReport('vs-report', res);
+    ACTIVE_VIRTUAL_DIFF = null;
+    if(res && res.isError) return;
+    ACTIVE_VIRTUAL_EDITOR_STAGE = '';
+    ACTIVE_VIRTUAL_EDITOR_HASH = '';
+    ACTIVE_VIRTUAL_RENDER_STAGE = '';
+    ACTIVE_VIRTUAL_RENDER_HASH = '';
+    const preview = document.getElementById('vs-preview');
+    if(preview) { preview.removeAttribute('src'); preview.style.display = 'none'; }
+    await refreshVirtualStages(stageId, true);
+    tick();
+  } catch(err) { ACTIVE_VIRTUAL_DIFF = null; report.textContent = String(err); }
+}
+
+async function manifestVirtualStage(){
+  const stageId = document.getElementById('vs-stage').value;
+  if(!stageId) return toast('Select a draft first.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Building a source-free, local evidence manifest…';
+  try {
+    const res = await callMcp('virtual_studio', { action: 'manifest', stageId });
+    virtualReport('vs-report', res);
+  } catch(err) { report.textContent = String(err); }
+}
+
+async function inventoryVirtualInstances(){
+  const stageId = document.getElementById('vs-stage').value;
+  if(!stageId) return toast('Select a draft first.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Building a value-free, paginated instance inventory…';
+  try {
+    const res = await callMcp('virtual_studio', { action: 'instance_inventory', stageId, cursor: 0, limit: 100 });
+    virtualReport('vs-report', res);
+  } catch(err) { report.textContent = String(err); }
+}
+
+async function auditVirtualDependencies(){
+  const stageId = document.getElementById('vs-stage').value;
+  if(!stageId) return toast('Select a draft first.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Resolving bounded staged ModuleScript require paths without returning source…';
+  try {
+    const res = await callMcp('virtual_studio', {
+      action: 'dependency_audit', stageId, cursor: 0, limit: 100, scriptLimit: 50, timeBudgetSeconds: 20,
+    });
+    virtualReport('vs-report', res);
+  } catch(err) { report.textContent = String(err); }
+}
+
+async function inventoryVirtualScripts(){
+  const stageId = document.getElementById('vs-stage').value;
+  if(!stageId) return toast('Select a draft first.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Building a bounded script inventory with source hashes only…';
+  try {
+    const res = await callMcp('virtual_studio', { action: 'script_inventory', stageId, cursor: 0, limit: 100 });
+    virtualReport('vs-report', res);
+  } catch(err) { report.textContent = String(err); }
+}
+
+async function auditVirtualAssets(){
+  const stageId = document.getElementById('vs-stage').value;
+  if(!stageId) return toast('Select a draft first.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Checking staged asset references against the local kit manifest…';
+  try {
+    const res = await callMcp('virtual_studio', { action: 'audit_assets', stageId, limit: 50 });
+    virtualReport('vs-report', res);
+  } catch(err) { report.textContent = String(err); }
+}
+
+async function auditVirtualSecurity(){
+  const stageId = document.getElementById('vs-stage').value;
+  if(!stageId) return toast('Select a draft first.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Running bounded, source-redacted static security checks…';
+  try {
+    const res = await callMcp('virtual_studio', {
+      action: 'security_audit', stageId, cursor: 0, limit: 100, scriptLimit: 50, timeBudgetSeconds: 20,
+    });
+    virtualReport('vs-report', res);
+  } catch(err) { report.textContent = String(err); }
+}
+
+async function verifyExportVirtualStage(){
+  const stageId = document.getElementById('vs-stage').value;
+  if(!stageId) return toast('Select a draft first.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Reading back the recorded RBXLX and checking its size and SHA-256…';
+  try {
+    const res = await callMcp('virtual_studio', { action: 'verify_export', stageId });
+    virtualReport('vs-report', res);
+  } catch(err) { report.textContent = String(err); }
+}
+
+async function saveManifestVirtualStage(){
+  const stageId = document.getElementById('vs-stage').value;
+  if(!stageId) return toast('Select a draft first.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Saving the source-free manifest in the private Virtual Studio workspace…';
+  try {
+    const res = await callMcp('virtual_studio', { action: 'save_manifest', stageId });
+    virtualReport('vs-report', res);
+    if(res && res.isError) return;
+    const data = mcpStructured(res);
+    if(/^[a-f0-9]{64}$/.test(data.manifestSha256 || '')) {
+      document.getElementById('vs-manifest-hash').value = data.manifestSha256;
+    }
+  } catch(err) { report.textContent = String(err); }
+}
+
+async function verifyManifestVirtualStage(){
+  const stageId = document.getElementById('vs-stage').value;
+  const manifestSha256 = (document.getElementById('vs-manifest-hash').value || '').trim();
+  if(!stageId) return toast('Select a draft first.');
+  if(!/^[a-f0-9]{64}$/.test(manifestSha256)) return toast('Paste the lowercase SHA-256 returned by Save manifest.');
+  const report = document.getElementById('vs-report');
+  report.textContent = 'Checking the saved manifest digest, stage identity, and current content hash…';
+  try {
+    const res = await callMcp('virtual_studio', { action: 'verify_manifest', stageId, manifestSha256 });
+    virtualReport('vs-report', res);
+  } catch(err) { report.textContent = String(err); }
 }
 
 function parseVirtualDraftPayload(){

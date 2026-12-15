@@ -29,3 +29,8 @@ Adding a Game Pass, Developer Product, subscription, private server, Robux trans
 - **Our default for restricted players** (from `roblox-lessons` monetization.md): block Robux-to-currency products and Robux-to-roll shortcuts (UI notice plus the server refuses the receipt), do not sell odds-changing passes, and leave pass-only outcomes out of their rolls, so their currency is earned-only. Upstream instead suggests presenting Roblox's full list of treatments and avoiding blocking by default; consider those alternatives only when the owner asks for a different trade-off.
 
 > Purchase flows, receipts, subscriptions and failure tests: [references/full.md](references/full.md)
+
+## Verification
+
+- Use an isolated test place and test data to cover ownership-query failure, duplicate and retried receipts, absent players, data-not-ready/save-failure paths, restricted/unavailable policy results, and the exact odds used by the server roll. Verify grants are idempotent without spending Robux or granting live products.
+- Fake receipts and mocked policy responses do not prove Roblox's real receipt delivery, a player's live eligibility, or production DataStore durability. Keep real purchases and production writes out of testing unless the operator explicitly authorizes a controlled test; report those gaps.

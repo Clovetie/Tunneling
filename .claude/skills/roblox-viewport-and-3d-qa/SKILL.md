@@ -22,3 +22,8 @@ Never guess whether parts are anchored or grounded — run **`audit_3d_scene`**:
 - Detects **`Z_FIGHTING_COPLANAR`** (overlapping parts sharing identical coplanar faces with different colors).
 - One-call auto-remediation (single `Ctrl+Z` undo step):
   `audit_3d_scene(path="Workspace", autoFixUnanchored=true, snapFloating=true)`
+
+## Verification
+
+- Run `audit_3d_scene` on the exact intended hierarchy before and after changes; review each finding and any intentional floating tags rather than accepting auto-fixes blindly. Capture perspective and top/front/blueprint views as needed, then enter Play and walk the important routes and spawns.
+- The audit detects only its documented finding classes within its scan. The audit and captures do not prove runtime physics, collision, reachability, or coverage of every hidden/streamed instance. Record the audited path and manual checks still needed.

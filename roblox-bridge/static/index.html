@@ -770,7 +770,7 @@
     <div class="prompt-card" style="margin-bottom:14px">
       <div class="prompt-head">
         <div>
-          <h3>V6 Systems, Web UI Importer, Mesh-First &amp; De-Slop Quick-Launcher (113 Total MCP Tools)</h3>
+          <h3>V6 Systems, Web UI Importer, Mesh-First &amp; De-Slop Quick-Launcher (118 Total MCP Tools)</h3>
           <div class="sub">Test-drive the V6 tools (<code>import_ui_from_web</code>, <code>export_ui_to_web</code>, <code>de_slop_audit</code>, <code>spawn_kit_mesh</code>, <code>kitbash_mesh_prop</code>, <code>build_vfx_emitter</code>, <code>build_combat_hitbox</code>, <code>configure_camera_rig</code>, <code>generate_sfx_soundbank</code>, <code>operator_chat</code>, <code>audit_network_security</code>, <code>build_cutscene_sequence</code>, <code>generate_ui_theme_pack</code>, <code>manage_plugin_and_playtest</code>) + 33 reusable Luau modules.</div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -1184,6 +1184,14 @@
             <option value="">No draft selected</option>
           </select>
         </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0">
+          <select id="vs-base-stage" aria-label="Baseline draft for comparison or restore" style="flex:1;min-width:220px">
+            <option value="">Select a baseline draft</option>
+          </select>
+          <button class="sm" data-act="diffVirtualStages">Compare drafts</button>
+          <button class="sm danger" data-act="restoreVirtualStage">Restore target from baseline</button>
+        </div>
+        <div class="sub">Compare the selected draft against a baseline by service, hierarchy path, properties, attributes, tags and source hashes. Raw script source is never included.</div>
         <textarea id="vs-tree" aria-label="Draft hierarchy JSON" spellcheck="false" style="min-height:250px">{
   "name": "Workspace",
   "className": "Workspace",
@@ -1198,15 +1206,31 @@
           <button class="sm" data-act="updateVirtualStage">Update selected draft</button>
           <button class="sm" data-act="inspectVirtualStage">Inspect / load Workspace</button>
         </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+          <input id="vs-clone-name" aria-label="Fork name" placeholder="Name for a fork" style="flex:1;min-width:180px">
+          <button class="sm" data-act="cloneVirtualStage">Fork selected draft</button>
+        </div>
       </div>
 
       <div class="prompt-card">
         <h3>Static preflight &amp; offline preview</h3>
         <div class="sub">Preflight reuses the scene auditor, viewport-based responsive UI audit and available Luau checkers. “Passed” means those static checks found no blocking issue; it is not an engine simulation.</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 10px">
+          <input id="vs-manifest-hash" aria-label="Saved manifest SHA-256" placeholder="Manifest SHA-256 from Save manifest" style="flex:1;min-width:230px">
+          <button class="sm" data-act="verifyManifestVirtualStage">Verify saved manifest</button>
+        </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
           <button class="sm primary" data-act="simulateVirtualStage">Run preflight</button>
+          <button class="sm" data-act="inventoryVirtualInstances">Instance inventory</button>
+          <button class="sm" data-act="inventoryVirtualScripts">Script inventory</button>
+          <button class="sm" data-act="auditVirtualDependencies">Audit requires</button>
+          <button class="sm" data-act="auditVirtualAssets">Audit asset refs</button>
+          <button class="sm" data-act="auditVirtualSecurity">Security review</button>
           <button class="sm" data-act="renderVirtualStage">Render preview</button>
           <button class="sm" data-act="exportVirtualStage">Export RBXLX</button>
+          <button class="sm" data-act="verifyExportVirtualStage">Verify RBXLX bytes</button>
+          <button class="sm" data-act="manifestVirtualStage">Build release manifest</button>
+          <button class="sm" data-act="saveManifestVirtualStage">Save manifest</button>
           <button class="sm danger" data-act="deleteVirtualStage">Delete draft</button>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">

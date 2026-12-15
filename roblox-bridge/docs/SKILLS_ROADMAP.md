@@ -2,7 +2,7 @@
 
 ## Current assessment
 
-The pack covers place building, Luau, UI, assets, audio, visual QA, monetization and security. The added skills give agents more actionable checklists for cross-platform accessibility, shared multiplayer interactions, data reliability and localization. The offline `audit_localization` checks supplied entries for missing text, duplicate keys and named/positional parameter and format mismatches; it does not inspect Studio, assess translation quality or prove layout correctness. These are guidance, not runtime guarantees; real Studio, device, multi-client and DataStore checks still require the appropriate environment.
+The pack covers place building, Luau, UI, assets, audio, visual QA, monetization and security. The added skills give agents more actionable checklists for cross-platform accessibility, shared multiplayer interactions, data reliability and localization. The offline `audit_localization` checks supplied entries for missing text, duplicate keys and named/positional parameter and format mismatches; it does not inspect Studio, assess translation quality or prove layout correctness. All 35 skills now end their level-two guidance with a tailored `## Verification` section that states what its checks cannot establish; the pack-wide test enforces that shape, not live Roblox behavior. These are guidance, not runtime guarantees; real Studio, device, multi-client and DataStore checks still require the appropriate environment.
 
 **Landed in v6.1.0 (P5-SK1/SK2), 35 skills total.** Two skills close gaps the pack could not
 reach, and both are written against the code in this repository rather than against general
@@ -19,11 +19,13 @@ of quietly leaving stale prose:
   `/api/events`, `/api/audit?verify=1`). It states that the only crash signal available is
   bridge-side inference — `peer_crash_loop`, `job.crash_loop`, `bridge_jobs_crash_loop_total`
   after the reaper's ~30 s grace — because the process that would have logged a crash is the
-  one that died. It also records what `perf_audit` will *not* tell you: `triangleCount` and
-  `textureMemoryEstimateMB` are always `null`, `uniqueMeshCount` counts instances rather than
-  distinct meshes, and `mobileVerdict` is a threshold over a walk bounded by `depth: 20` and
-  `maxChildren: 500` of the **edit** DataModel, so a `low` verdict can be an artifact of the
-  child cap. Pairs with `roblox-performance-profiling`, which turns a measurement into a fix.
+  one that died. Its `perf_audit` section also records that `triangleCount` and
+  `textureMemoryEstimateMB` are always `null` and `uniqueMeshCount` counts instances rather
+  than distinct meshes. The audit now uses the plugin's `descendantSummary` for class totals
+  when consistent, marks the bounded hierarchy/property coverage, and reports
+  `mobileVerdict: "unmeasured"` if exact class totals are unavailable; the verdict remains a
+  structural risk heuristic, not runtime profiling. Pairs with `roblox-performance-profiling`,
+  which turns an observed measurement into a cautious fix.
 - `roblox-save-migration` (+ `references/migration-steps.md`,
   `references/datastoresafe-gaps.md`) — DataStore schema versioning, migration-step guarantees,
   and rollback, built on the kit's real engine in `systems/core/data`
@@ -60,20 +62,10 @@ asserted for all 35 skills.
 Useful next areas to investigate against the existing pack and user needs:
 
 1. **Onboarding and progression follow-up:** the `roblox-onboarding-progression` skill, milestone matrix and offline structural `audit_onboarding_plan` cover first-session objectives, player agency and verification. Validate the workflow with permitted real-player/device tests before claiming it improves outcomes.
-2. **Performance profiling follow-up:** the profiling skill now covers baselines and verification; investigate reproducible measurement tooling and device/network regression comparisons grounded in actual profiler capabilities.
+2. **Performance profiling follow-up:** `perf_audit` now uses consistent descendant-class totals and reports bounded tree/property coverage; it remains a structural risk estimate, not a runtime profiler. The profiling skill covers baselines and verification; next investigate reproducible sample capture and device/network regression comparisons grounded in actual profiler capabilities.
 3. **Localization follow-up:** richer format-aware checks, verified import/export adapters and locale/device testing. The current audit accepts supplied JSON entries, not native translation-table exports, and checks a documented subset of Roblox parameters; other formats and runtime behavior still need verification.
 4. **World streaming follow-up:** `roblox-world-streaming` and its test matrix cover instance lifecycle, server-validated traversal and test planning against Creator Docs. Validate with authorized real Studio clients and devices before claiming a fix.
-5. **`## Verification` coverage:** the section that states a skill's limits exists in only 14
-   of the 35 skills — 12 pre-existing plus the two added here — so 21 skills give an agent
-   instructions with no statement of what those instructions cannot prove. The requirement is
-   real (the roadmap's own closing rule is "new guidance should name verification limits rather
-   than imply a mock or screenshot proves behavior") but was only ever asserted for three named
-   skills, which is why the gap is this wide. Add the section to the remaining 21, starting with
-   the ones that name MCP tools and kit modules (`camera-and-cinematics`, `combat-and-hitboxes`,
-   `multiplayer-replication-and-netguard`, `npc-ai-and-pathfinding`), then widen
-   `TestV61NewSkills.test_the_new_skills_end_with_a_verification_section_that_states_limits`
-   from its current named list to the whole pack and let the count assertion (14) ratchet upward.
-6. **Discovery improvements:** semantic and multilingual discovery, skill metadata consistency and safe access to non-Markdown supporting files. Search ignores common English filler and weights distinctive terms; optional bounded reference-content search reports incomplete scans, but matching remains exact-word based, not semantic; `apply_skill` loads only `SKILL.md`, while `skill_references` lists and reads bounded Markdown under `references/`. Screenshots and other assets are not exposed.
+5. **Discovery improvements:** semantic and multilingual discovery, skill metadata consistency and safe access to non-Markdown supporting files. Search ignores common English filler and weights distinctive terms; optional bounded reference-content search reports incomplete scans, but matching remains exact-word based, not semantic; `apply_skill` loads only `SKILL.md`, while `skill_references` lists and reads bounded Markdown under `references/`. Screenshots and other assets are not exposed.
 
 Prioritize a small number of gaps; audit existing skills to avoid duplication. New guidance should name verification limits rather than imply a mock or screenshot proves behavior.
 

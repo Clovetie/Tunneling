@@ -47,6 +47,11 @@ Never ship fixed-offset UI without running **`audit_ui_layout`**:
 
 ## 3. Open-Source `.rbxmx` Model Import & Export
 - Import any community or generated `.rbxmx` XML file straight into Studio (`stripScripts=True` safely sanitizes untrusted community models!):
-  `import_rbxmx(filePath="path/to/model.rbxmx", parent="Workspace", stripScripts=False)`
+  `import_rbxmx(filePath="path/to/model.rbxmx", parent="Workspace", stripScripts=True)`
 - Export any live Studio hierarchy (`StarterGui.ShopGui` or `Workspace.Map`) to a standalone `.rbxmx` file:
   `export_rbxmx(path="StarterGui.ShopGui", outputFile="roblox-kit/models/my_shop.rbxmx")`
+
+## Verification
+
+- Run `audit_ui_layout` for Desktop, Tablet, and Mobile, then manually test safe areas, long text, touch targets, and gamepad focus in Studio. Round-trip a `.rbxmx` file in a disposable place, inspect the resulting hierarchy, and keep `stripScripts=True` for untrusted imports.
+- Layout rectangles do not prove rendered readability, translation quality, or physical-device input behavior; an XML parse/round-trip does not prove model safety or runtime correctness. Report the viewports and import path tested, and never disable script stripping for untrusted models.

@@ -165,7 +165,7 @@ Live when this brief was rendered — re-read before concluding anything:
 
 _ARENA = """\
 FIRST NINETY SECONDS (do these before touching the place)
-1. `diagnose_connection` — bridge reachable? auth mode? peers? tools count?
+1. `diagnose_connection` — bridge reachable? auth mode? peers? Registry-only by default; request `probeStudio=true` only for one explicit, read-only ping. It is not a feature-capability test.
 2. `operator_chat {"action":"poll"}` — collect unread human messages and pinned
    directives. Answer them (see OPERATOR LIVE CHAT) before starting new work.
 3. `get_studio_state` if a peer is connected; skip it honestly if not.
@@ -185,8 +185,10 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `execute_luau`, `batch_write`, `open_script_in_editor`, `ping_studio`.
 - Selection and camera: `manage_selection`, `manage_camera`,
   `configure_camera_rig`.
+- Studio plugin handoff: `manage_plugin_handoff` uses shared Studio Selection and
+  an opt-in, persistent tag/Attribute protocol; it cannot discover or launch other plugins.
 - Code quality: `luau_check` (peer-free, always before a write), `self_test`,
-  `probe`, `wait_for`.
+  `probe`, `wait_for`, `audit_datastore_safety` (bounded local call-site heuristics; not a persistence guarantee).
 - Build/edit: `build_tree`, `set_properties`, `mass_set_properties`,
   `clone_instance`, `reparent_or_rename`, `delete_instance`, `manage_attributes`,
   `manage_tags`, `insert_asset`.
@@ -194,8 +196,10 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `search_cloud_icons`, `install_kit_module`, `install_template`, `spawn_prefab`,
   `spawn_kit_mesh`, `install_dropin_system`, `kitbash_mesh_prop`.
 - Art/audio: `import_image`, `import_images_batch`, `generate_procedural_image`,
-  `import_audio`, `synthesize_sound_effect`, `generate_sfx_soundbank`,
-  `build_vfx_emitter`, `configure_atmosphere_fx`, `generate_ui_theme_pack`.
+  `audit_png_assets` (bounded local PNG structure/dimension checks), `import_audio`,
+  `audit_wav_quality` (bounded offline PCM signal metrics), `synthesize_sound_effect`,
+  `generate_sfx_soundbank`, `build_vfx_emitter`,
+  `configure_atmosphere_fx`, `generate_ui_theme_pack`.
 - UI: `import_ui_from_web`, `export_ui_to_web`, `audit_ui_layout`,
   `screenshot_gui`, `capture_viewport`.
 - 3D/QA: `render_offline`, `export_geometry`, `audit_3d_scene`, `perf_audit`,
@@ -209,7 +213,9 @@ WHERE EVERYTHING IS — capability map, one entry call each
 - Generators: `generate_dungeon_layout`, `build_gameplay_mechanic`,
   `build_combat_hitbox`, `build_cutscene_sequence`.
 - Audits: `audit_asset_references`, `audit_localization`, `audit_onboarding_plan`,
-  `audit_network_security`, `de_slop_audit`, `audit_kit_integrity`.
+  `audit_network_security`, `audit_luau_module_graph` (offline, source-redacted local require graph/cycles),
+  `audit_luau_api_compatibility` (curated legacy Roblox API migration scan),
+  `de_slop_audit`, `audit_kit_integrity`.
 - Playtest and plugin: `start_stop_play`, `run_playtest_scenario`,
   `simulate_input`, `manage_device_simulator`, `run_studio_tests`,
   `run_testez_suite`, `get_console_output`, `manage_plugin_and_playtest`.
