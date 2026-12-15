@@ -482,6 +482,37 @@ class TestInstanceActionValidation(unittest.TestCase):
             self.assertEqual(validate_action_arguments(name, args), "", (name, args))
 
 
+class TestInspectChildTruncation(unittest.TestCase):
+    def test_exact_child_cap_is_complete_and_overflow_is_bounded(self):
+        from mock_studio import MockWorld
+
+        world = MockWorld()
+        exact = world.execute({"type": "inspect", "payload": {
+            "path": "Workspace", "depth": 1, "maxChildren": 2,
+        }})
+        self.assertEqual(exact["childCount"], 2)
+        self.assertEqual(len(exact["children"]), 2)
+        self.assertNotIn("childrenTruncated", exact)
+
+        truncated = world.execute({"type": "inspect", "payload": {
+            "path": "Workspace", "depth": 1, "maxChildren": 1,
+        }})
+        self.assertEqual(truncated["childCount"], 2)
+        self.assertEqual(len(truncated["children"]), 1)
+        self.assertTrue(truncated["childrenTruncated"])
+
+        # Direct REST jobs cannot force unbounded recursion or child expansion.
+        bounded = world.execute({"type": "inspect", "payload": {
+            "path": "Workspace", "depth": 10000, "maxChildren": 10000,
+        }})
+        self.assertEqual(len(bounded["children"]), 2)
+        self.assertNotIn("childrenTruncated", bounded)
+        plugin = (HERE / "ArenaBridge.lua").read_text(encoding="utf-8")
+        self.assertIn("if #allChildren > childCap then", plugin)
+        self.assertIn("local childCap = math.floor(math.clamp(requestedChildCap, 1, 500))", plugin)
+        self.assertIn("local inspectDepth = math.floor(math.clamp(requestedDepth, 0, 10))", plugin)
+
+
 class TestCameraSafety(unittest.TestCase):
     def test_default_read_dispatches_explicit_get_through_inspector(self):
         from mcp_core import MCPDispatcher

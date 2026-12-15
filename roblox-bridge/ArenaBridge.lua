@@ -793,7 +793,11 @@ local function readAttributesMap(inst: Instance): { [string]: any }
 end
 
 local function describe(inst: Instance, depth: number, maxChildren: number?, includeStructured: boolean?, structuredDescendants: boolean?): any
-	local childCap = maxChildren or 100
+	local requestedChildCap = tonumber(maxChildren) or 100
+	if requestedChildCap ~= requestedChildCap then
+		requestedChildCap = 100
+	end
+	local childCap = math.floor(math.clamp(requestedChildCap, 1, 500))
 	local node: any = {
 		name = inst.Name,
 		className = inst.ClassName,
@@ -827,12 +831,12 @@ local function describe(inst: Instance, depth: number, maxChildren: number?, inc
 	node.childCount = #allChildren
 	if depth > 0 then
 		local kids = {}
-		for _, child in ipairs(allChildren) do
-			table.insert(kids, describe(child, depth - 1, childCap, structuredDescendants == true, structuredDescendants == true))
-			if #kids >= childCap then
-				node.childrenTruncated = true
-				break
-			end
+		local returnedCount = math.min(#allChildren, childCap)
+		for i = 1, returnedCount do
+			table.insert(kids, describe(allChildren[i], depth - 1, childCap, structuredDescendants == true, structuredDescendants == true))
+		end
+		if #allChildren > childCap then
+			node.childrenTruncated = true
 		end
 		if #kids > 0 then
 			node.children = kids
@@ -1714,12 +1718,17 @@ end
 
 handlers["inspect"] = function(p)
 	local inst = mustResolve(p.path or "game")
+	local requestedDepth = tonumber(p.depth) or 2
+	if requestedDepth ~= requestedDepth then
+		requestedDepth = 2
+	end
+	local inspectDepth = math.floor(math.clamp(requestedDepth, 0, 10))
 	local wantStructured = p.includeStructured ~= false and p.includeProperties ~= false
 	local wantStructuredDesc = (p.includeStructuredDescendants == true) or (p.includeStructuredDescendants ~= false and wantStructured)
 	local out = describe(
 		inst,
-		tonumber(p.depth) or 2,
-		tonumber(p.maxChildren) or 100,
+		inspectDepth,
+		p.maxChildren or 100,
 		wantStructured,
 		wantStructuredDesc
 	)
