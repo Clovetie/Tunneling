@@ -4482,6 +4482,25 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         self.assertEqual(pushed["action"], "push_task")
         self.assertIn("task-" + pushed["task"]["id"], [n["id"] for n in
                                                        self.call_tool("workflow_board", {"action": "board"})["nodes"]])
+        agent = self.call_tool("agent_bus", {
+            "action": "register", "name": "Facility MCP E2E Agent", "role": "containment",
+        })
+        adopted = self.call_tool("workflow_board", {
+            "action": "facility_adopt", "taskId": pushed["task"]["id"],
+            "risk": "HE", "workType": "insight", "form": "porcelain-choir", "day": 2,
+        })
+        self.assertIn("facility-abnormality", adopted["task"]["tags"])
+        breached = self.call_tool("workflow_board", {
+            "action": "facility_breach", "taskId": pushed["task"]["id"],
+            "reason": "MCP end-to-end containment alarm",
+        })
+        self.assertEqual(breached["task"]["status"], "blocked")
+        order = self.call_tool("workflow_board", {
+            "action": "facility_suppression_order", "taskId": pushed["task"]["id"],
+            "agentId": agent["id"], "reason": "Stabilize and document verified containment.", "day": 2,
+        })
+        self.assertIn("facility-suppression", order["task"]["tags"])
+        self.assertIn("facility-source:" + pushed["task"]["id"], order["task"]["tags"])
 
         scores = self.call_tool("workflow_board", {"action": "scorecard"})
         self.assertIn("agents", scores)

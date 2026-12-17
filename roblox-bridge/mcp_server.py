@@ -314,8 +314,12 @@ def main():
     try:
         serve_stdio(dispatcher)
     finally:
-        if httpd is not None:
-            httpd.shutdown()
+        try:
+            if httpd is not None:
+                httpd.shutdown()
+        finally:
+            from external_tools import close_default_hub
+            close_default_hub()
 
 
 if __name__ == "__main__":

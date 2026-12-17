@@ -2,8 +2,8 @@
 
 _Applies to bridge `7.0.0`. Model: `roblox-bridge/workflow_core.py`. UI:
 `roblox-bridge/static/workflow_canvas.js` (Control Center **Workflow**) and `roblox-bridge/static/facility.js` (**Facility**).
-Tests: `roblox-bridge/test_workflow_core.py` (45 tests), plus the canvas and Facility checks in
-`roblox-bridge/tools/dashboard_harness.js` (34 checks)._
+Tests: `roblox-bridge/test_workflow_core.py` (49 tests), plus the canvas and Facility checks in
+`roblox-bridge/tools/dashboard_harness.js` (38 checks)._
 
 The canvas answers one question — *what is every agent doing right now, and what
 should it be doing instead?* — and gives the operator two verbs to act on it:
@@ -62,6 +62,10 @@ work finished or resurrect it — only `review_task` changes a verdict.
 | `assign` | write | (re)assign; names resolve to ids |
 | `pull_result` | write | finished task → `{task, result, artifacts, pulledAt, pulledBy}` |
 | `review` | write | `decision: approved | changes_requested`, optional `note` |
+| `facility_adopt` | write | Classify an existing task as an abnormality with `risk`, `workType`, `form`, and manager `day`; does not alter its status, assignment, or lease. |
+| `facility_breach` | write | Record one incident for an already-adopted Facility abnormality, move it to critical/blocked, and release its active task/subtask leases for a deliberate handoff. Unfiled tasks and duplicate open breaches are rejected without mutation. |
+| `facility_suppression_order` | write | Create a critical, assigned AgentBus task for a registered online agent, linked to the breached source with containment subtasks and a pinned directive. |
+| `facility_seal` | write | Mark containment complete only after the linked suppression order is done and approved; the abnormality then waits in normal manager review. |
 
 Errors are typed: unknown task → `404`, bad input / wrong state → `400`
 (`KeyError` and `ValueError` from the bus are mapped, never leaked as 500s).
@@ -98,7 +102,21 @@ The Workflow tab of the Control Center (`g` then `w`). What is worth knowing:
 
 ---
 
-## 4. Security
+## 4. Facility management loop
+
+Facility uses the same `AgentBus` board, not a simulation-only task store:
+
+* **Create work** with the Facility composer. Every abnormality becomes a tagged `push_task` with a risk tier, work procedure, abstract chamber-motif profile, manager-day tag, default (or manager-authored) subtasks, and acceptance checks. A registered ordinary task can be adopted with `facility_adopt`; adoption only classifies it and does not disturb its active agent work.
+* **Set quota and day boundaries** in the Manager's Control Office. Approved abnormality files contribute fixed PE by risk (ZAYIN 4, TETH 8, HE 14, WAW 22, ALEPH 32). Only approvals inside the current local day count. Meeting quota does not end the day automatically. In the deployment window, quota changes set tomorrow's target without rewriting the closed day's record. If the task board exceeds its 500-item page, the UI warns that the visible PE total may be incomplete.
+* **End / begin days deliberately.** Day, quota, history, and the deployment phase are browser-local manager state, with recent quota closeouts visible in the day ledger and the last 30 records exportable as CSV. Browser tabs on the same origin synchronize manager changes through the `storage` event; simultaneous edits remain browser-storage last-write-wins, not a server transaction. Closing or starting a day never edits a bus task, releases a lease, or interrupts agent work. The loadout editor stores weapon/suit/gift planning notes per agent in the same browser; it does not equip a Roblox character or alter an agent runtime.
+* **Respond to a breach.** First register or adopt the task as a Facility abnormality; then the manager explicitly records a reason with `facility_breach`. The backend rejects unfiled tasks and duplicate open breaches before changing status, tags, or leases. A valid incident moves the source abnormality to critical/blocked and releases its active task/subtask leases so workers stop the original work and can be reassigned. The alarm links directly to that record.
+* **Assign suppression.** `facility_suppression_order` creates a separate critical bus task assigned to a registered online agent, linked to the source incident and accompanied by containment subtasks and a pinned operator directive. Suppression is not inferred from decorative movement or from the source task merely being blocked.
+* **Seal and review.** The manager can use `facility_seal` only after the linked suppression task is completed and approved. The original abnormality then goes to the normal manager review lane; only its final approval earns quota PE.
+* **Art provenance.** The Facility uses CSS-rendered abstract glyphs rather than bundled image files. Search results for official Project Moon sprites were not included because their reuse rights were not established; no third-party artwork is redistributed here.
+
+---
+
+## 5. Security
 
 * `GET /api/workflow` needs `read`; every write action needs `write`.
 * Under the read-only Inspector (`--read-only`) writes return `403`; `board`,
@@ -111,7 +129,7 @@ The Workflow tab of the Control Center (`g` then `w`). What is worth knowing:
 
 ---
 
-## 5. Limits
+## 6. Limits
 
 * The snapshot caps tasks (`limit`, default 200 on REST / 300 in the brief) and
   result previews (400 chars), so one huge result cannot bloat the poll.

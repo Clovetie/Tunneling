@@ -8,16 +8,17 @@ BRIDGE := roblox-bridge
 
 .DEFAULT_GOAL := help
 
-.PHONY: help test test-fast test-unit sandbox-test sandbox web-test prompt-test chat-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness secrets release-zip v7-plan chat-harness ci
+.PHONY: help test test-fast test-unit sandbox-test sandbox web-test external-tools-test prompt-test chat-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness browser-guard-test secrets release-zip v7-plan chat-harness ci
 
 help:	## print these targets
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
 
-test:	## full regression suite + sandbox/relay + web + entry-prompt tests, ~225 s (what CI runs)
+test:	## full regression suite plus sandbox/relay, web, curated browser/YouTube, and prompt tests (what CI runs)
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py
 	cd $(BRIDGE) && $(PYTHON) -B test_chat_servers.py
 	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
 	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
+	cd $(BRIDGE) && $(PYTHON) -B test_external_tools.py
 	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
 	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
 	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
@@ -29,6 +30,7 @@ test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_chat_servers.py
 	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
 	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
+	cd $(BRIDGE) && $(PYTHON) -B test_external_tools.py
 	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
 	cd $(BRIDGE) && $(PYTHON) -B test_meshgen.py
 	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
@@ -46,6 +48,9 @@ sandbox-test:	## virtual Studio launcher + GitHub relay tests only, ~6 s
 
 web-test:	## web tools only: policy, SSRF guards, redirects, downloads, ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
+
+external-tools-test:	## curated browser/YouTube wrappers and egress safety, ~1 s
+	cd $(BRIDGE) && $(PYTHON) -B test_external_tools.py
 
 prompt-test:	## the six entry briefs: rendering, live state, chat contract, ~0.2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_entry_prompts.py
@@ -85,6 +90,10 @@ kit:	## committed asset manifest matches the tree (writes nothing)
 harness:	## dashboard XSS/CSP contract (needs node)
 	node $(BRIDGE)/tools/dashboard_harness.js
 
+browser-guard-test:	## compile and exercise the curated Playwright network guard (needs node/npm)
+	npx --yes esbuild@0.25.11 $(BRIDGE)/browser_guard.ts --format=esm --outfile=/tmp/browser_guard_check.mjs
+	node $(BRIDGE)/test_browser_guard.cjs /tmp/browser_guard_check.mjs
+
 chat-harness:	## Agent Chat UI against a throwaway bridge (needs node, ~10 s)
 	bash $(BRIDGE)/tools/chat_smoke.sh
 
@@ -97,4 +106,4 @@ release-zip:	## build and SHA-256-verify the curated source distribution archive
 v7-plan:	## offline V7 release-gate preview (B1–B6 requirements + local B7 Luau 0.748 check)
 	$(PYTHON) -B jobs/live_acceptance.py --v7-plan
 
-ci: luau lint verify kit docs-check harness chat-harness secrets test	## every gate, in CI order
+ci: luau lint verify kit docs-check harness browser-guard-test chat-harness secrets test	## every gate, in CI order

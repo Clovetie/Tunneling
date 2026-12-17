@@ -50,6 +50,7 @@ import meshgen
 from entry_prompts import ENTRY_PROMPTS, NAMES as ENTRY_PROMPT_NAMES, render as render_entry_prompt
 
 import workflow_core
+import external_tools
 from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
     ConfirmGate,
     GateError,
@@ -3032,8 +3033,11 @@ TOOL_SPECS = [
             "puts work on the board (optionally assigned, optionally with a directive), `push_directive` sends an "
             "operator instruction to one agent or everyone, `claim` gives an unclaimed task to an agent, `assign` "
             "moves it, `pull_result` takes a finished task's result and artifacts off the board, and `review` "
-            "approves it or sends it back with changes requested. Read actions: board, scorecard. Everything "
-            "else needs a write-scoped token and is refused under the read-only Inspector."
+            "approves it or sends it back with changes requested. Facility actions classify a task as an "
+            "abnormality, record a single breach only for an adopted abnormality (releasing its active leases), "
+            "create a real assigned suppression order, and seal containment only after that order is completed "
+            "and approved. Read actions: board, "
+            "scorecard. Everything else needs a write-scoped token and is refused under the read-only Inspector."
         ),
         "inputSchema": {
             "type": "object",
@@ -3041,10 +3045,17 @@ TOOL_SPECS = [
                 "action": {
                     "type": "string",
                     "enum": ["board", "scorecard", "templates", "package_export", "package_import", "push_task", "push_directive", "pull_result",
-                             "claim", "complete_subtask", "assign", "review"],
+                             "claim", "complete_subtask", "assign", "review", "facility_adopt", "facility_breach",
+                             "facility_suppression_order", "facility_seal"],
                     "default": "board",
                 },
-                "taskId": {"type": "string", "description": "Target task for claim/complete_subtask/assign/pull_result/review."},
+                "taskId": {"type": "string", "description": "Target task for claim/complete_subtask/assign/pull_result/review or facility actions."},
+                "suppressionTaskId": {"type": "string", "description": "facility_seal: linked suppression order that has been completed and approved."},
+                "risk": {"type": "string", "enum": ["ZAYIN", "TETH", "HE", "WAW", "ALEPH"], "description": "facility_adopt: manager-selected risk tier."},
+                "workType": {"type": "string", "enum": ["instinct", "insight", "attachment", "repression"], "description": "facility_adopt: work procedure label."},
+                "form": {"type": "string", "enum": ["ink-gull", "porcelain-choir", "root-watcher"], "description": "facility_adopt: abstract chamber motif profile."},
+                "day": {"type": "integer", "minimum": 1, "maximum": 1000000, "description": "Facility management day for created/adopted work."},
+                "reason": {"type": "string", "maxLength": 1000, "description": "facility_breach: incident report for an adopted, unbreached Facility abnormality; facility_suppression_order: manager containment objective."},
                 "subtasks": {"type": "array", "maxItems": 50, "items": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "detail": {"type": "string"}}}]}, "description": "push_task: visible subtasks for collaborative participant leases."},
                 "subtaskId": {"type": "string", "description": "claim: optional target subtask; complete_subtask: required active subtask id."},
                 "result": {"type": "string", "description": "complete_subtask: outcome summary for the completed subtask."},
@@ -4191,6 +4202,11 @@ TOOL_SPECS = [
     },
 ]
 
+# External providers are aggregated through the bridge, but only the explicitly
+# curated, read-only wrappers are registered; upstream MCP catalogs are never
+# copied into this list.
+TOOL_SPECS.extend(external_tools.EXTERNAL_TOOL_SPECS)
+
 TOOL_MAP = {t["name"]: t for t in TOOL_SPECS}
 # Inspector exposes these mixed tools for their read-only actions only.
 INSPECTOR_MIXED_TOOLS = frozenset((
@@ -5208,6 +5224,9 @@ def wait_for_helper(client: BridgeClient, args: dict, peer_id: str = None) -> di
 #: target list runs the full sibling module.
 SELF_TEST_DELEGATE_SUITES = {
     "test_webtools.py": (("web_fetch", "web_search", "web_download"), ()),
+    "test_external_tools.py": (("browser_open", "browser_read", "browser_expand", "browser_screenshot",
+                                "youtube_search", "youtube_video_info", "youtube_get_transcript",
+                                "youtube_get_timed_transcript", "youtube_video_frame"), ()),
     "test_meshgen.py": (("generate_mesh",), ()),
     "test_imagemesh.py": (("image_to_mesh",), ()),
     "test_bridge_mcp.py": (("build_rig_animation", "virtual_studio", "publish_staged_place",
@@ -5364,6 +5383,9 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         import webtools  # noqa: PLC0415 - keeps the import off the Studio hot path
 
         return webtools.handle(name, args)
+
+    if name in external_tools.EXTERNAL_TOOL_NAMES:
+        return external_tools.execute_external_tool(name, args)
 
     if name == "diagnose_connection":
         return diagnose_connection_helper(

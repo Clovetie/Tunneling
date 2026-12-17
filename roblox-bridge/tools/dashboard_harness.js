@@ -110,6 +110,7 @@ function makeElement(tag) {
 }
 
 const listeners = {};
+const windowListeners = {};
 const document = {
   _els: new Map(),
   getElementById(id) {
@@ -136,8 +137,9 @@ const sandbox = {
   setInterval: () => 0,
   clearTimeout: () => {},
   clearInterval: () => {},
-  // v7.0.3: the chat pane handshake registers a `message` listener on the window.
-  addEventListener: () => {},
+  // Browser-level listeners are recorded so lifecycle and cross-tab wiring can be exercised.
+  addEventListener: (type, handler) => { (windowListeners[type] = windowListeners[type] || []).push(handler); },
+  windowListeners,
   removeEventListener: () => {},
   // Nothing in the harness may touch the network; a stub that throws makes an
   // accidental fetch a loud failure instead of a hang.
@@ -925,22 +927,41 @@ check('the workflow canvas is wired into the dashboard shell', () => {
   return 'tab, pane, script order, styles and showTab hook all present';
 });
 
-check('Facility is separate, bus-backed, accessible, and explicitly decorative', () => {
+check('Facility is separate, interactive, accessible, and backed by live AgentBus work', () => {
   const html = fs.readFileSync(path.join(STATIC, 'index.html'), 'utf8');
   const css = fs.readFileSync(path.join(STATIC, 'dashboard.css'), 'utf8');
   const src = stripComments(fs.readFileSync(path.join(STATIC, 'facility.js'), 'utf8'));
   assert(/data-args='\["facility"\]'/.test(html) && /id="tab-facility"/.test(html), 'Facility must be a separate tab/pane');
   assert(/Intent &amp; directives/.test(html) && /id="facility-directive"/.test(html), 'public intent/directive panel is absent');
   for (const dir of ['left','right','up','down']) assert(new RegExp('id="facility-pan-'+dir+'"').test(html) && new RegExp("facility-pan-'\\+dir").test(src), 'pan control missing or unwired: '+dir);
-  assert(/prefers-reduced-motion/.test(css) && /facility-paused/.test(css), 'reduced-motion/pause styling missing');
+  assert(/facility-day-number/.test(html) && /facility-quota-target/.test(html) && /facility-end-day/.test(html) && /facility-start-day/.test(html), 'manager day/quota controls are missing');
+  assert(/facility-loadout-agent/.test(html) && /facility-gear-save/.test(html) && /facility-gear-clear/.test(html), 'local deployment loadout editor is incomplete');
+  assert(/facility-history-list/.test(html) && /facility-history-count/.test(html) && /id="facility-history-export"/.test(html)
+    && /facility-day-history/.test(css), 'local day closeout ledger or CSV export is incomplete');
+  assert(/bind\('facility-history-export', 'click', exportDayHistory\)/.test(src)
+    && /window\.addEventListener\('storage', handleManagerStorage\)/.test(src)
+    && /state\.manager = readManagerState\(\)/.test(src), 'manager CSV or lazy cross-tab synchronization is not wired');
+  assert(/id="facility-alerts"[^>]*aria-live="polite"/.test(html) && /facility-new-risk/.test(html) && /facility-new-form/.test(html), 'polite containment alert or abnormality composer fields are missing');
+  assert(/prefers-reduced-motion/.test(css) && /facility-paused/.test(css) && /facility-manager-console/.test(css), 'reduced-motion, pause, or manager styling missing');
   assert(/toAgent:\(state\.selected\.item\.agentId\|\|state\.selected\.item\.id\)/.test(src), 'directive target is not the registered agent id');
-  assert(/decorative/i.test(src) && /simulated only/i.test(src), 'visual movement must be explicitly labeled simulated');
+  assert(/renderManagerConsole\(\);/.test(src) && /renderContainmentAlerts\(\);/.test(src), 'manager or containment views are disconnected from the render flow');
+  assert(/bind\('facility-end-day', 'click', endDay\)/.test(src) && /bind\('facility-start-day', 'click', startNextDay\)/.test(src), 'manager day transitions are not wired');
+  assert(src.includes("$('facility-composer') || $('facility-push-form')")
+    && src.includes("$('facility-compose-btn') || $('facility-push-toggle')"), 'Escape does not dismiss the active composer and reset its accessibility state');
+  for (const action of ['facility_adopt', 'facility_breach', 'facility_suppression_order', 'facility_seal']) {
+    assert(src.includes("action: '" + action + "'"), 'missing interactive workflow action ' + action);
+  }
+  assert(/decorative/i.test(src) && /simulated only/i.test(src), 'visual avatar movement must remain explicitly simulated');
   assert(!/\.innerHTML\s*=|insertAdjacentHTML|document\.write|eval\(/.test(src), 'Facility must not render untrusted text through HTML/eval sinks');
   assert(/aria-pressed/.test(src) && /textContent/.test(src), 'accessible pause state or safe text rendering missing');
   assert(/PUBLIC INTENT/.test(src) && /m\.meta\.kind==='public_intent'/.test(src), 'only explicitly authored public intent may receive that timeline label');
   assert(/toLocaleString\(\)/.test(src) && /dateTime/.test(src), 'timeline entries need human-readable and machine-readable timestamps');
   assert(/task\.resultPreview/.test(src), 'task details should show the actual board result preview');
-  return 'distinct tab; reduced-motion/pause controls; actual target id; explicit intent label; timestamped timeline; result preview; safe DOM text';
+  assert(/FACILITY_MOTIFS/.test(src) && /facility-art-glyph/.test(src) && /motif\.mark/.test(src)
+    && /facility-art-glyph\.motif-ink-gull/.test(css) && /facility-art-glyph\.motif-porcelain-choir/.test(css)
+    && /facility-art-glyph\.motif-root-watcher/.test(css), 'abstract CSS chamber motifs are incomplete');
+  assert(!/\/static\/images\/anomaly-[^'"\s]+\.png/.test(src), 'Facility must not depend on unreviewed artwork files');
+  return 'real task actions; manager day/quota/equipment loop; breach alarms; abstract local motifs; safe, accessible DOM';
 });
 
 check('workflow canvas surfaces truncation and requests bounded pages', () => {
@@ -1025,13 +1046,233 @@ check('workflow canvas minimap and bounded layout export/import work safely', ()
 const fac = ctx.Facility;
 
 check('Facility starts lazy and stops polling when deactivated via showTab', () => {
-  assert(fac && fac.VERSION === '6.5.0', 'window.Facility version missing');
+  assert(fac && fac.VERSION === '7.5.0', 'window.Facility version missing');
   assert(fac.state.active === false && fac.state.mounted === false, 'Facility polled or mounted before tab activation');
   fac.activate(false);
   assert(fac.state.mounted === false && fac.state.timer === null, 'activate(false) must leave Facility unmounted and stopped');
+  const persisted = fac.normalizeManagerState({
+    schema: 'arena-facility-manager/1', day: 7, phase: 'active', quota: 35,
+    startedAt: Date.now() / 1000, endedAt: null, history: [], loadouts: {},
+  }, Date.now() / 1000);
+  ctx.localStorage.setItem('arena_facility_manager_v1', JSON.stringify(persisted));
+  assert(fac.mount() && fac.state.manager.day === 7 && el('facility-day-number').textContent === '07',
+    'lazy mount did not re-read and render the latest browser-local manager state');
+  assert((ctx.windowListeners.storage || []).includes(fac.handleManagerStorage), 'cross-tab storage listener was not mounted');
+  ctx.localStorage.removeItem('arena_facility_manager_v1');
+  fac.state.manager = fac.normalizeManagerState(null, Date.now() / 1000);
   const dashSrc = fs.readFileSync(path.join(STATIC, 'dashboard.js'), 'utf8');
   assert(/Facility\.activate\(name === 'facility'\)/.test(dashSrc), 'showTab does not call Facility.activate');
-  return 'lazy mount; showTab wired to Facility.activate';
+  return 'lazy mount re-reads local state and attaches cross-tab sync; showTab wired to Facility.activate';
+});
+
+check('Facility manager closes and starts days without mutating active work or leases', () => {
+  const now = Date.now() / 1000;
+  const startedAt = now - 500;
+  const manager = fac.normalizeManagerState({
+    schema: 'arena-facility-manager/1', day: 4, phase: 'active', quota: 10,
+    startedAt, endedAt: null, history: [], loadouts: {},
+  }, now);
+  const tasks = [
+    { taskId: 'file-he', status: 'done', tags: ['facility-abnormality', 'facility-risk:HE'],
+      review: { state: 'approved', at: startedAt + 100 } },
+    { taskId: 'file-waw', status: 'done', tags: ['facility-abnormality', 'facility-risk:WAW'],
+      review: { state: 'changes_requested', at: startedAt + 110 } },
+    { taskId: 'old-file', status: 'done', tags: ['facility-abnormality', 'facility-risk:ALEPH'],
+      review: { state: 'approved', at: startedAt - 5 } },
+    { taskId: 'active-agent-work', status: 'in_progress', lane: 'active', assigneeId: 'agent-1',
+      lease: { owner: 'agent-1', expiresAt: now + 600, seconds: 900 },
+      subtasks: [{ id: 's-1', status: 'in_progress', assignee: 'agent-1', lease: { owner: 'agent-1' } }] },
+  ];
+  const before = JSON.stringify(tasks);
+  assert(fac.quotaProgress(tasks, manager, now).earned === 14, 'quota must count only approved, in-window abnormalities at risk PE values');
+  assert(fac.isFacilityAbnormality(tasks[0]) && !fac.isFacilityAbnormality(tasks[3]), 'abnormality tagging was not respected');
+  assert(fac.taskNeedsSuppression({ status: 'blocked', tags: ['facility-abnormality', 'facility-breach'] }), 'explicit breach must raise an alarm');
+  assert(!fac.taskNeedsSuppression({ status: 'blocked', tags: ['facility-abnormality'], blockedBy: ['task-upstream'] }), 'ordinary dependency blocks must not be mistaken for breaches');
+  assert(!fac.taskNeedsSuppression({ status: 'blocked', tags: ['facility-abnormality'] }), 'an adopted blocked task must receive an explicit manager breach declaration before suppression');
+
+  fac.state.manager = manager;
+  fac.state.tasks = tasks;
+  fac.state.agents = [{ agentId: 'agent-1', name: 'Lease Holder', online: true }];
+  assert(fac.endDay() === true, 'manager should be able to close the day');
+  assert(fac.state.manager.phase === 'intermission' && fac.state.manager.day === 4, 'end day did not enter the deployment window');
+  assert(el('facility-history-list').textContent.includes('DAY 04')
+    && el('facility-history-list').textContent.includes('14 / 10 PE earned')
+    && el('facility-history-list').textContent.includes('QUOTA MET'), 'day closeout was not added to the visible ledger');
+  assert(JSON.stringify(fac.state.tasks) === before, 'ending the day changed an AgentBus task or lease');
+  assert(ctx.localStorage.getItem('arena_facility_manager_v1') !== null, 'manager state was not persisted locally');
+  assert(fac.setQuotaTarget('57') && fac.state.manager.quota === 57, 'manager quota adjustment failed');
+  assert(fac.state.manager.endedQuota === 10 && el('facility-quota-target-label').textContent === '10'
+    && el('facility-quota-target').value === '57', 'intermission quota must target tomorrow without rewriting today’s closeout');
+  const restored = fac.normalizeManagerState(JSON.parse(ctx.localStorage.getItem('arena_facility_manager_v1')), now);
+  assert(restored.endedQuota === 10 && restored.quota === 57, 'intermission closeout and next-day quota did not survive reload normalization');
+  fac.state.pagination = { truncated: true };
+  fac.renderManagerConsole();
+  assert(el('facility-quota-note').textContent.includes('may be incomplete'), 'truncated task pages must warn about quota coverage');
+  fac.state.pagination = null;
+  assert(fac.startNextDay() && fac.state.manager.day === 5 && fac.state.manager.phase === 'active', 'next day did not start');
+  assert(fac.quotaProgress(tasks, fac.state.manager, Date.now() / 1000).earned === 0, 'previous-day PE leaked into the next day');
+  assert(JSON.stringify(fac.state.tasks) === before, 'starting the next day changed an AgentBus task or lease');
+  el('facility-loadout-agent').value = 'agent-1';
+  el('facility-gear-weapon').value = 'Quietus baton';
+  el('facility-gear-suit').value = 'Containment weave';
+  assert(fac.saveLoadout() && fac.state.manager.loadouts['agent-1'].weapon === 'Quietus baton', 'browser-local equipment issue failed');
+  assert(el('facility-rooms').textContent.includes('E.G.O. · Quietus baton / Containment weave'), 'issued loadout is not shown on the agent pod');
+  assert(JSON.stringify(fac.state.tasks) === before, 'equipping an agent changed a task or lease');
+  assert(fac.clearLoadout() && !fac.state.manager.loadouts['agent-1'], 'returning equipment to storage failed');
+
+  fac.state.manager = fac.normalizeManagerState(null, Date.now() / 1000);
+  fac.state.tasks = [];
+  fac.state.agents = [];
+  ctx.localStorage.removeItem('arena_facility_manager_v1');
+  return 'approved risk PE; manual day transition; local persistence; task status, worker and leases unchanged';
+});
+
+check('Facility manager state syncs across tabs and exports its quota ledger as CSV', () => {
+  const now = Date.now() / 1000;
+  const closedAt = 1700000000;
+  const remote = {
+    schema: 'arena-facility-manager/1', day: 9, phase: 'intermission', quota: 57,
+    endedQuota: 12, startedAt: closedAt - 1000, endedAt: closedAt + 100,
+    history: [
+      { day: 8, earned: 14, quota: 10, endedAt: closedAt },
+      { day: 9, earned: 6, quota: 12, endedAt: closedAt + 100 },
+    ],
+    loadouts: { 'agent-sync': { weapon: 'Lantern carbine', suit: 'Porcelain shell' } },
+  };
+  fac.state.manager = fac.normalizeManagerState(null, now);
+  fac.state.tasks = [];
+  fac.state.agents = [{ agentId: 'agent-sync', name: 'Cross-tab Agent', online: true }];
+  el('facility-loadout-agent').value = 'agent-sync';
+  fac.render();
+  assert(el('facility-history-export').disabled, 'CSV export should be disabled with no closeout history');
+  assert(!fac.handleManagerStorage({ key: 'unrelated-key', newValue: JSON.stringify(remote) }), 'unrelated storage events must be ignored');
+  assert(fac.handleManagerStorage({ key: 'arena_facility_manager_v1', newValue: JSON.stringify(remote) }), 'manager storage event was not applied');
+  assert(fac.state.manager.day === 9 && el('facility-day-number').textContent === '09'
+    && el('facility-quota-target-label').textContent === '12' && el('facility-quota-target').value === '57',
+    'cross-tab manager state did not update the visible deployment window');
+  assert(el('facility-gear-weapon').value === 'Lantern carbine'
+    && el('facility-gear-current').textContent.includes('Porcelain shell')
+    && el('facility-rooms').textContent.includes('E.G.O. · Lantern carbine / Porcelain shell'),
+    'cross-tab loadout changes did not reach the editor and agent pod');
+  assert(!el('facility-history-export').disabled && el('facility-history-list').textContent.includes('DAY 09'),
+    'cross-tab history did not enable export and update the visible ledger');
+
+  const csv = fac.buildDayHistoryCsv(remote.history);
+  const csvRows = csv.split('\r\n');
+  assert(csvRows[0] === '"day","earned_pe","quota_pe","shortfall_pe","quota_met","closed_at_utc"', 'CSV header or quoting is wrong');
+  assert(csvRows[1].includes('"8","14","10","0","yes","' + new Date(closedAt * 1000).toISOString() + '"'),
+    'quota-met closeout was not serialized correctly');
+  assert(csvRows[2].includes('"9","6","12","6","no","' + new Date((closedAt + 100) * 1000).toISOString() + '"'),
+    'shortfall closeout was not serialized correctly');
+
+  const URLClass = ctx.URL;
+  const priorCreate = URLClass.createObjectURL;
+  const priorBlob = ctx.Blob;
+  const priorCreateElement = ctx.document.createElement;
+  let capturedBlob = null;
+  let clickedLink = null;
+  ctx.Blob = function (parts, options) { this.parts = parts; this.type = options.type; };
+  URLClass.createObjectURL = blob => { capturedBlob = blob; return 'blob:facility-ledger-test'; };
+  ctx.document.createElement = tag => {
+    const node = priorCreateElement(tag);
+    if (tag === 'a') node.click = () => { clickedLink = node; };
+    return node;
+  };
+  try {
+    assert(fac.exportDayHistory(), 'CSV download action failed');
+    assert(capturedBlob && capturedBlob.type === 'text/csv;charset=utf-8'
+      && capturedBlob.parts[0] === csv, 'download did not use the tested CSV payload');
+    assert(clickedLink && clickedLink.href === 'blob:facility-ledger-test'
+      && /^facility-quota-ledger-\d{4}-\d{2}-\d{2}\.csv$/.test(clickedLink.download), 'download link was not configured');
+  } finally {
+    if (priorCreate === undefined) delete URLClass.createObjectURL;
+    else URLClass.createObjectURL = priorCreate;
+    if (priorBlob === undefined) delete ctx.Blob;
+    else ctx.Blob = priorBlob;
+    ctx.document.createElement = priorCreateElement;
+  }
+
+  assert(!fac.handleManagerStorage({ key: 'arena_facility_manager_v1', newValue: '{broken' })
+    && fac.state.manager.day === 9, 'malformed cross-tab data must not replace valid manager state');
+  assert(fac.handleManagerStorage({ key: null, newValue: null }) && fac.state.manager.day === 1
+    && el('facility-history-export').disabled, 'clearing browser storage did not reset the manager view');
+  ctx.localStorage.removeItem('arena_facility_manager_v1');
+  fac.state.tasks = [];
+  fac.state.agents = [];
+  return 'storage-event sync, malformed-update rejection, current-day CSV, and browser download verified';
+});
+
+check('Facility breach alarms guide the manager through assignment, approval and sealing gates', () => {
+  const source = {
+    id: 'task-incident-01', taskId: 'task-incident-01', title: 'Wavering Archive',
+    status: 'blocked', lane: 'blocked', priority: 'critical', tags: [
+      'facility-mode', 'facility-abnormality', 'facility-breach', 'facility-risk:WAW',
+      'facility-work:insight', 'facility-form:root-watcher', 'facility-day:2',
+    ], blockedBy: [], dependsOn: [], subtasks: [], acceptanceCriteria: [],
+  };
+  const agent = { id: 'agent-1', agentId: 'agent-1', name: 'Sparrow', role: 'suppressor',
+    status: 'online', online: true, busy: false, openTasks: 0, inboxUnread: 0 };
+  fac.state.manager = fac.normalizeManagerState(null, Date.now() / 1000);
+  fac.state.tasks = [source];
+  fac.state.agents = [agent];
+  fac.state.messages = [];
+  fac.state.activity = [];
+  fac.state.pagination = null;
+  fac.render();
+  assert(el('facility-alerts').hidden === false && el('facility-alerts').textContent.includes('Wavering Archive'),
+    'explicit breach was not surfaced as a containment alarm');
+  fac.selectTask(source, false);
+  let detail = el('facility-detail').textContent;
+  assert(detail.includes('BREACH / INSTABILITY') && detail.includes('Issue real suppression task')
+    && detail.includes('Select online suppression agent'), 'manager cannot issue a suppression order from the breach file');
+
+  const activeOrder = {
+    id: 'task-suppression-02', taskId: 'task-suppression-02', title: 'Suppress Wavering Archive',
+    status: 'todo', lane: 'queued', priority: 'critical',
+    tags: ['facility-mode', 'facility-suppression', 'facility-source:task-incident-01'],
+    blockedBy: [], dependsOn: [], subtasks: [], acceptanceCriteria: [],
+  };
+  fac.state.tasks.push(activeOrder);
+  fac.selectTask(source, false);
+  detail = el('facility-detail').textContent;
+  assert(detail.includes('Suppression order task-suppression-02') && detail.includes('Open suppression order'),
+    'open containment order is not linked from its source file');
+
+  activeOrder.status = 'done';
+  activeOrder.lane = 'done';
+  activeOrder.review = { state: 'approved', by: 'Overseer' };
+  fac.selectTask(source, false);
+  detail = el('facility-detail').textContent;
+  assert(detail.includes('Seal containment'), 'approved suppression order did not unlock manager sealing');
+
+  fac.state.tasks = [];
+  fac.state.agents = [];
+  fac.state.messages = [];
+  fac.state.activity = [];
+  fac.state.selected = null;
+  fac.render();
+  return 'alarm click-through, online-agent suppression assignment, open-order link and approved seal gate';
+});
+
+check('Facility composer emits risk-tagged AgentBus work with enforceable steps', () => {
+  const payload = fac.buildFacilityTaskPayload({
+    title: 'The Rain-Sworn Archive', risk: 'ALEPH', workType: 'repression',
+    form: 'root-watcher', day: 7, detail: 'Test the east archive chamber.',
+    agentId: 'agent-containment', directive: 'Stop if the signal fractures.',
+    pinDirective: true, actor: 'Overseer',
+  });
+  assert(payload.action === 'push_task' && payload.priority === 'critical', 'risk priority did not map to a critical bus task');
+  for (const tag of ['facility-mode', 'facility-abnormality', 'facility-risk:ALEPH', 'facility-work:repression',
+    'facility-form:root-watcher', 'facility-day:7']) assert(payload.tags.includes(tag), 'missing Facility tag ' + tag);
+  assert(payload.agentId === 'agent-containment' && payload.pinDirective === true, 'agent assignment or pinned directive was lost');
+  assert(payload.subtasks.length === 3 && payload.acceptanceCriteria.length === 3, 'default work cycle or acceptance checks are missing');
+  assert(payload.detail.includes('ALEPH risk') && payload.detail.includes('manager day 7'), 'agent brief omitted risk/day profile');
+  const custom = fac.buildFacilityTaskPayload({ title: 'A smaller file', subtasks: 'Step A\nStep B' });
+  assert(custom.subtasks.length === 2 && custom.subtasks[0] === 'Step A' && custom.subtasks[1] === 'Step B', 'custom work steps were not preserved');
+  let emptyRejected = false;
+  try { fac.buildFacilityTaskPayload({ title: '  ' }); } catch (_) { emptyRejected = true; }
+  assert(emptyRejected, 'empty abnormality designation was accepted');
+  return 'risk class, local chamber motif, manager day, assignment, directive, default/custom subtasks and review criteria';
 });
 
 check('Facility pure model handles sectors, reverse deps, subtask progress and delivery states', () => {

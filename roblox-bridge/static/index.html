@@ -1032,45 +1032,102 @@
       <div class="facility-head">
         <div>
           <h2>
-            Facility
+            Facility Management
             <span class="pill small info-pill" id="facility-state">idle</span>
-            <span class="pill small ro" title="Avatar motion is purely decorative and never proof of real work">Decorative &middot; non-evidence</span>
+            <span class="pill small ro" title="Unofficial fan-mode simulation; not affiliated with Project Moon">Unofficial fan-mode</span>
             <span class="pill small off" id="facility-truncated" hidden></span>
           </h2>
-          <p class="muted facility-lead">Live bus-backed schematic of registered agents and task chambers. Agent movement is simulated and is never evidence of real work. &ldquo;Intent &amp; directives&rdquo; shows only deliberately published updates and operator messages.</p>
+          <p class="muted facility-lead">A containment-management control room built on the live AgentBus: abnormalities are real agent tasks; a breach creates a tracked suppression order. Day controls and equipment notes never pause, release, or cancel ongoing work.</p>
         </div>
         <div class="facility-head-actions">
           <button id="facility-sweep" class="sm" type="button" title="Release leases held by offline/stale agents">Sweep stale</button>
-          <button id="facility-compose-btn" class="primary sm" type="button" aria-expanded="false">Push chamber</button>
+          <button id="facility-compose-btn" class="primary sm" type="button" aria-expanded="false">Register abnormality</button>
         </div>
       </div>
 
+      <section class="facility-manager-console" aria-label="Manager day and quota controls">
+        <div class="facility-console-top">
+          <div class="facility-console-brand">
+            <span class="facility-console-kicker">LOBOTOMY CORPORATION · UNOFFICIAL FAN-MODE</span>
+            <strong>MANAGER'S CONTROL OFFICE</strong>
+            <span>Live workboard · local day ledger · abstract chamber motifs</span>
+          </div>
+          <div class="facility-day-counter">
+            <span>MANAGEMENT DAY</span>
+            <strong id="facility-day-number">01</strong>
+            <span id="facility-day-phase" class="facility-phase">DAY ACTIVE</span>
+          </div>
+          <div class="facility-quota-console">
+            <div class="facility-quota-head">
+              <span>ENERGY QUOTA</span>
+              <strong><span id="facility-quota-earned">0</span><span class="facility-quota-slash"> / </span><span id="facility-quota-target-label">40</span> <small>PE</small></strong>
+            </div>
+            <progress id="facility-quota-progress" max="40" value="0" aria-label="Daily quota progress"></progress>
+            <div class="facility-quota-controls">
+              <label for="facility-quota-target" id="facility-quota-input-label">Set quota</label>
+              <input id="facility-quota-target" type="number" min="1" max="10000" value="40" inputmode="numeric">
+              <span class="facility-quota-hint" id="facility-quota-note">Approved work earns fixed PE by risk tier. Quota does not auto-end the day.</span>
+            </div>
+          </div>
+          <div class="facility-day-actions">
+            <button id="facility-end-day" class="danger sm" type="button">End Day</button>
+            <button id="facility-start-day" class="primary sm" type="button" hidden>Begin Day 2</button>
+            <span id="facility-day-status" role="status" aria-live="polite">Manager-controlled cycle</span>
+          </div>
+        </div>
+        <details class="facility-loadout" id="facility-loadout" open>
+          <summary><span>Deployment &amp; E.G.O. requisition</span><small>Equip agents between days; loadouts never interrupt assigned work.</small></summary>
+          <div class="facility-loadout-grid">
+            <label class="wf-field"><span>Agent</span><select id="facility-loadout-agent"><option value="">Select a registered agent</option></select></label>
+            <label class="wf-field"><span>Weapon</span><select id="facility-gear-weapon"><option value="">No weapon issued</option><option>Quietus baton</option><option>Lantern carbine</option><option>Glass-thread cutter</option><option>Rootbound maul</option></select></label>
+            <label class="wf-field"><span>Suit</span><select id="facility-gear-suit"><option value="">No suit issued</option><option>Containment weave</option><option>Charcoal ward</option><option>Porcelain shell</option><option>Mycelium mantle</option></select></label>
+            <label class="wf-field"><span>Gift</span><select id="facility-gear-gift"><option value="">No gift issued</option><option>Red thread charm</option><option>Silent bell pin</option><option>Seed of resolve</option><option>Night-shift badge</option></select></label>
+            <div class="facility-loadout-actions"><button id="facility-gear-save" class="sm primary" type="button">Issue loadout</button><button id="facility-gear-clear" class="sm" type="button">Return to storage</button></div>
+          </div>
+          <div class="facility-loadout-footer"><span id="facility-gear-current">Select an agent to inspect their loadout.</span><span class="muted small">Saved only in this browser; these planning notes do not equip Roblox or modify an agent runtime.</span></div>
+        </details>
+        <div class="facility-console-footnote">Ending a day only advances this local management cycle. Active tasks and leases continue; start the next day when you're ready.</div>
+        <details class="facility-day-history" id="facility-day-history">
+          <summary><span>Management day ledger</span><small id="facility-history-count">No closed days yet</small></summary>
+          <div class="facility-day-history-actions"><span class="muted small">Export recent closeouts for records or spreadsheet analysis.</span><button id="facility-history-export" class="sm" type="button" disabled>Download CSV</button></div>
+          <ol id="facility-history-list" aria-label="Recent daily quota results"></ol>
+        </details>
+      </section>
+
       <div class="facility-kpis" id="facility-kpis" aria-live="polite"></div>
+      <div class="facility-alerts" id="facility-alerts" role="region" aria-label="Containment alarms" aria-live="polite" hidden></div>
 
       <div class="facility-composer" id="facility-composer" hidden>
         <div class="wf-composer-head">
-          <h3>Push task chamber</h3>
-          <button id="facility-compose-close" class="sm" type="button" aria-label="Close chamber composer">Close</button>
+          <h3>Register abnormality work</h3>
+          <button id="facility-compose-close" class="sm" type="button" aria-label="Close abnormality composer">Close</button>
         </div>
-        <div class="facility-composer-grid">
-          <label class="wf-field"><span>Title</span>
-            <input id="facility-new-title" placeholder="e.g. Stabilize Containment Sector B" autocomplete="off">
+        <div class="facility-composer-grid facility-compose-abnormality-grid">
+          <label class="wf-field"><span>Abnormality designation</span>
+            <input id="facility-new-title" placeholder="e.g. The Unfiled Bell" autocomplete="off">
           </label>
-          <label class="wf-field"><span>Template</span>
+          <label class="wf-field"><span>Work procedure</span>
             <select id="facility-new-template">
-              <option value="">Custom</option>
-              <option value="implementation">Implementation</option>
-              <option value="audit">Audit</option>
-              <option value="review">Review</option>
-              <option value="playtest">Playtest</option>
+              <option value="instinct">Instinct</option>
+              <option value="insight" selected>Insight</option>
+              <option value="attachment">Attachment</option>
+              <option value="repression">Repression</option>
             </select>
           </label>
-          <label class="wf-field"><span>Priority</span>
-            <select id="facility-new-priority">
-              <option value="normal">normal</option>
-              <option value="high">high</option>
-              <option value="critical">critical</option>
-              <option value="low">low</option>
+          <label class="wf-field"><span>Risk class</span>
+            <select id="facility-new-risk">
+              <option value="ZAYIN">ZAYIN · 4 PE</option>
+              <option value="TETH">TETH · 8 PE</option>
+              <option value="HE">HE · 14 PE</option>
+              <option value="WAW">WAW · 22 PE</option>
+              <option value="ALEPH">ALEPH · 32 PE</option>
+            </select>
+          </label>
+          <label class="wf-field"><span>Chamber motif</span>
+            <select id="facility-new-form">
+              <option value="ink-gull">Ink Gull</option>
+              <option value="porcelain-choir">Porcelain Choir</option>
+              <option value="root-watcher">Root Watcher</option>
             </select>
           </label>
           <label class="wf-field"><span>Assign agent</span>
@@ -1081,16 +1138,16 @@
           <label class="wf-field"><span>Detail</span>
             <textarea id="facility-new-detail" rows="2" placeholder="Scope, acceptance checks, paths to inspect"></textarea>
           </label>
-          <label class="wf-field"><span>Subtasks (optional, one per line for multi-agent leases)</span>
-            <textarea id="facility-new-subtasks" rows="2" placeholder="Audit server peer&#10;Verify HUD bounds&#10;Record console output"></textarea>
+          <label class="wf-field"><span>Work steps (optional; defaults are created)</span>
+            <textarea id="facility-new-subtasks" rows="2" placeholder="Inspect containment readings&#10;Perform assigned work procedure&#10;Record result and residual risk"></textarea>
           </label>
         </div>
         <div class="wf-row">
           <label class="wf-field"><span>Initial directive (optional)</span>
-            <input id="facility-new-directive" placeholder="Optional instruction sent with this chamber">
+            <input id="facility-new-directive" placeholder="Work order sent with the abnormality">
           </label>
           <label class="wf-check"><input id="facility-new-pin" type="checkbox"> Pin directive</label>
-          <button id="facility-compose-submit" class="primary sm" type="button">Create chamber</button>
+          <button id="facility-compose-submit" class="primary sm" type="button">Create work order</button>
         </div>
       </div>
 
