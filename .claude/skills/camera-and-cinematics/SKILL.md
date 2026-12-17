@@ -23,3 +23,8 @@ A great Roblox camera feels weightless during exploration and visceral during co
 - **`install_kit_module`**: Install `CameraShaker` and `CutsceneDirector`.
 
 See `references/camera-rigs-and-springs.md` for implementation patterns.
+
+## Verification
+
+- Run `luau_check` on changed scripts, then test in a connected client Play session: every camera mode, close-wall collision, character movement/respawn, cutscene completion or cancellation, and restoration of the default camera. Inspect the client output for errors.
+- Use `capture_viewport` or a screenshot to review framing, not motion. A still or static check cannot prove smoothness, frame-rate independence, collision behavior, or controls on every rig/device; list the modes and inputs that were not exercised.

@@ -15,6 +15,25 @@ This repository bundles curated public-domain (CC0 1.0), MIT, ISC, and Apache-2.
 - **Repository**: <https://github.com/luau-lang/luau>
 - **License**: MIT. Windows x64 release installer pins official release `0.744` and verifies SHA-256 `fde3e22c557aac6afe20a34e8050b7d8c290fa42638c04274a307ed5d0ef0db8` before installing. See `roblox-bridge/tools/install_luau_windows.ps1`. The bundled Linux x86-64 `luau-compile`/`luau-analyze` were rebuilt on 2026-12-01 from the official `0.744` tag source (<https://github.com/luau-lang/luau/tree/0.744>, commit `32c28089305f488f901aaf1dbf3fd1cb65fa3d11`) with GCC 12.2 (`-DCMAKE_BUILD_TYPE=Release`, tests off), because the prebuilt `luau-ubuntu.zip` release asset redirects to a host outside the sandbox egress allowlist; building the tagged source yields the same compiler/analyzer.
 
+## Optional runtime browser and YouTube MCP sidecars (not vendored)
+
+These packages are fetched lazily by `roblox-bridge/external_tools.py`; their
+source is not copied into this repository:
+
+- **Playwright MCP** — Microsoft `@playwright/mcp@0.0.87` from npm,
+  **Apache-2.0**. The bridge exposes only its curated read/navigation/screenshot
+  wrappers, never the upstream catalog. The matching Chromium build is a separate
+  runtime download/install.
+- **YouTube transcript MCP** — `jkawamoto/mcp-youtube-transcript`, pinned to
+  commit `9c74eeb135d958ee4ee7d660af61a63d188b9e09`, **MIT**. `uvx` resolves this
+  source and its dependencies at runtime; transcript/metadata calls do not
+  download video or audio.
+
+Both run as child processes behind the bridge's temporary environment and egress
+proxy. Updating either pin requires re-reviewing the exposed tool implementation
+and network/credential policy; runtime package installation is not verified by
+the repository's asset-license manifest.
+
 ## 1. Kenney Game UI, Icons, Input Prompts, Particles & Audio (`roblox-kit/assets/`)
 
 - **Author**: Kenney (<https://www.kenney.nl>)

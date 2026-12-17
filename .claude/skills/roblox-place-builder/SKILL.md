@@ -25,3 +25,8 @@ Use this skill whenever constructing 3D environments, maps, obbies, lobbies, sho
    - Build ONE clean archetype (`LampPost`, `FenceSegment`, `Step`, `Crate`) via `build_tree`, then duplicate rows/columns in 1 call via `clone_instance(path=..., count=N, offset=[dx, dy, dz], newName="Lamp_{i}")`.
 5. **Apply world textures cleanly**:
    - Import custom or procedural textures (`grid_dark_1m`, `hazard_stripes`, `scifi_panel_tile`, `brushed_metal_noise`, or AI-generated seamless PNGs) with `import_image` and tile them using a `Texture` instance (`StudsPerTileU`, `StudsPerTileV`).
+
+## Verification
+
+- After surveying and building, inspect the named `Workspace` models, run `audit_3d_scene`, and capture perspective plus top-down views. In Play with an R15 character, walk every intended route and test doorways, jumps, spawn clearance, collisions, and interaction access; inspect for unexpected movement/errors.
+- Stud dimensions and screenshots cannot prove traversal, collision, or readability from player height. Report the place area and routes tested, and check representative devices when the layout is meant to ship on them.

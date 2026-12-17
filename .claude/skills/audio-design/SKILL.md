@@ -48,5 +48,10 @@ Game audio is a mixing graph plus a music system. Route every sound through a fe
 
 Related: `game-feel` (the sound layer of every feedback bundle), `roblox-lessons`.
 
+## Verification
+
+- In an attached Studio client, trigger the representative music and gameplay states. Check bus routing, slider/mute behavior, ducking and recovery, transitions, one-shot cleanup, and client output for load failures.
+- Listen on headphones and a phone speaker at quiet and busy moments. A sound playing in one Studio session does not prove it is permitted or audible to players in the target published experience; verify asset access for the intended creator/experience and report which IDs, devices, and states were actually checked.
+
 ---
 Adapted from awesome-gamedev-agent-skills (Apache-2.0). Modified; see `SOURCE.md`.

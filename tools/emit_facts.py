@@ -83,12 +83,10 @@ FALLBACK = r"(?<![\d.])v?(\d+\.\d+\.\d+)(?![\d.])"
 # wrapped across lines (a blockquote note, a table cell) still matches. Each entry
 # is (fact key, pattern with exactly one capture group).
 COUNT_CLAIMS = (
-    ("tools", r"\*\*(\d+) Roblox Studio Tools"),
     ("tools", r"\*\*(\d+) MCP tools\*\*"),
-    ("resources", r"Roblox Studio Tools, (\d+) Resources"),
     ("resources", r"MCP tools\*\*, (\d+) resources"),
+    ("prompts", r"resources, (\d+) prompts"),
     ("resourceTemplates", r"resources, (\d+) resource\s+templates"),
-    ("prompts", r"Resources, (\d+) Prompts\*\*"),
     ("prompts", r"templates, (\d+) prompts"),
     ("skills", r"(\d+) bundled skills"),
     ("modules", r"\*\*(\d+) Luau `ModuleScript`s\*\*"),
@@ -110,6 +108,7 @@ COUNT_CLAIMS = (
     ("assets", r"\*\*([\d,]+) licensed assets\*\*"),
     ("assets", r"([\d,]+) licensed kit assets"),
     ("tests", r"\((\d+) tests,"),
+    ("tests", r"(\d+) bridge tests"),
     ("tests", r"# (\d+) tests"),
 )
 

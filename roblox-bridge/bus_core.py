@@ -1177,8 +1177,15 @@ class AgentBus:
             if not sender:
                 raise ValueError("sender is required")
         target = to if to not in ("", None) else None
+        # `chat_snapshot` exposes the single open/broadcast mailbox thread with
+        # the canonical id `board`. Accept that id when posting back into the
+        # thread; treating it as an agent name made the UI's Broadcasts composer
+        # fail with "Unknown agent: 'board'". All public aliases intentionally
+        # share the same mailbox thread in the legacy agent bus.
+        if isinstance(target, str) and target.strip().lower() in ("board", "all", "*", "broadcast"):
+            target = None
         with self.lock:
-            if target and target not in ("all", "*", "broadcast"):
+            if target:
                 name_match = next(
                     (a["id"] for a in self.agents.values() if a["name"].lower() == str(target).lower()), None)
                 if target not in self.agents and not name_match:
@@ -1629,6 +1636,102 @@ class AgentBus:
             task["updated"] = _now()
             task.setdefault("history", []).append({"ts": _now(), "actor": actor, "action": "updated", "changes": sorted(changes)})
             self._emit_unlocked("task.updated", {"taskId": task_id, "actor": actor, "changes": sorted(changes)})
+            self._save()
+            return dict(task)
+
+    def raise_facility_breach(self, task_id: str, actor: str = "operator", reason: str = "") -> dict:
+        """Escalate a facility task and release every active lease for containment work."""
+        reason = _clean(reason, 1000).strip()
+        if not reason:
+            raise ValueError("a brief breach reason is required")
+        with self.lock:
+            task = self.tasks.get(task_id)
+            if not task:
+                raise KeyError(f"Unknown task id: {task_id!r}")
+            if task.get("status") in ("done", "cancelled"):
+                raise ValueError("finished work cannot be declared as a live breach")
+            existing_tags = list(dict.fromkeys(
+                str(tag)[:40] for tag in (task.get("tags") or []) if str(tag).strip()))
+            existing_tag_set = set(existing_tags)
+            if not {"facility-mode", "facility-abnormality"}.issubset(existing_tag_set):
+                raise ValueError("task must be registered as a Facility abnormality before declaring a breach")
+            if "facility-breach" in existing_tag_set:
+                raise ValueError("task already has an open facility breach")
+            required_tags = ("facility-mode", "facility-abnormality", "facility-breach")
+            tags = [tag for tag in existing_tags if tag not in required_tags][:17]
+            tags.extend(required_tags)
+            # Release the primary worker and every collaborative subtask lease.
+            # A breach is a handoff boundary; agents must claim the explicit
+            # suppression order instead of continuing under a stale assignment.
+            subtasks = task.get("subtasks") or []
+            for participant in (task.get("participants") or {}).values():
+                subtask_id = participant.get("activeSubtaskId") if isinstance(participant, dict) else None
+                subtask = next((row for row in subtasks if row.get("id") == subtask_id), None)
+                if subtask and subtask.get("status") == "in_progress":
+                    subtask.update({"status": "todo", "assignee": None, "lease": None, "updated": _now()})
+            for subtask in subtasks:
+                if subtask.get("status") == "in_progress":
+                    subtask.update({"status": "todo", "assignee": None, "lease": None, "updated": _now()})
+            now = _now()
+            task.update({
+                "status": "blocked", "priority": "critical", "assignee": None,
+                "assignees": [], "participants": {}, "lease": None,
+                "tags": tags, "updated": now,
+            })
+            task["detail"] = _clean((task.get("detail") or "").rstrip()
+                                     + "\n\nBreach report: " + reason, 8000)
+            task.setdefault("history", []).append({
+                "ts": now, "actor": _clean(actor or "operator", 120),
+                "action": "facility_breach", "reason": reason,
+            })
+            self._emit_unlocked("task.facility_breach", {
+                "taskId": task_id, "title": task.get("title"),
+                "actor": _clean(actor or "operator", 120),
+            })
+            self._save()
+            return dict(task)
+
+    def seal_facility_breach(self, task_id: str, suppression_task_id: str,
+                             actor: str = "operator", note: str = "") -> dict:
+        """Seal a breach only after its linked suppression task is agent-approved."""
+        with self.lock:
+            task = self.tasks.get(task_id)
+            if not task:
+                raise KeyError(f"Unknown task id: {task_id!r}")
+            suppression = self.tasks.get(suppression_task_id)
+            if not suppression:
+                raise KeyError(f"Unknown suppression task id: {suppression_task_id!r}")
+            tags = set(str(tag) for tag in (task.get("tags") or []))
+            suppression_tags = set(str(tag) for tag in (suppression.get("tags") or []))
+            if "facility-breach" not in tags:
+                raise ValueError("task has no open facility breach")
+            if ("facility-suppression" not in suppression_tags
+                    or f"facility-source:{task_id}" not in suppression_tags):
+                raise ValueError("suppression task is not linked to this abnormality")
+            if suppression.get("status") != "done" or (suppression.get("review") or {}).get("state") != "approved":
+                raise ValueError("the linked suppression order must be completed and approved before sealing")
+            now = _now()
+            clean_tags = list(dict.fromkeys(
+                str(tag)[:40] for tag in (task.get("tags") or [])
+                if str(tag) not in ("facility-breach", "facility-contained")))
+            clean_tags = clean_tags[:19] + ["facility-contained"]
+            report = _clean(note, 1000).strip()
+            task.update({
+                "status": "done", "assignee": None, "assignees": [],
+                "participants": {}, "lease": None, "tags": clean_tags,
+                "result": _clean("Containment sealed via " + suppression_task_id
+                                  + (": " + report if report else ""), 4000),
+                "completedAt": now, "updated": now, "review": None,
+            })
+            task.setdefault("history", []).append({
+                "ts": now, "actor": _clean(actor or "operator", 120),
+                "action": "facility_sealed", "suppressionTaskId": suppression_task_id,
+                "note": report,
+            })
+            self._emit_unlocked("task.facility_sealed", {
+                "taskId": task_id, "suppressionTaskId": suppression_task_id,
+                "actor": _clean(actor or "operator", 120),
+            })
             self._save()
             return dict(task)
 

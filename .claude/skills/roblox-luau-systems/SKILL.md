@@ -34,3 +34,8 @@ Instead of rewriting boilerplate every session, call `install_kit_module(module=
 2. **Bust cached `ModuleScript`s**: Luau caches `require(module)` once per DataModel lifetime. Pass `replaceInstance: true` on `write_script` / `multi_edit`, or test isolated changes via `require_fresh`.
 3. **Never write mixed array+dict tables for JSON**: `HttpService:JSONEncode` silently drops string keys if array indices also exist in the same table.
 4. **Never trust client arguments**: Validate every parameter in `OnServerEvent` / `OnServerInvoke` with `typeof(...)` and `NetGuard.isFiniteNumber(...)`.
+
+## Verification
+
+- Run `luau_check` on changed files and `tools/check_globals.sh` for the kit, then test the actual server/client paths in Studio. For changed ModuleScripts, use `replaceInstance=true` or `require_fresh` to avoid a stale `require` cache; inspect both DataModels' output and exercise remote validation where relevant.
+- Static compilation/global checks cannot prove Roblox engine behavior, replication, or parity with Studio's configured type solver. Report the analyzer/toolchain used and any runtime path not exercised.

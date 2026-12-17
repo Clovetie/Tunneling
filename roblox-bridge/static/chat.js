@@ -59,9 +59,20 @@
     activeServerId: null,
     activeChannelId: null,
     activeDmId: null,          // when set, the main pane shows a mailbox thread
-    lastError: null,           // most recent failed request, for the auth gate
+    lastError: null,           // most recent failed request, shown without blocking the app
+    lastErrorKey: '',
+    lastErrorToastAt: 0,
+    refreshSeq: 0,             // stale, slower snapshots must not switch the active view back
+    navigationSeq: 0,          // late mutations must not steal a newer user-selected conversation
+    pollTimer: null,
+    eventsStarted: false,
+    eventSource: null,
+    eventRetryTimer: null,
+    eventRetryAt: 0,
+    eventRetryDelay: 15000,
     embedded: false,           // true inside the dashboard's chat pane
     lastRead: {},
+    drafts: {},                // keep unsent text with its channel/DM when switching views
     replyTo: null,
     sendAs: read(SEND_AS_KEY) || 'operator',
     searchQuery: '',
@@ -109,8 +120,13 @@
 
   /* --------------------------------------------------------------- data */
 
+  function emptySnapshot() {
+    return { servers: [], agents: [], channels: [], dms: [], activeServer: null,
+             activeChannel: null, activeDm: null, messages: [], cursor: 0 };
+  }
+
   function refresh() {
-    state.lastError = null;
+    var requestId = ++state.refreshSeq;
     var query = new URLSearchParams();
     query.set('limit', '200');
     if (state.activeDmId) {
@@ -120,61 +136,131 @@
       if (state.activeChannelId) query.set('channelId', state.activeChannelId);
     }
     return api('/api/chat-servers?' + query.toString())
-      .then(function (data) { applySnapshot(data); return true; })
+      .then(function (data) {
+        // A slow poll for the old channel must never overwrite the view the user
+        // selected while it was in flight.
+        if (requestId !== state.refreshSeq) return false;
+        state.lastError = null;
+        state.lastErrorKey = '';
+        state.lastErrorToastAt = 0;
+        applySnapshot(data);
+        return true;
+      })
       .catch(function (err) {
+        if (requestId !== state.refreshSeq) return false;
         state.lastError = err;
-        if (err.origin) {
-          toast('This bridge refused the page origin. Restart it with --preview.', true);
+        var key = String(err.status || '') + ':' + String(err.message || 'chat refresh failed');
+        var now = Date.now();
+        if (key !== state.lastErrorKey || now - state.lastErrorToastAt > 15000) {
+          if (err.origin) {
+            toast('This bridge refused the page origin. Restart it with --preview.', true);
+          } else {
+            toast((err.message || 'chat refresh failed') +
+                  (err.auth ? ' — the bridge wants a credential this page does not have.' : ''), true);
+          }
+          state.lastErrorKey = key;
+          state.lastErrorToastAt = now;
+        }
+        // Even an auth/network failure leaves a useful, interactive shell. The
+        // connection banner stays visible and polling continues until recovery.
+        if (!state.snapshot) {
+          state.snapshot = emptySnapshot();
+          state.activeServerId = null;
+          state.activeChannelId = null;
+          state.activeDmId = null;
+          state.messages = [];
+          renderAll();
         } else {
-          toast((err.message || 'chat refresh failed') +
-                (err.auth ? ' — the bridge wants a credential this page does not have.' : ''), true);
+          renderConnectionStatus();
         }
         return false;
       });
   }
 
   function applySnapshot(data) {
+    var previousConversation = conversationKey();
+    data = data && typeof data === 'object' ? data : emptySnapshot();
+    data.servers = Array.isArray(data.servers) ? data.servers : [];
+    data.agents = Array.isArray(data.agents) ? data.agents : [];
+    data.dms = Array.isArray(data.dms) ? data.dms : [];
+    data.messages = Array.isArray(data.messages) ? data.messages : [];
     state.snapshot = data;
-    if (data.activeServer) state.activeServerId = data.activeServer.id;
+    state.activeServerId = data.activeServer ? data.activeServer.id : null;
     if (data.activeDm) {
       state.activeDmId = data.activeDm.id;
     } else {
       state.activeDmId = null;
-      if (data.activeChannel) state.activeChannelId = data.activeChannel.id;
+      state.activeChannelId = data.activeChannel ? data.activeChannel.id : null;
     }
-    if (Array.isArray(data.messages)) state.messages = data.messages;
+    state.messages = data.messages;
     if (!state.activeDmId && state.activeChannelId && data.cursor) {
       state.lastRead[state.activeChannelId] = Math.max(state.lastRead[state.activeChannelId] || 0, data.cursor || 0);
       saveLastRead();
     }
+    if (previousConversation !== conversationKey()) loadComposerDraft();
     renderAll();
   }
 
+  function renderConnectionStatus() {
+    var box = $('connection-status');
+    if (!box) return;
+    box.textContent = '';
+    if (!state.lastError) {
+      box.hidden = true;
+      return;
+    }
+    var message = state.lastError.origin
+      ? 'The bridge refused this page origin. Restart it with --preview.'
+      : (state.lastError.message || 'The chat service could not be reached.') +
+        (state.lastError.auth ? ' Check the bridge credential.' : '');
+    box.hidden = false;
+    box.appendChild(el('span', 'connection-copy', 'Connection issue: ' + message + ' Retrying automatically.'));
+    var retry = el('button', 'connection-retry', 'Retry now');
+    retry.type = 'button';
+    retry.setAttribute('data-act', 'retry-chat');
+    box.appendChild(retry);
+  }
+
+  function noteNavigation() { state.navigationSeq += 1; }
+
   function selectServer(serverId) {
-    var server = (state.snapshot.servers || []).filter(function (s) { return s.id === serverId; })[0];
+    var server = (state.snapshot && state.snapshot.servers || []).filter(function (s) { return s.id === serverId; })[0];
     if (!server) return;
+    noteNavigation();
+    saveComposerDraft();
     state.activeServerId = serverId;
     state.activeDmId = null;
     state.activeChannelId = (server.channels || [])[0] ? server.channels[0].id : null;
     state.messages = [];
     state.replyTo = null;
     markChannelRead();
+    loadComposerDraft();
+    renderAll();
     refresh();
   }
 
   function selectChannel(channelId) {
+    noteNavigation();
+    saveComposerDraft();
     state.activeDmId = null;
     state.activeChannelId = channelId;
     state.messages = [];
     state.replyTo = null;
     markChannelRead();
+    loadComposerDraft();
+    renderAll();
     refresh();
   }
 
   function selectDm(dmId) {
+    if (dmId === 'all' || dmId === '*' || dmId === 'broadcast') dmId = 'board';
+    noteNavigation();
+    saveComposerDraft();
     state.activeDmId = dmId;
     state.messages = [];
     state.replyTo = null;
+    loadComposerDraft();
+    renderAll();
     refresh().then(function (ok) {
       var dm = findDm(dmId);
       if (!ok || !dm || !currentAgentId()) return;
@@ -197,8 +283,27 @@
     saveLastRead();
   }
 
+  function conversationKey() {
+    if (state.activeDmId) return 'dm:' + state.activeDmId;
+    return state.activeChannelId ? 'channel:' + state.activeChannelId : '';
+  }
+
+  function saveComposerDraft() {
+    var key = conversationKey();
+    var input = $('composer-input');
+    if (key && input) state.drafts[key] = input.value || '';
+  }
+
+  function loadComposerDraft() {
+    var input = $('composer-input');
+    var key = conversationKey();
+    if (!input) return;
+    input.value = key ? (state.drafts[key] || '') : '';
+    autoGrow();
+  }
+
   function findServer(id) {
-    return (state.snapshot.servers || []).filter(function (s) { return s.id === id; })[0] || null;
+    return (state.snapshot && state.snapshot.servers || []).filter(function (s) { return s.id === id; })[0] || null;
   }
   function findChannel(id) {
     var all = [];
@@ -225,6 +330,7 @@
     renderUserPanel();
     renderSendAs();
     updateUnread();
+    renderConnectionStatus();
   }
 
   function renderRail() {
@@ -270,15 +376,18 @@
   }
 
   function renderSidebar() {
-    var server = state.snapshot.activeServer || state.snapshot.servers[0] || null;
+    var server = findServer(state.activeServerId) || state.snapshot.activeServer || (state.snapshot.servers || [])[0] || null;
     var head = $('server-head');
     head.textContent = '';
     if (!server) {
       head.appendChild(el('h2', null, 'No servers'));
       $('channel-groups').textContent = '';
       $('join-leave-btn').style.display = 'none';
+      $('new-channel-btn').style.display = 'none';
+      renderDms();
       return;
     }
+    $('new-channel-btn').style.display = '';
     head.appendChild(el('h2', null, (server.icon ? server.icon + ' ' : '') + server.name));
     var settings = el('button', 'icon-btn', '⚙');
     settings.type = 'button';
@@ -303,7 +412,7 @@
         btn.type = 'button';
         btn.setAttribute('data-act', 'select-channel');
         btn.setAttribute('data-id', channel.id);
-        if (channel.id === state.activeChannelId) btn.classList.add('is-active');
+        if (!state.activeDmId && channel.id === state.activeChannelId) btn.classList.add('is-active');
         if (channelUnread(channel)) btn.classList.add('is-unread');
         btn.appendChild(el('span', 'hash', '#'));
         btn.appendChild(el('span', 'channel-name', channel.name));
@@ -322,9 +431,9 @@
   }
 
   /* Direct messages are the agent-bus mailbox rendered like Discord DMs:
-     one row per agent thread, "All agents" for broadcasts, "Board" for the
-     untargeted post() feed. They live outside servers, so they persist while
-     you switch servers. */
+     one row per agent thread plus the canonical "Broadcasts" board. The board,
+     `all`, `*`, and `broadcast` aliases share one mailbox thread. These live
+     outside servers, so they persist while you switch servers. */
   function renderDms() {
     var box = $('dm-groups');
     box.textContent = '';
@@ -347,11 +456,11 @@
 
   function renderHeader() {
     var dm = state.activeDmId ? findDm(state.activeDmId) : null;
-    if (dm) {
-      $('chat-channel-name').textContent = dm.name;
-      $('chat-channel-topic').textContent = dm.topic || 'Direct messages';
-      $('composer-input').placeholder = 'Message ' + dm.name;
-      $('channel-hash').textContent = dm.icon || '💬';
+    if (state.activeDmId) {
+      $('chat-channel-name').textContent = dm ? dm.name : 'Direct messages';
+      $('chat-channel-topic').textContent = dm ? (dm.topic || 'Direct messages') : 'Loading direct message…';
+      $('composer-input').placeholder = 'Message ' + (dm ? dm.name : 'direct message');
+      $('channel-hash').textContent = (dm && dm.icon) || '💬';
     } else {
       var channel = findChannel(state.activeChannelId);
       $('chat-channel-name').textContent = channel ? channel.name : 'no-channel';
@@ -365,14 +474,16 @@
   function renderMessages() {
     var list = $('message-list');
     list.textContent = '';
-    var dm = state.activeDmId ? findDm(state.activeDmId) : null;
-    if (!dm && !state.activeChannelId) {
+    var isDm = !!state.activeDmId;
+    var dm = isDm ? findDm(state.activeDmId) : null;
+    if (!isDm && !state.activeChannelId) {
       list.appendChild(emptyState('💬', 'Pick a channel', 'Choose a server and a channel to watch the agents talk.'));
       return;
     }
     if (!state.messages.length) {
-      if (dm) {
-        list.appendChild(emptyState(dm.icon || '💬', dm.name, dm.topic || 'No messages yet.'));
+      if (isDm) {
+        list.appendChild(emptyState((dm && dm.icon) || '💬', (dm && dm.name) || 'Direct message',
+          (dm && dm.topic) || (dm ? 'No messages yet.' : 'Waiting for the bridge to load this conversation.')));
       } else {
         list.appendChild(emptyState('#', 'Welcome to #' + (findChannel(state.activeChannelId) || {}).name,
           'No messages yet. Say hello — agents and the operator share this channel.'));
@@ -635,9 +746,11 @@
     var input = $('composer-input');
     var text = (input.value || '').trim();
     if (!text) return;
-    var dm = state.activeDmId ? findDm(state.activeDmId) : null;
-    if (!dm && !state.activeChannelId) return;
-    var body = dm
+    var isDm = !!state.activeDmId;
+    if (!isDm && !state.activeChannelId) return;
+    var sentView = conversationKey();
+    var sentReplyTo = !isDm && state.replyTo ? state.replyTo : null;
+    var body = isDm
       ? { action: 'dm_post', dmId: state.activeDmId, text: text }
       : { action: 'channel_post', channelId: state.activeChannelId, text: text };
     if (state.sendAs === 'operator') {
@@ -647,13 +760,29 @@
       body.role = 'agent';
       body.agentId = state.sendAs;
     }
-    if (state.replyTo && !dm) body.replyTo = state.replyTo;
+    if (sentReplyTo) body.replyTo = sentReplyTo;
     input.value = '';
+    state.drafts[sentView] = '';
     autoGrow();
     cancelReply();
     apiPost('/api/chat-servers', body)
       .then(function () { return refresh(); })
-      .catch(function (err) { toast(err.message || 'could not send', true); });
+      .catch(function (err) {
+        // A rejected/offline post should not silently eat the operator's text.
+        // Preserve anything typed after send and keep the failed text with the
+        // conversation it belonged to, even if the user switched views meanwhile.
+        var newerDraft = state.drafts[sentView] || '';
+        var restored = newerDraft ? text + '\n' + newerDraft : text;
+        state.drafts[sentView] = restored;
+        if (conversationKey() === sentView) {
+          input.value = restored;
+          autoGrow();
+          // A send failure should preserve the reply target along with the text;
+          // do not overwrite a newer reply selection made while the request ran.
+          if (sentReplyTo && !state.replyTo) startReply(sentReplyTo);
+        }
+        toast(err.message || 'could not send', true);
+      });
   }
 
   function pinMessage(id, pinned) {
@@ -739,7 +868,7 @@
   }
 
   function openDmModal() {
-    var shell = modalShell('New direct message', 'Pick an agent — or use the board / broadcast thread.');
+    var shell = modalShell('New direct message', 'Pick an agent or post to the shared Broadcasts thread.');
     var select = el('select');
     select.id = 'md-agent';
     (state.snapshot.agents || []).forEach(function (agent) {
@@ -747,11 +876,12 @@
       option.value = agent.id;
       select.appendChild(option);
     });
-    [['board', '📣 Board (public feed)'], ['all', '📢 All agents (broadcast)']].forEach(function (row) {
-      var option = el('option', null, row[1]);
-      option.value = row[0];
-      select.appendChild(option);
-    });
+    // `board` is the canonical thread id from chat_snapshot. Untargeted and
+    // `all` mailbox posts share it, so do not offer two labels that open one
+    // thread under different, non-existent ids.
+    var broadcast = el('option', null, '📣 Broadcasts (all agents)');
+    broadcast.value = 'board';
+    select.appendChild(broadcast);
     var field = el('div', 'modal-field');
     field.appendChild(el('label', null, 'Thread'));
     field.appendChild(select);
@@ -767,7 +897,15 @@
   function submitDm() {
     var target = $('md-agent').value;
     var text = ($('md-text').value || '').trim();
-    var finish = function () { closeModal(); selectDm(target); };
+    var navigationSeq = state.navigationSeq;
+    var submittedModal = $('modal').firstChild;
+    var finish = function () {
+      // Do not let a slow create/post response close a newer dialog or steal a
+      // conversation the user selected while the request was in flight.
+      if ($('modal').firstChild !== submittedModal) return;
+      closeModal();
+      if (state.navigationSeq === navigationSeq) selectDm(target);
+    };
     if (!text) { finish(); return; }
     var body = { action: 'dm_post', dmId: target, text: text };
     if (state.sendAs === 'operator') body.role = 'operator';
@@ -799,7 +937,7 @@
     };
     if (currentAgentId()) body.agentId = currentAgentId();
     apiPost('/api/chat-servers', body)
-      .then(function (server) { closeModal(); state.activeServerId = server.id; refresh(); toast('Server created: ' + server.name); })
+      .then(function (server) { closeModal(); noteNavigation(); state.activeServerId = server.id; refresh(); toast('Server created: ' + server.name); })
       .catch(function (err) { toast(err.message, true); });
   }
 
@@ -815,7 +953,7 @@
     };
     if (currentAgentId()) body.agentId = currentAgentId();
     apiPost('/api/chat-servers', body)
-      .then(function (channel) { closeModal(); state.activeChannelId = channel.id; refresh(); toast('Channel created: #' + channel.name); })
+      .then(function (channel) { closeModal(); noteNavigation(); state.activeChannelId = channel.id; refresh(); toast('Channel created: #' + channel.name); })
       .catch(function (err) { toast(err.message, true); });
   }
 
@@ -847,7 +985,7 @@
     if (!server) return;
     if (!window.confirm('Delete server "' + server.name + '" and all its messages?')) return;
     apiPost('/api/chat-servers', { action: 'server_delete', serverId: server.id })
-      .then(function () { closeModal(); state.activeServerId = null; state.activeChannelId = null; refresh(); })
+      .then(function () { closeModal(); noteNavigation(); state.activeServerId = null; state.activeChannelId = null; refresh(); })
       .catch(function (err) { toast(err.message, true); });
   }
 
@@ -856,7 +994,7 @@
     if (!channel) return;
     if (!window.confirm('Delete #' + channel.name + ' and its messages?')) return;
     apiPost('/api/chat-servers', { action: 'channel_delete', channelId: channel.id })
-      .then(function () { closeModal(); state.activeChannelId = null; refresh(); })
+      .then(function () { closeModal(); noteNavigation(); state.activeChannelId = null; refresh(); })
       .catch(function (err) { toast(err.message, true); });
   }
 
@@ -934,11 +1072,17 @@
   }
 
   function gotoMessage(serverId, channelId) {
+    noteNavigation();
     closeModal();
+    saveComposerDraft();
+    state.activeDmId = null;
     state.activeServerId = serverId;
     state.activeChannelId = channelId;
     state.messages = [];
+    state.replyTo = null;
     markChannelRead();
+    loadComposerDraft();
+    renderAll();
     refresh();
   }
 
@@ -971,17 +1115,48 @@
 
   /* ---------------------------------------------------------------- live */
 
+  function scheduleEventRetry() {
+    if (state.eventRetryTimer !== null) return;
+    var delay = Math.max(15000, state.eventRetryDelay || 15000);
+    state.eventRetryAt = Date.now() + delay;
+    state.eventRetryDelay = Math.min(60000, delay * 2);
+    state.eventRetryTimer = setTimeout(function () {
+      state.eventRetryTimer = null;
+      state.eventRetryAt = 0;
+      startEvents();
+    }, delay);
+  }
+
   function startEvents() {
-    if (state.eventsStarted) return;
+    if (state.eventsStarted || state.eventRetryTimer !== null || Date.now() < state.eventRetryAt) return;
     state.eventsStarted = true;
     api('/api/sse-ticket').then(function (boot) {
-      openEventSource(boot && boot.ticket ? boot.ticket : '');
-    }).catch(function () { openEventSource(''); });
+      if (!boot || typeof boot.ticket !== 'string' || !boot.ticket) {
+        throw new Error('The bridge did not issue an SSE ticket.');
+      }
+      openEventSource(boot.ticket);
+    }).catch(function () {
+      // EventSource cannot send Authorization. Never fall back to /api/events
+      // without the single-use ticket; polling is already active and remains the
+      // safe fallback while a bounded reconnect backoff retries ticket creation.
+      state.eventsStarted = false;
+      scheduleEventRetry();
+    });
+  }
+
+  function startPolling() {
+    if (state.pollTimer !== null) return;
+    state.pollTimer = setInterval(function () {
+      refresh().then(function (ok) { if (ok) startEvents(); });
+    }, POLL_MS);
   }
 
   function openEventSource(ticket) {
-    var source = new EventSource('/api/events' + (ticket ? '?ticket=' + encodeURIComponent(ticket) : ''));
+    var source = new EventSource('/api/events?ticket=' + encodeURIComponent(ticket));
     state.eventSource = source;
+    source.onopen = function () {
+      if (state.eventSource === source) state.eventRetryDelay = 15000;
+    };
     source.onmessage = function (ev) {
       var event;
       try { event = JSON.parse(ev.data); } catch (_) { return; }
@@ -992,15 +1167,18 @@
       }
     };
     source.onerror = function () {
+      if (state.eventSource !== source) return;
       source.close();
+      state.eventSource = null;
       state.eventsStarted = false;
-      setTimeout(function () { startEvents(); }, 15000);
+      scheduleEventRetry();
     };
   }
 
   /* ---------------------------------------------------------------- init */
 
   var ACT = {
+    'retry-chat': function () { refresh().then(function (ok) { if (ok) startEvents(); }); },
     'select-server': function (node) { selectServer(node.getAttribute('data-id')); },
     'select-channel': function (node) { selectChannel(node.getAttribute('data-id')); },
     'select-dm': function (node) { selectDm(node.getAttribute('data-id')); },
@@ -1052,7 +1230,10 @@
       ev.preventDefault();
       sendCurrent();
     });
-    $('composer-input').addEventListener('input', autoGrow);
+    $('composer-input').addEventListener('input', function () {
+      autoGrow();
+      saveComposerDraft();
+    });
     $('composer-input').addEventListener('keydown', function (ev) {
       if (ev.key === 'Enter' && !ev.shiftKey) {
         ev.preventDefault();
@@ -1144,11 +1325,12 @@
 
   function afterToken() {
     // `refresh()` reports its own failures; nothing here can block the page.
+    // Polling starts even on failure, so a temporary auth/network problem cannot
+    // leave a blank shell that never recovers without a manual reload.
     $('app').classList.remove('is-loading');
     refresh().then(function (ok) {
-      if (!ok) return;
-      startEvents();
-      setInterval(function () { refresh(); }, POLL_MS);
+      if (ok) startEvents();
+      startPolling();
     });
   }
 

@@ -50,6 +50,7 @@ import meshgen
 from entry_prompts import ENTRY_PROMPTS, NAMES as ENTRY_PROMPT_NAMES, render as render_entry_prompt
 
 import workflow_core
+import external_tools
 from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
     ConfirmGate,
     GateError,
@@ -235,7 +236,8 @@ CONFIRM_GATED_TOOLS = (
     "insert_asset", "import_image", "import_images_batch", "import_audio",
     "import_rbxmx", "import_place_rbxlx", "install_dropin_system", "install_template",
     "install_kit_module", "spawn_prefab", "drift_and_sync", "manage_snapshots",
-    "open_cloud_action", "start_stop_play", "run_studio_tests", "simulate_input",
+    "open_cloud_action", "publish_staged_place", "build_rig_animation",
+    "start_stop_play", "run_studio_tests", "simulate_input",
     "undo_redo",
     # v6.1.0 (P5-M1): installs a scratch container of specs into the place, so it writes.
     "run_testez_suite",
@@ -284,6 +286,7 @@ JOB_KIND_TOOL = {
     "ping": "ping_studio",
     "playtest": "start_stop_play",
     "playtest_caps": "playtest_capabilities",
+    "plugin_handoff": "manage_plugin_handoff",
     "plugin_info": "manage_plugin_and_playtest",
     "read_script": "script_read",
     "read_scripts": "read_scripts_batch",
@@ -1414,6 +1417,51 @@ PEER_PROP = {
 }
 
 
+_PERFORMANCE_SAMPLE_RUN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "schema": {"type": "string", "const": "arena-runtime-samples/1"},
+        "capture": {
+            "type": "object",
+            "properties": {
+                "scenarioId": {"type": "string", "minLength": 1, "maxLength": 128},
+                "target": {"type": "string", "enum": ["client", "server"]},
+                "environment": {"type": "string", "minLength": 1, "maxLength": 128},
+                "deviceProfile": {"type": "string", "minLength": 1, "maxLength": 128},
+                "runtimeVersion": {"type": "string", "minLength": 1, "maxLength": 128},
+                "playerCount": {"type": "integer", "minimum": 1, "maximum": 100},
+                "graphicsQuality": {"type": "string", "minLength": 1, "maxLength": 128},
+                "networkProfile": {"type": "string", "minLength": 1, "maxLength": 128},
+                "profiler": {"type": "string", "minLength": 1, "maxLength": 128},
+                "profilerVersion": {"type": "string", "minLength": 1, "maxLength": 128},
+                "sampleIntervalSeconds": {"type": "number", "minimum": 0.01, "maximum": 3600},
+                "warmupSeconds": {"type": "number", "minimum": 0, "maximum": 600},
+                "durationSeconds": {"type": "number", "minimum": 1, "maximum": 3600},
+                "placeRevision": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
+            "required": ["scenarioId", "target", "environment", "deviceProfile", "runtimeVersion", "playerCount", "graphicsQuality", "networkProfile", "profiler", "profilerVersion", "sampleIntervalSeconds", "warmupSeconds", "durationSeconds", "placeRevision"],
+            "additionalProperties": False,
+        },
+        "metrics": {
+            "type": "object", "minProperties": 1, "maxProperties": 50,
+            "additionalProperties": {
+                "type": "object",
+                "properties": {
+                    "unit": {"type": "string", "minLength": 1, "maxLength": 24},
+                    "direction": {"type": "string", "enum": ["lower_is_better", "higher_is_better"]},
+                    "samples": {"type": "array", "minItems": 5, "maxItems": 500,
+                                "items": {"type": "number", "minimum": 0, "maximum": 1000000000000}},
+                },
+                "required": ["unit", "direction", "samples"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["schema", "capture", "metrics"],
+    "additionalProperties": False,
+}
+
+
 TOOL_SPECS = [
     # --- Group A: Session, Peers & Studio State ---
     {
@@ -1427,8 +1475,21 @@ TOOL_SPECS = [
     },
     {
         "name": "diagnose_connection",
-        "description": "Read-only bridge health and authenticated peer registry diagnostics; no Studio jobs are sent. Reports reachability, read access, online peer counts and reported plugin versions without exposing credentials. Registry presence is not a runtime capability probe.",
-        "inputSchema": {"type": "object", "properties": {}},
+        "description": (
+            "Read-only bridge and peer diagnostics. Registry-only by default: no Studio job is sent and no installed plugin is read. "
+            "Optional `probeStudio=true` sends one bounded, non-mutating ping to a selected peer; `inspectInstalledPlugin=true` "
+            "checks only the locally discovered ArenaBridge.lua version when the host platform supports it. Neither option returns "
+            "credentials, local paths, place names, or source code. Registry presence alone is not a runtime capability probe."
+        ),
+        "inputSchema": {"type": "object", "properties": {
+            "probeStudio": {"type": "boolean", "default": False,
+                            "description": "Explicitly send one read-only Studio ping. Off by default; the job does not edit place content."},
+            "inspectInstalledPlugin": {"type": "boolean", "default": False,
+                                       "description": "Explicitly check the version of ArenaBridge.lua in the current OS plugin folder; source and credentials are never returned."},
+            "probeTimeoutSeconds": {"type": "number", "minimum": 1, "maximum": 30, "default": 8},
+            "dm": DM_PROP,
+            "peerId": PEER_PROP,
+        }},
         "annotations": _ann("Diagnose Bridge Connection", read_only=True, idempotent=True),
     },
     {
@@ -1959,6 +2020,36 @@ TOOL_SPECS = [
         "annotations": _ann("Manage Studio Selection", read_only=False, destructive=False, idempotent=True),
     },
     {
+        "name": "manage_plugin_handoff",
+        "description": (
+            "Interoperate with other Studio plugins through shared public DataModel surfaces. `capabilities` reports "
+            "what is supported; `publish` tags selected/explicit Instances and stores a bounded JSON handoff in "
+            "namespaced Attributes, also selecting them for plugins that consume Studio Selection; `inspect` reads "
+            "published handoffs; `clear` removes only this protocol's tag/Attributes. This does NOT discover, launch, "
+            "or call another plugin's private APIs. Publishing changes the place and its handoff metadata is saved."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["capabilities", "publish", "inspect", "clear"],
+                    "default": "capabilities",
+                },
+                "paths": {
+                    "type": "array", "maxItems": 200, "items": {"type": "string"},
+                    "description": "Target Instances. For publish, omit to use current Studio selection. For clear, must match handoffId or identify tagged targets.",
+                },
+                "handoffId": {"type": "string", "maxLength": 96, "description": "Optional stable ID for publish; required for broad inspect/clear filtering when paths are omitted."},
+                "label": {"type": "string", "maxLength": 120, "description": "Optional human-readable handoff label."},
+                "metadata": {"type": "object", "description": "Optional JSON object, up to 16 KiB when encoded. Do not include secrets."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Publish/Inspect Shared Studio Plugin Handoffs", read_only=False, destructive=False, idempotent=False),
+    },
+    {
         "name": "manage_camera",
         "description": "Inspect or control Workspace.CurrentCamera: 'get' CFrame/FOV, 'focus' auto-framing a target Model/BasePart in the viewport, or 'set' explicit position/lookAt/fov.",
         "inputSchema": {
@@ -2016,7 +2107,7 @@ TOOL_SPECS = [
     },
     {
         "name": "insert_asset",
-        "description": "Insert a Roblox asset by numeric assetId into parent. Scans all inserted descendants for embedded scripts and strips them automatically by default (stripScripts=true) to guard against malicious free-model scripts.",
+        "description": "Insert a Roblox asset by numeric assetId into parent. Scans inserted descendants and strips Script/LocalScript/ModuleScript containers by default (stripScripts=true). This is only a script-removal safeguard: it does not verify the creator, provenance, licence/permission, dependencies, or non-script content. Review external assets in a non-live staging hierarchy before reuse; an asset ID is not a safety or rights check.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2024,12 +2115,12 @@ TOOL_SPECS = [
                 "parent": {"type": "string", "default": "Workspace"},
                 "name": {"type": "string"},
                 "position": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
-                "stripScripts": {"type": "boolean", "default": True, "description": "Strip embedded Script/LocalScript/ModuleScript instances from inserted asset for safety."},
+                "stripScripts": {"type": "boolean", "default": True, "description": "Remove embedded Script/LocalScript/ModuleScript descendants only. This does not verify rights or sanitize non-script content; keep enabled for untrusted assets."},
                 "peerId": PEER_PROP,
             },
             "required": ["assetId"],
         },
-        "annotations": _ann("Insert Roblox Asset Safely", read_only=False, destructive=False, idempotent=False),
+        "annotations": _ann("Insert Roblox Asset (Strip Scripts by Default)", read_only=False, destructive=False, idempotent=False),
     },
 
     # --- Group H: Local Luau Toolchain, Drift Audit, Package Sync & Snapshots ---
@@ -2249,17 +2340,21 @@ TOOL_SPECS = [
     },
     {
         "name": "audit_localization",
-        "description": "Offline, read-only audit of caller-supplied translation entries for duplicate keys, missing locale text and mismatched named/positional parameters, format differences and unrecognized brace syntax. Does not inspect Studio or validate translation quality, complete formatting syntax or layout.",
+        "description": "Offline, read-only audit of supplied translation entries or a bounded Roblox Cloud Localization Table CSV export. Checks duplicate non-empty keys and supplied Source+Context pairs, missing selected locale text, named/positional parameter mismatches, format differences, explicitly mixed numeric/string specifiers and unrecognized brace syntax. CSV input is never uploaded or changed; no Studio or cloud table is queried. Does not validate translation quality, complete formatting syntax or layout.",
         "inputSchema": {"type": "object", "properties": {
-            "entries": {"type": "array", "minItems": 1, "maxItems": 200, "items": {"type": "object", "properties": {
-                "key": {"type": "string"}, "source": {"type": "string"},
+            "entries": {"type": "array", "minItems": 1, "maxItems": 200, "description": "Existing entry format; provide exactly one of entries, csvText or csvPath.", "items": {"type": "object", "properties": {
+                "key": {"type": "string"}, "source": {"type": "string"}, "context": {"type": "string"},
                 "translations": {"type": "object", "additionalProperties": {"type": "string"}}
             }, "required": ["key", "source", "translations"]}},
-            "locales": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "string"}, "description": "Exact locale keys to check (no fallback inferred)."},
+            "csvText": {"type": "string", "maxLength": 2097152, "description": "UTF-8 Roblox localization CSV text, at most 2 MiB; provide exactly one of entries, csvText or csvPath."},
+            "csvPath": {"type": "string", "maxLength": 4096, "description": "Path to a .csv under the repository, system temp directory, or BRIDGE_IMPORT_ROOTS; only a bounded UTF-8 file is read."},
+            "locales": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "string"}, "description": "Exact locale keys/CSV column names to check (no fallback inferred)."},
             "cursor": {"type": "integer", "minimum": 0, "default": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}
-        }, "required": ["entries", "locales"]},
-        "annotations": _ann("Audit Supplied Localization Entries", read_only=True, idempotent=True),
+        }, "required": ["locales"], "oneOf": [
+            {"required": ["entries"]}, {"required": ["csvText"]}, {"required": ["csvPath"]},
+        ]},
+        "annotations": _ann("Audit Supplied Localization Entries or CSV", read_only=True, idempotent=True),
     },
     {
         "name": "audit_onboarding_plan",
@@ -2362,7 +2457,7 @@ TOOL_SPECS = [
     },
     {
         "name": "search_assets",
-        "description": "Offline search across the pinned licensed asset registry. Filters by free-text name/path, asset type, category, source, SPDX licence, and provenance; returns relative paths, hashes, source revisions, local Studio URIs where applicable, and honest thumbnail-kind labels.",
+        "description": "Offline search across the pinned asset registry. Filters by name/path, asset type, category, source, SPDX licence, and provenance; returns local paths/URIs, hashes, source revisions, and pinned local license-evidence status. That evidence describes the upstream source only; it does not establish rights to a separate Roblox cloud asset ID.",
         "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "default": ""}, "assetType": {"type": "string", "enum": ["any", "image", "sky", "model", "audio"], "default": "any"}, "category": {"type": "string"}, "sourceId": {"type": "string"}, "license": {"type": "string"}, "provenance": {"type": "string", "enum": ["any", "content-hash-match", "pack-license-attestation", "first-party-generated"], "default": "any"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25}, "cursor": {"type": "integer", "minimum": 0, "default": 0}}, "additionalProperties": False},
         "annotations": _ann("Search Licensed Local Asset Registry", read_only=True, destructive=False, idempotent=True),
     },
@@ -2399,6 +2494,58 @@ TOOL_SPECS = [
             },
         },
         "annotations": _ann("Import Sound Effect into Studio & Repo", read_only=False, destructive=False, idempotent=True),
+    },
+    {
+        "name": "audit_wav_quality",
+        "description": (
+            "Read-only offline quality audit for local `.wav` assets. Scans uncompressed integer PCM WAV "
+            "(8/16/24/32-bit, up to 8 channels), reports duration, sample rate, peak/RMS dBFS, clipping, "
+            "per-channel DC offset and leading/trailing silence, and flags review thresholds. It never returns "
+            "audio bytes or absolute paths. The scan is bounded to 500 files, 16 MiB per file, 64 MiB and "
+            "5,000,000 samples per audit, 20,000 directory entries, 5,000 directories and 30 seconds; "
+            "compressed audio is reported as unsupported. These signal metrics are not a listening test, "
+            "Roblox upload validation or loudness certification."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "localDir": {"type": "string", "description": "Existing local directory under an allowed import root; only `.wav` files are read."},
+                "maxFiles": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+                "cursor": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0, "description": "Zero-based cursor over analyzed file records."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
+                "timeBudgetSeconds": {"type": "number", "minimum": 1, "maximum": 30, "default": 20},
+                "silenceThresholdDbFS": {"type": "number", "minimum": -100, "maximum": -10, "default": -50},
+                "maxEdgeSilenceMs": {"type": "number", "minimum": 0, "maximum": 10000, "default": 250},
+                "maxDcOffset": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.05},
+            },
+            "required": ["localDir"],
+        },
+        "annotations": _ann("Audit Local WAV Signal Quality", read_only=True, destructive=False, idempotent=True),
+    },
+    {
+        "name": "audit_png_assets",
+        "description": (
+            "Read-only offline structural audit for local `.png` assets. Verifies required PNG chunk ordering/checksums, "
+            "zlib data and non-interlaced scanline framing, and reports dimensions, bit depth, color type, "
+            "channel/transparency metadata and configured dimension review signals. It returns no image bytes "
+            "or absolute paths and does not render pixels or judge visual design. The scan is bounded to 500 "
+            "files, 16 MiB per file, 64 MiB total, 16,777,216 pixels per file, 64,000,000 pixels total, "
+            "128 MiB decompressed data and 30 seconds; Adam7-interlaced and animated PNGs are reported unsupported."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "localDir": {"type": "string", "description": "Existing local directory under an allowed import root; only `.png` files are read."},
+                "maxFiles": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+                "cursor": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0, "description": "Zero-based cursor over PNG file records."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
+                "timeBudgetSeconds": {"type": "number", "minimum": 1, "maximum": 30, "default": 20},
+                "maxDimension": {"type": "integer", "minimum": 1, "maximum": 16384, "default": 4096, "description": "Configured dimension review threshold; not an engine limit."},
+                "maxPixels": {"type": "integer", "minimum": 1, "maximum": 16777216, "default": 8388608, "description": "Configured pixel-count review threshold; not an engine limit."},
+            },
+            "required": ["localDir"],
+        },
+        "annotations": _ann("Audit Local PNG Structure and Dimensions", read_only=True, destructive=False, idempotent=True),
     },
     {
         "name": "import_rbxmx",
@@ -2501,6 +2648,7 @@ TOOL_SPECS = [
                 "returnInline": {"type": "boolean", "default": True, "description": "Include the PNG as a native MCP image block."},
                 "width": {"type": "integer", "default": 800, "minimum": 240, "maximum": 1280},
                 "height": {"type": "integer", "default": 450, "minimum": 160, "maximum": 800},
+                "quality": {"type": "string", "enum": ["draft", "balanced", "high"], "default": "high", "description": "Software render quality: draft is half-resolution and caps the nearest 1,200 parts; balanced is 75% resolution and caps 2,500 parts; high keeps full resolution and all parts. Off-screen parts are culled in all modes."},
                 "mode": {"type": "string", "enum": ["software", "native"], "default": "software", "description": "Use deterministic 3D+HUD software rasterizer ('software', works headless/minimized everywhere) or OS desktop capture ('native' fallback to software)."},
                 "saveFile": {"type": "string", "description": "Optional path to save the rendered PNG on disk."},
                 "peerId": PEER_PROP,
@@ -2517,7 +2665,7 @@ TOOL_SPECS = [
     {
         "name": "render_offline",
         "description": "Render live Workspace geometry or a previously exported hierarchy tree into a deterministic PNG. Supply tree/lighting/gui for offline no-peer rendering; supports explicit camera, orthographic projection and HUD toggle.",
-        "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "default": "Workspace"}, "tree": {"type": "object", "description": "Previously exported hierarchy tree; when supplied, no Studio peer is required."}, "lighting": {"type": "object"}, "gui": {"type": "array", "items": {"type": "object"}}, "width": {"type": "integer", "default": 800, "minimum": 240, "maximum": 1280}, "height": {"type": "integer", "default": 450, "minimum": 160, "maximum": 800}, "camera": {"type": "object"}, "includeHud": {"type": "boolean", "default": False}, "saveFile": {"type": "string"}, "dm": DM_PROP, "peerId": PEER_PROP}},
+        "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "default": "Workspace"}, "tree": {"type": "object", "description": "Previously exported hierarchy tree; when supplied, no Studio peer is required."}, "lighting": {"type": "object"}, "gui": {"type": "array", "items": {"type": "object"}}, "width": {"type": "integer", "default": 800, "minimum": 240, "maximum": 1280}, "height": {"type": "integer", "default": 450, "minimum": 160, "maximum": 800}, "quality": {"type": "string", "enum": ["draft", "balanced", "high"], "default": "high"}, "camera": {"type": "object"}, "includeHud": {"type": "boolean", "default": False}, "saveFile": {"type": "string"}, "dm": DM_PROP, "peerId": PEER_PROP}},
         "annotations": _ann("Render Offline Scene PNG", read_only=False, destructive=False, idempotent=True),
     },
     {
@@ -2650,9 +2798,35 @@ TOOL_SPECS = [
     },
     {
         "name": "perf_audit",
-        "description": "Estimate mobile performance risks from part/mesh counts, models, collision flags, unanchored parts, and StreamingEnabled.",
+        "description": "Estimate structural mobile-performance risks from part/mesh counts, models, collision flags, unanchored parts, and StreamingEnabled. Uses the plugin's descendant class summary when valid and returns coverage metadata for the bounded hierarchy/property scan; this is not a runtime profiler.",
         "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "default": "Workspace"}, "peerId": PEER_PROP}},
         "annotations": _ann("Audit Scene Performance", read_only=True, destructive=False, idempotent=True),
+    },
+    {
+        "name": "compare_runtime_samples",
+        "description": (
+            "Offline comparison of caller-supplied Roblox runtime profile samples; it does not contact Studio or collect data. "
+            "Provide numeric series from Roblox's available profiler/Stats tools in the `arena-runtime-samples/1` shape. "
+            "The tool requires matching scenario, target, environment, device, runtime, player load, graphics, network, profiler, "
+            "warm-up, duration and sample interval labels, while allowing the place revision to differ for before/after comparison. "
+            "It reports min/median/nearest-rank p95/max and threshold signals using the caller's declared metric direction; matching "
+            "labels and threshold crossings are not proof that captures were equivalent, statistically significant, causal, or within "
+            "a universal Roblox budget. This complements, but does not change, structural `perf_audit`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "baseline": _PERFORMANCE_SAMPLE_RUN_SCHEMA,
+                "candidate": _PERFORMANCE_SAMPLE_RUN_SCHEMA,
+                "regressionThresholdPercent": {
+                    "type": "number", "minimum": 0, "maximum": 100, "default": 10,
+                    "description": "Caller-selected adverse percentage threshold for a descriptive review signal; not an engine budget.",
+                },
+            },
+            "required": ["baseline", "candidate"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann("Compare Supplied Runtime Samples", read_only=True, destructive=False, idempotent=True),
     },
     {
         "name": "batch_write",
@@ -2750,6 +2924,7 @@ TOOL_SPECS = [
                 "universeId": {"type": "integer", "description": "Target Roblox Universe ID."},
                 "placeId": {"type": "integer", "description": "Target Place ID (for `publish_place`)."},
                 "placeFile": {"type": "string", "description": "Local `.rbxlx` or `.rbxl` file path to upload for `publish_place`."},
+                "expectedSha256": {"type": "string", "description": "Optional 64-character SHA-256 digest; a changed place artifact is refused before upload."},
                 "versionType": {"type": "string", "enum": ["Saved", "Published"], "default": "Saved"},
                 "datastoreName": {"type": "string", "description": "DataStore name."},
                 "entryKey": {"type": "string", "description": "DataStore entry key."},
@@ -2858,8 +3033,11 @@ TOOL_SPECS = [
             "puts work on the board (optionally assigned, optionally with a directive), `push_directive` sends an "
             "operator instruction to one agent or everyone, `claim` gives an unclaimed task to an agent, `assign` "
             "moves it, `pull_result` takes a finished task's result and artifacts off the board, and `review` "
-            "approves it or sends it back with changes requested. Read actions: board, scorecard. Everything "
-            "else needs a write-scoped token and is refused under the read-only Inspector."
+            "approves it or sends it back with changes requested. Facility actions classify a task as an "
+            "abnormality, record a single breach only for an adopted abnormality (releasing its active leases), "
+            "create a real assigned suppression order, and seal containment only after that order is completed "
+            "and approved. Read actions: board, "
+            "scorecard. Everything else needs a write-scoped token and is refused under the read-only Inspector."
         ),
         "inputSchema": {
             "type": "object",
@@ -2867,10 +3045,17 @@ TOOL_SPECS = [
                 "action": {
                     "type": "string",
                     "enum": ["board", "scorecard", "templates", "package_export", "package_import", "push_task", "push_directive", "pull_result",
-                             "claim", "complete_subtask", "assign", "review"],
+                             "claim", "complete_subtask", "assign", "review", "facility_adopt", "facility_breach",
+                             "facility_suppression_order", "facility_seal"],
                     "default": "board",
                 },
-                "taskId": {"type": "string", "description": "Target task for claim/complete_subtask/assign/pull_result/review."},
+                "taskId": {"type": "string", "description": "Target task for claim/complete_subtask/assign/pull_result/review or facility actions."},
+                "suppressionTaskId": {"type": "string", "description": "facility_seal: linked suppression order that has been completed and approved."},
+                "risk": {"type": "string", "enum": ["ZAYIN", "TETH", "HE", "WAW", "ALEPH"], "description": "facility_adopt: manager-selected risk tier."},
+                "workType": {"type": "string", "enum": ["instinct", "insight", "attachment", "repression"], "description": "facility_adopt: work procedure label."},
+                "form": {"type": "string", "enum": ["ink-gull", "porcelain-choir", "root-watcher"], "description": "facility_adopt: original local sprite profile."},
+                "day": {"type": "integer", "minimum": 1, "maximum": 1000000, "description": "Facility management day for created/adopted work."},
+                "reason": {"type": "string", "maxLength": 1000, "description": "facility_breach: incident report for an adopted, unbreached Facility abnormality; facility_suppression_order: manager containment objective."},
                 "subtasks": {"type": "array", "maxItems": 50, "items": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "detail": {"type": "string"}}}]}, "description": "push_task: visible subtasks for collaborative participant leases."},
                 "subtaskId": {"type": "string", "description": "claim: optional target subtask; complete_subtask: required active subtask id."},
                 "result": {"type": "string", "description": "complete_subtask: outcome summary for the completed subtask."},
@@ -3405,6 +3590,78 @@ TOOL_SPECS = [
         "annotations": _ann("Audit RemoteEvent / Network Exploit Security", read_only=True, destructive=False, idempotent=True),
     },
     {
+        "name": "audit_luau_module_graph",
+        "description": (
+            "Read-only offline audit of a selected local `.lua`/`.luau` directory. Resolves simple same-line "
+            "`require(script.Parent.X)` and literal `WaitForChild` paths, classifies missing/ambiguous/non-module, "
+            "external asset and dynamic requires, and reports ModuleScript dependency cycles. Results contain "
+            "relative file paths and line/column numbers only: no source or absolute path is returned. It reads at "
+            "most 1,000 files, 4 MiB total (512 KiB per file), 20,000 directory entries, 5,000 directories, "
+            "10,000 require calls, and 30 seconds; consult `coverage.complete` and `truncatedReason`. Comments/strings can trigger "
+            "false positives; this is not a Luau parser, compiler, runtime check, or security certification."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "localDir": {"type": "string", "description": "Existing local directory under an allowed import root; only `.lua` and `.luau` files are read."},
+                "maxFiles": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 500},
+                "cursor": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0, "description": "Zero-based cursor over dependency references."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
+                "timeBudgetSeconds": {"type": "number", "minimum": 1, "maximum": 30, "default": 20},
+            },
+            "required": ["localDir"],
+        },
+        "annotations": _ann("Audit Local Luau Module Dependencies and Cycles", read_only=True, destructive=False, idempotent=True),
+    },
+    {
+        "name": "audit_luau_api_compatibility",
+        "description": (
+            "Read-only offline audit of a selected local `.lua`/`.luau` directory against a curated migration "
+            "ruleset. Flags common legacy scheduler calls, deprecated Model pivot/ray/Region3 APIs, old raycast "
+            "filter enum names and selected BodyMover classes, with line/column findings and suggested replacements. "
+            "Only relative paths and findings are returned; source and absolute paths are not. It is bounded to "
+            "1,000 files, 4 MiB total source (512 KiB per file), 20,000 directory entries, 5,000 directories, "
+            "10,000 findings and 30 seconds. The ruleset is not a complete API database; inspect current engine "
+            "documentation and validate behavior in Studio."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "localDir": {"type": "string", "description": "Existing local directory under an allowed import root; only `.lua` and `.luau` files are read."},
+                "maxFiles": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 500},
+                "cursor": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0, "description": "Zero-based cursor over findings."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
+                "timeBudgetSeconds": {"type": "number", "minimum": 1, "maximum": 30, "default": 20},
+            },
+            "required": ["localDir"],
+        },
+        "annotations": _ann("Audit Local Luau APIs for Compatibility Migrations", read_only=True, destructive=False, idempotent=True),
+    },
+    {
+        "name": "audit_datastore_safety",
+        "description": (
+            "Read-only offline heuristic audit of local `.lua`/`.luau` DataStore call sites. Flags direct calls "
+            "on recognized store-like receivers that are not syntactically inside `pcall`/`xpcall`, and reports "
+            "`SetAsync` as a concurrency-review signal. Findings include relative path and source location, never "
+            "source text or literal keys. This is not a Luau type checker: receiver aliases, wrapper semantics, "
+            "shadowed `pcall`, update-transform behavior, session ownership, retry quality and BindToClose coverage "
+            "are not proven. It is bounded to 1,000 files, 4 MiB total source, 512 KiB per file, 10,000 calls and "
+            "30 seconds; validate with Luau analysis and isolated Studio tests."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "localDir": {"type": "string", "description": "Existing local directory under an allowed import root; only `.lua` and `.luau` files are read."},
+                "maxFiles": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 500},
+                "cursor": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0, "description": "Zero-based cursor over safety findings."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100},
+                "timeBudgetSeconds": {"type": "number", "minimum": 1, "maximum": 30, "default": 20},
+            },
+            "required": ["localDir"],
+        },
+        "annotations": _ann("Audit Local DataStore Call Safety", read_only=True, destructive=False, idempotent=True),
+    },
+    {
         "name": "build_cutscene_sequence",
         "description": (
             "Generate a keyframed 3D camera cutscene track (`boss_awakening`, `safe_room_unlock`, "
@@ -3442,6 +3699,114 @@ TOOL_SPECS = [
             },
         },
         "annotations": _ann("Build Keyframed 3D Cutscene Camera Sequence", read_only=False, destructive=False, idempotent=True),
+    },
+    {
+        "name": "build_rig_animation",
+        "description": (
+            "Author and preview a Motor6D keyframe clip (`idle_breathe`, `walk_cycle`, `wave`, `jump`, or custom tracks), "
+            "with bounded keyframe data and generated Luau `Sample`/`Apply` helpers. The default is a peer-free draft; "
+            "set `installInStudio=true` to write the ModuleScript into ReplicatedStorage. This is code-driven "
+            "Motor6D.Transform animation, not a Roblox Animation asset upload."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "maxLength": 48, "description": "Clip identifier; sanitized to a Luau-safe ModuleScript name."},
+                "preset": {"type": "string", "enum": ["idle_breathe", "walk_cycle", "wave", "jump", "custom"], "default": "idle_breathe"},
+                "tracks": {
+                    "type": "array",
+                    "maxItems": 24,
+                    "description": "For preset='custom': tracks of {joint, keyframes:[{time, position:[x,y,z], rotation:[rx,ry,rz]}]}. Rotations are degrees.",
+                    "items": {"type": "object", "properties": {
+                        "joint": {"type": "string", "minLength": 1, "maxLength": 64},
+                        "keyframes": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "object", "properties": {
+                            "time": {"type": "number", "minimum": 0, "maximum": 120},
+                            "position": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+                            "rotation": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}
+                        }, "required": ["time"]}}
+                    }, "required": ["joint", "keyframes"]}
+                },
+                "looped": {"type": "boolean"},
+                "priority": {"type": "string", "enum": ["Core", "Idle", "Movement", "Action", "Action2", "Action3", "Action4"], "default": "Action"},
+                "previewTime": {"type": "number", "minimum": 0, "maximum": 120, "default": 0},
+                "installInStudio": {"type": "boolean", "default": False, "description": "When true, requires an edit peer and writes Animation_<name> into ReplicatedStorage."},
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Build and Preview a Motor6D Animation Clip", read_only=False, destructive=True, idempotent=True),
+    },
+    {
+        "name": "virtual_studio",
+        "description": (
+            "Manage persistent offline place drafts: create, fork, update or restore from a baseline; list/inspect; compare drafts with a "
+            "bounded structural diff; inventory staged instances by value-free filters and scripts by source-free hashes; resolve simple staged "
+            "ModuleScript require paths; audit local asset references and run 20 source-pattern security checks; "
+            "create, save or verify source-free release "
+            "manifests; verify exported RBXLX bytes against their receipt; run deterministic static preflight checks (scene heuristics, available "
+            "Luau checks, responsive UI audit); render an offline preview; export RBXLX; or delete a draft. "
+            "Diffs never return script source; property/attribute values are omitted unless includeValues=true. No Roblox engine, "
+            "physics solver, replication or Luau VM runs here. Publishing to Open Cloud is a separate `publish_staged_place` tool."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "clone", "update", "list", "inspect", "diff", "instance_inventory", "script_inventory", "dependency_audit", "audit_assets", "security_audit", "manifest", "save_manifest", "verify_manifest", "verify_export", "simulate", "render", "export", "restore", "delete"], "default": "list"},
+                "name": {"type": "string", "maxLength": 80, "description": "Draft name for create/clone."},
+                "tree": {"type": ["object", "array"], "description": "A Workspace service root, one staged hierarchy root, or an array of Workspace children. For update, replaces the staged Workspace."},
+                "services": {"type": "object", "description": "Complete staged place map keyed by Roblox service name; must include Workspace."},
+                "stageId": {"type": "string", "maxLength": 72, "description": "Source draft for clone; target draft for update/restore/inspect/diff/instance_inventory/script_inventory/dependency_audit/audit_assets/security_audit/manifest/save_manifest/verify_manifest/verify_export/simulate/render/export/delete."},
+                "baseStageId": {"type": "string", "maxLength": 72, "description": "Baseline draft for action='diff' or 'restore'; compared or copied into stageId."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 100, "description": "Maximum diff, inventory, or audit records returned; asset audit uses at most 100 findings."},
+                "cursor": {"type": "integer", "minimum": 0, "maximum": 100000, "default": 0, "description": "Zero-based cursor for inventories and audit results; staged instance/script inventories are capped at 5,000 items."},
+                "includeValues": {"type": "boolean", "default": False, "description": "Include small changed property/attribute values. May expose draft data; script source is never returned."},
+                "expectedHash": {"type": "string", "minLength": 64, "maxLength": 64, "description": "Current target contentHash required for action='restore'; prevents overwriting a newer draft."},
+                "expectedBaseHash": {"type": "string", "minLength": 64, "maxLength": 64, "description": "Current baseline contentHash required for action='restore'; prevents copying a baseline that changed after review."},
+                "manifestSha256": {"type": "string", "minLength": 64, "maxLength": 64, "description": "Digest returned by save_manifest; required to verify the saved manifest."},
+                "confirmRestore": {"type": "boolean", "default": False, "description": "Required explicit acknowledgement before replacing the target draft with the baseline."},
+                "service": {"type": "string", "enum": ["Workspace", "Players", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "ServerScriptService", "ServerStorage", "StarterGui", "StarterPack", "StarterPlayer", "SoundService"], "description": "Service filter for inspect or instance_inventory."},
+                "className": {"type": "string", "maxLength": 80, "description": "Exact class filter for action='instance_inventory'."},
+                "nameContains": {"type": "string", "maxLength": 100, "description": "Case-insensitive instance name substring for action='instance_inventory'."},
+                "tag": {"type": "string", "maxLength": 80, "description": "Exact CollectionService tag filter for action='instance_inventory'."},
+                "includeSource": {"type": "boolean", "default": False},
+                "scriptLimit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Maximum staged scripts inspected by preflight or source audits."},
+                "timeBudgetSeconds": {"type": "number", "minimum": 1, "maximum": 60, "default": 20, "description": "Wall-clock budget; source audits cap at 30 seconds and preflight at 60 seconds."},
+                "preset": {"type": "string", "enum": ["perspective", "iso_ne", "iso_nw", "top_blueprint", "front"], "default": "perspective"},
+                "quality": {"type": "string", "enum": ["draft", "balanced", "high"], "default": "balanced"},
+                "width": {"type": "integer", "minimum": 240, "maximum": 1280, "default": 680},
+                "height": {"type": "integer", "minimum": 160, "maximum": 800, "default": 360},
+                "includeHud": {"type": "boolean", "default": True},
+                "showLabels": {"type": "boolean", "default": True},
+                "showGrid": {"type": "boolean", "default": True},
+                "yaw": {"type": "number", "default": 0},
+                "pitch": {"type": "number", "default": 0},
+                "zoom": {"type": "number", "default": 1},
+                "outputFile": {"type": "string", "description": "Optional `.rbxlx` destination inside an allowed import root; otherwise stored under bridge_state/virtual_studio/."},
+            },
+            "required": ["action"],
+        },
+        "annotations": _ann("Create, Simulate and Export Virtual Studio Drafts", read_only=False, destructive=False, idempotent=False),
+    },
+    {
+        "name": "publish_staged_place",
+        "description": (
+            "Upload a passing, hash-pinned Virtual Studio stage to Roblox Open Cloud. Requires a fresh passing simulation for "
+            "the exact `expectedHash`, explicit `confirmPublish=true`, target Universe/Place IDs, and "
+            "ROBLOX_OPEN_CLOUD_API_KEY configured on the bridge host. `versionType='Saved'` uploads a saved version; "
+            "`Published` explicitly promotes that version live. Always open the exported RBXLX in Studio and playtest privately first."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "stageId": {"type": "string", "minLength": 1, "maxLength": 72},
+                "expectedHash": {"type": "string", "minLength": 64, "maxLength": 64, "description": "Exact SHA-256 contentHash reviewed after simulation."},
+                "universeId": {"type": "integer", "minimum": 1},
+                "placeId": {"type": "integer", "minimum": 1},
+                "versionType": {"type": "string", "enum": ["Saved", "Published"], "default": "Saved"},
+                "confirmPublish": {"type": "boolean", "default": False, "description": "Required acknowledgement that the place file will be uploaded to Roblox Open Cloud."},
+            },
+            "required": ["stageId", "expectedHash", "universeId", "placeId", "confirmPublish"],
+        },
+        "annotations": _ann("Publish a Reviewed Virtual Studio Stage to Roblox Open Cloud", read_only=False, destructive=True, idempotent=False),
     },
     {
         "name": "generate_ui_theme_pack",
@@ -3837,10 +4202,15 @@ TOOL_SPECS = [
     },
 ]
 
+# External providers are aggregated through the bridge, but only the explicitly
+# curated, read-only wrappers are registered; upstream MCP catalogs are never
+# copied into this list.
+TOOL_SPECS.extend(external_tools.EXTERNAL_TOOL_SPECS)
+
 TOOL_MAP = {t["name"]: t for t in TOOL_SPECS}
 # Inspector exposes these mixed tools for their read-only actions only.
 INSPECTOR_MIXED_TOOLS = frozenset((
-    "manage_attributes", "manage_tags", "manage_selection", "manage_camera",
+    "manage_attributes", "manage_tags", "manage_selection", "manage_plugin_handoff", "manage_camera",
     "undo_redo", "edit_terrain", "start_stop_play", "drift_and_sync", "manage_snapshots",
     "open_script_in_editor", "audit_ui_layout", "capture_viewport", "render_offline", "screenshot_gui",
     "self_test", "agent_bus", "manage_device_simulator", "audit_3d_scene", "bridge_ops",
@@ -3849,7 +4219,8 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     # push/pull/claim/assign/review; classification is per action (workflow_core).
     "workflow_board", "workflow_brief",
     "generate_dungeon_layout", "build_gameplay_mechanic", "configure_atmosphere_fx", "synthesize_sound_effect",
-    "manage_plugin_and_playtest", "build_cutscene_sequence", "generate_ui_theme_pack",
+            "manage_plugin_and_playtest", "build_cutscene_sequence", "build_rig_animation",
+            "virtual_studio", "generate_ui_theme_pack",
     "import_ui_from_web", "build_vfx_emitter", "de_slop_audit", "spawn_kit_mesh", "operator_chat",
     # A web fetch is a reader with GET/HEAD and a writer with everything else, so a
     # read-only Inspector token may use the default method only.
@@ -3917,6 +4288,8 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "manage_selection" and args.get("action", "get") == "get":
         return True
+    if name == "manage_plugin_handoff" and args.get("action", "capabilities") in ("capabilities", "inspect"):
+        return True
     if name == "manage_camera" and args.get("action", "get") == "get":
         return True
     if name == "undo_redo" and args.get("action", "status") == "status":
@@ -3957,6 +4330,13 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "build_cutscene_sequence" and not args.get("buildInStudio"):
         return True
+    if name == "build_rig_animation":
+        return not args.get("installInStudio", False)
+    if name == "virtual_studio":
+        return args.get("action", "list") in (
+            "list", "inspect", "diff", "instance_inventory", "script_inventory", "dependency_audit",
+            "audit_assets", "security_audit", "manifest",
+            "verify_manifest", "verify_export", "render")
     if name == "generate_ui_theme_pack" and not args.get("installInStudio"):
         return True
     if name == "import_ui_from_web" and not args.get("installInStudio"):
@@ -4019,11 +4399,267 @@ def validate_arguments(schema: dict, args: dict) -> str:
     return ""
 
 
+def _read_localization_csv_file(csv_path: str) -> str:
+    """Read one bounded UTF-8 CSV from an operator-approved import root."""
+    from localization_auditor import MAX_LOCALIZATION_CSV_BYTES
+
+    path = safe_import_path(csv_path, must_exist=True, suffixes=(".csv",))
+    if not path.is_file():
+        raise ValueError("csvPath must name an existing regular .csv file")
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_LOCALIZATION_CSV_BYTES + 1)
+    except OSError:
+        raise ValueError("could not read the localization CSV file") from None
+    if len(raw) > MAX_LOCALIZATION_CSV_BYTES:
+        raise ValueError("CSV input must be at most 2 MiB")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("localization CSV file must be UTF-8 encoded") from None
+
+
 def validate_action_arguments(name: str, args: dict) -> str:
     """Validate compatibility-sensitive action semantics before gating or dispatch.
 
     This is deliberately targeted, not a complete JSON Schema implementation.
     """
+    if name == "audit_localization":
+        sources = [key for key in ("entries", "csvText", "csvPath")
+                   if key in args and args[key] is not None]
+        if len(sources) != 1:
+            return "provide exactly one of entries, csvText, or csvPath."
+        source = sources[0]
+        if source == "csvText":
+            from localization_auditor import MAX_LOCALIZATION_CSV_BYTES
+            try:
+                encoded_size = len(args[source].encode("utf-8"))
+            except (AttributeError, UnicodeEncodeError):
+                return "csvText must be valid UTF-8 text."
+            if encoded_size > MAX_LOCALIZATION_CSV_BYTES:
+                return "csvText must be at most 2 MiB when encoded as UTF-8."
+        elif source == "csvPath":
+            csv_path = args[source]
+            if not isinstance(csv_path, str) or not csv_path.strip() or len(csv_path) > 4096:
+                return "csvPath must be a non-empty path of at most 4096 characters."
+            try:
+                from localization_auditor import MAX_LOCALIZATION_CSV_BYTES
+                resolved = safe_import_path(csv_path, must_exist=True, suffixes=(".csv",))
+            except (TypeError, ValueError) as exc:
+                return str(exc)
+            if not resolved.is_file():
+                return "csvPath must name an existing regular .csv file."
+            try:
+                if resolved.stat().st_size > MAX_LOCALIZATION_CSV_BYTES:
+                    return "CSV input must be at most 2 MiB."
+            except OSError:
+                return "could not inspect the localization CSV file."
+        return ""
+    if name in ("audit_luau_module_graph", "audit_luau_api_compatibility", "audit_wav_quality", "audit_png_assets", "audit_datastore_safety"):
+        is_audio_audit = name == "audit_wav_quality"
+        is_png_audit = name == "audit_png_assets"
+        local_dir = args.get("localDir")
+        if not isinstance(local_dir, str) or not local_dir.strip():
+            return f"{name} requires a non-empty localDir."
+        try:
+            resolved_dir = safe_import_path(local_dir, must_exist=True)
+        except (TypeError, ValueError) as exc:
+            return str(exc)
+        if not resolved_dir.is_dir():
+            return "localDir must be an existing directory."
+        max_files = args.get("maxFiles", 100 if is_audio_audit or is_png_audit else 500)
+        cursor = args.get("cursor", 0)
+        limit = args.get("limit", 100)
+        budget = args.get("timeBudgetSeconds", 20)
+        max_file_limit = 500 if is_audio_audit or is_png_audit else 1000
+        if isinstance(max_files, bool) or not isinstance(max_files, int) or not 1 <= max_files <= max_file_limit:
+            return f"maxFiles must be an integer between 1 and {max_file_limit}."
+        if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor <= 100000:
+            return "cursor must be an integer between 0 and 100000."
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+            return "limit must be an integer between 1 and 200."
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)):
+            return "timeBudgetSeconds must be a finite number between 1 and 30."
+        try:
+            budget = float(budget)
+        except (OverflowError, ValueError):
+            return "timeBudgetSeconds must be a finite number between 1 and 30."
+        if not math.isfinite(budget) or not 1 <= budget <= 30:
+            return "timeBudgetSeconds must be a finite number between 1 and 30."
+        if is_audio_audit:
+            for key, (low, high) in {
+                "silenceThresholdDbFS": (-100, -10),
+                "maxEdgeSilenceMs": (0, 10000),
+                "maxDcOffset": (0, 1),
+            }.items():
+                value = args.get(key, {
+                    "silenceThresholdDbFS": -50,
+                    "maxEdgeSilenceMs": 250,
+                    "maxDcOffset": 0.05,
+                }[key])
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    return f"{key} must be a finite number between {low:g} and {high:g}."
+                try:
+                    value = float(value)
+                except (OverflowError, ValueError):
+                    return f"{key} must be a finite number between {low:g} and {high:g}."
+                if not math.isfinite(value) or not low <= value <= high:
+                    return f"{key} must be a finite number between {low:g} and {high:g}."
+        if is_png_audit:
+            for key, low, high in (("maxDimension", 1, 16384), ("maxPixels", 1, 16777216)):
+                value = args.get(key, {"maxDimension": 4096, "maxPixels": 8388608}[key])
+                if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                    return f"{key} must be an integer between {low} and {high}."
+    if name == "build_rig_animation":
+        try:
+            import animation_workbench
+            animation_workbench.validate_animation_args(args)
+        except (TypeError, ValueError) as exc:
+            return str(exc)
+    if name == "diagnose_connection":
+        timeout = args.get("probeTimeoutSeconds", 8)
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not math.isfinite(float(timeout)) or not 1 <= float(timeout) <= 30):
+            return "probeTimeoutSeconds must be a finite number between 1 and 30."
+    if name == "capture_viewport":
+        limits = {"yaw": (-3600.0, 3600.0), "pitch": (-180.0, 180.0), "zoom": (0.25, 3.5)}
+        for key, (low, high) in limits.items():
+            value = args.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                    not math.isfinite(float(value)) or not low <= float(value) <= high):
+                return f"{key} must be a finite number between {low:g} and {high:g}."
+    if name == "virtual_studio":
+        action = args.get("action", "list")
+        if action in ("create", "update"):
+            if action == "create" and (not isinstance(args.get("name"), str) or not args["name"].strip()):
+                return "create requires a non-empty name."
+            if (args.get("tree") is None) == (args.get("services") is None):
+                return f"{action} requires exactly one of tree or services."
+            if action == "update":
+                stage_id = args.get("stageId")
+                if not isinstance(stage_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,72}", stage_id):
+                    return "update requires a valid stageId."
+            try:
+                import virtual_studio
+                virtual_studio.normalize_services(services=args.get("services"), tree=args.get("tree"))
+            except (TypeError, ValueError, RecursionError) as exc:
+                return str(exc)
+        elif action != "list":
+            stage_id = args.get("stageId")
+            if not isinstance(stage_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,72}", stage_id):
+                return f"{action} requires a valid stageId."
+        if action == "clone":
+            clone_name = args.get("name")
+            if clone_name is not None and (not isinstance(clone_name, str) or not clone_name.strip() or len(clone_name.strip()) > 80):
+                return "clone name must be a non-empty string of at most 80 characters."
+        if action == "diff":
+            base_stage_id = args.get("baseStageId")
+            if not isinstance(base_stage_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,72}", base_stage_id):
+                return "diff requires a valid baseStageId."
+            limit = args.get("limit", 100)
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                return "diff limit must be an integer between 1 and 200."
+            if not isinstance(args.get("includeValues", False), bool):
+                return "includeValues must be a boolean."
+        if action == "instance_inventory":
+            cursor = args.get("cursor", 0)
+            limit = args.get("limit", 100)
+            if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor <= 5000:
+                return "instance inventory cursor must be an integer between 0 and 5000."
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                return "instance inventory limit must be an integer between 1 and 200."
+            class_name = args.get("className")
+            if class_name is not None and (not isinstance(class_name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", class_name)):
+                return "className must be a valid Roblox class identifier."
+            name_contains = args.get("nameContains")
+            if name_contains is not None and (not isinstance(name_contains, str) or len(name_contains) > 100):
+                return "nameContains must be a string of at most 100 characters."
+            tag = args.get("tag")
+            if tag is not None and (not isinstance(tag, str) or not tag.strip() or len(tag) > 80):
+                return "tag must be a non-empty string of at most 80 characters."
+        if action == "script_inventory":
+            cursor = args.get("cursor", 0)
+            limit = args.get("limit", 100)
+            if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor <= 5000:
+                return "script inventory cursor must be an integer between 0 and 5000."
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                return "script inventory limit must be an integer between 1 and 200."
+        if action == "dependency_audit":
+            cursor = args.get("cursor", 0)
+            limit = args.get("limit", 100)
+            script_limit = args.get("scriptLimit", 50)
+            budget = args.get("timeBudgetSeconds", 20)
+            if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor <= 100000:
+                return "dependency audit cursor must be an integer between 0 and 100000."
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                return "dependency audit limit must be an integer between 1 and 200."
+            if isinstance(script_limit, bool) or not isinstance(script_limit, int) or not 1 <= script_limit <= 200:
+                return "dependency audit scriptLimit must be an integer between 1 and 200."
+            if (isinstance(budget, bool) or not isinstance(budget, (int, float)) or
+                    not math.isfinite(float(budget)) or not 1 <= float(budget) <= 30):
+                return "dependency audit timeBudgetSeconds must be between 1 and 30."
+        if action == "audit_assets":
+            limit = args.get("limit", 50)
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+                return "asset audit limit must be an integer between 1 and 100."
+        if action == "security_audit":
+            cursor = args.get("cursor", 0)
+            limit = args.get("limit", 100)
+            script_limit = args.get("scriptLimit", 50)
+            budget = args.get("timeBudgetSeconds", 20)
+            if isinstance(cursor, bool) or not isinstance(cursor, int) or not 0 <= cursor <= 100000:
+                return "security audit cursor must be an integer between 0 and 100000."
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                return "security audit limit must be an integer between 1 and 200."
+            if isinstance(script_limit, bool) or not isinstance(script_limit, int) or not 1 <= script_limit <= 200:
+                return "security audit scriptLimit must be an integer between 1 and 200."
+            if (isinstance(budget, bool) or not isinstance(budget, (int, float)) or
+                    not math.isfinite(float(budget)) or not 1 <= float(budget) <= 30):
+                return "security audit timeBudgetSeconds must be between 1 and 30."
+        if action == "restore":
+            base_stage_id = args.get("baseStageId")
+            if not isinstance(base_stage_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,72}", base_stage_id):
+                return "restore requires a valid baseStageId."
+            if not isinstance(args.get("expectedHash"), str) or not re.fullmatch(r"[a-f0-9]{64}", args["expectedHash"]):
+                return "restore requires the current target's lowercase 64-character expectedHash."
+            if not isinstance(args.get("expectedBaseHash"), str) or not re.fullmatch(r"[a-f0-9]{64}", args["expectedBaseHash"]):
+                return "restore requires the baseline's lowercase 64-character expectedBaseHash."
+            if args.get("confirmRestore") is not True:
+                return "confirmRestore=true is required to replace the target draft."
+        if action == "verify_manifest" and (
+                not isinstance(args.get("manifestSha256"), str) or
+                not re.fullmatch(r"[a-f0-9]{64}", args["manifestSha256"])):
+            return "verify_manifest requires a lowercase 64-character manifestSha256 from save_manifest."
+        if action == "export" and args.get("outputFile"):
+            try:
+                safe_import_path(args["outputFile"], must_exist=False, suffixes=(".rbxlx",))
+            except (TypeError, ValueError) as exc:
+                return str(exc)
+        if action == "render":
+            limits = {"yaw": (-3600.0, 3600.0), "pitch": (-180.0, 180.0), "zoom": (0.25, 3.5)}
+            for key, (low, high) in limits.items():
+                value = args.get(key)
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or
+                        not math.isfinite(float(value)) or not low <= float(value) <= high):
+                    return f"{key} must be a finite number between {low:g} and {high:g}."
+        if action == "simulate":
+            limit = args.get("scriptLimit", 50)
+            budget = args.get("timeBudgetSeconds", 20)
+            if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+                return "scriptLimit must be an integer between 1 and 200."
+            if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(float(budget)) or not 1 <= float(budget) <= 60:
+                return "timeBudgetSeconds must be between 1 and 60."
+    if name == "publish_staged_place":
+        if not isinstance(args.get("stageId"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,72}", args["stageId"]):
+            return "publish_staged_place requires a valid stageId."
+        if not isinstance(args.get("expectedHash"), str) or not re.fullmatch(r"[a-f0-9]{64}", args["expectedHash"]):
+            return "expectedHash must be a lowercase 64-character SHA-256 value."
+        for key in ("universeId", "placeId"):
+            value = args.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                return f"{key} must be a positive integer."
+        if args.get("confirmPublish") is not True:
+            return "confirmPublish=true is required to upload a staged place."
     if name in ("delete_instance", "mass_set_properties", "reparent_or_rename"):
         paths = args.get("paths")
         if not isinstance(paths, list) or not paths:
@@ -4262,13 +4898,131 @@ def _diagnostic_error(exc):
     return "bridge_error"
 
 
-def diagnose_connection_helper(client):
-    """Inspect registry only; never submit jobs, inspect tokens, or echo transport errors."""
+def inspect_installed_plugin_helper(bundled_version: str = None) -> dict:
+    """Read only the local plugin version from a discovered OS plugin folder.
+
+    The file path and plugin source are never returned. A small line-by-line
+    prefix scan avoids materializing the baked bridge URL or token in the report.
+    """
+    try:
+        import setup as setup_script
+        plugin_dir = setup_script.plugins_dir()
+    except (ImportError, AttributeError, OSError, RuntimeError):
+        plugin_dir = None
+    if not plugin_dir:
+        return {"status": "unsupported_platform", "checked": False,
+                "version": None, "bundledVersion": bundled_version}
+
+    try:
+        root = Path(plugin_dir).expanduser().resolve()
+        plugin_file = root / "ArenaBridge.lua"
+        if plugin_file.is_symlink():
+            return {"status": "unsafe_path", "checked": True,
+                    "version": None, "bundledVersion": bundled_version}
+        if not plugin_file.exists():
+            return {"status": "not_installed", "checked": True,
+                    "version": None, "bundledVersion": bundled_version}
+        resolved = plugin_file.resolve(strict=True)
+        if resolved.parent != root or not resolved.is_file():
+            return {"status": "unsafe_path", "checked": True,
+                    "version": None, "bundledVersion": bundled_version}
+        if resolved.stat().st_size > 2 * 1024 * 1024:
+            return {"status": "file_too_large", "checked": True,
+                    "version": None, "bundledVersion": bundled_version}
+        version = None
+        bytes_read = 0
+        with resolved.open("rb") as stream:
+            while bytes_read < 64 * 1024:
+                line = stream.readline(min(4096, 64 * 1024 - bytes_read))
+                if not line:
+                    break
+                bytes_read += len(line)
+                text = line.decode("utf-8", errors="replace")
+                match = re.match(r'^\s*local PLUGIN_VERSION = "([0-9.]+)"', text)
+                if match:
+                    version = _reported_version(match.group(1))
+                    break
+    except (OSError, RuntimeError, ValueError):
+        return {"status": "unreadable", "checked": True,
+                "version": None, "bundledVersion": bundled_version}
+
+    if not version:
+        return {"status": "unknown_version", "checked": True,
+                "version": None, "bundledVersion": bundled_version}
+    result = {"status": "unknown_bundled_version", "checked": True,
+              "version": version, "bundledVersion": bundled_version}
+    if bundled_version:
+        def version_tuple(value):
+            parts = tuple(map(int, value.split(".")))
+            return parts + (0,) * (4 - len(parts))
+        installed_key = version_tuple(version)
+        bundled_key = version_tuple(bundled_version)
+        if installed_key == bundled_key:
+            result["status"] = "current"
+        elif installed_key < bundled_key:
+            result["status"] = "older_than_bundled"
+        else:
+            result["status"] = "newer_than_bundled"
+    return result
+
+
+def _diagnostic_ping(client, dm: str, peer_id: str, timeout: float) -> dict:
+    started = time.monotonic()
+    try:
+        job = client.submit_job("ping", {}, note="diagnose_connection:explicit_ping",
+                                wait=timeout, dm=dm, peer_id=peer_id)
+    except (RuntimeError, OSError, ValueError) as exc:
+        status = _diagnostic_error(exc)
+        return {"status": status, "roundTripMs": round((time.monotonic() - started) * 1000.0, 2)}
+    elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+    if not isinstance(job, dict):
+        return {"status": "invalid_response", "roundTripMs": elapsed_ms}
+    job_status = job.get("status")
+    if job_status != "done":
+        reason = job.get("reason")
+        known_reasons = {"no_peer", "no_client_peer", "peer_busy"}
+        waiting_states = {"timeout", "running", "queued", "pending"}
+        if isinstance(reason, str) and reason in known_reasons:
+            status = reason
+        elif isinstance(job_status, str) and job_status in waiting_states:
+            status = "timed_out"
+        else:
+            status = "probe_failed"
+        return {"status": status, "roundTripMs": elapsed_ms}
+    result = job.get("result")
+    if not isinstance(result, dict):
+        return {"status": "invalid_response", "roundTripMs": elapsed_ms}
+    dm_value = result.get("dm")
+    return {
+        "status": "responded",
+        "roundTripMs": elapsed_ms,
+        "dataModel": dm_value if isinstance(dm_value, str) and dm_value in {"edit", "server", "client"} else None,
+        "pluginVersion": _reported_version(result.get("pluginVersion")),
+        "studioVersion": _reported_version(result.get("studio")),
+    }
+
+
+def diagnose_connection_helper(client, *, probe_studio: bool = False,
+                                inspect_installed_plugin: bool = False, dm: str = "auto",
+                                peer_id: str = None, probe_timeout_seconds: float = 8.0):
+    """Inspect the registry by default; opt-in probes are bounded and non-mutating."""
+    if not isinstance(probe_studio, bool) or not isinstance(inspect_installed_plugin, bool):
+        raise ValueError("probeStudio and inspectInstalledPlugin must be booleans")
+    if dm not in {"auto", "edit", "server", "client"}:
+        raise ValueError("dm must be auto, edit, server or client")
+    if peer_id is not None and not isinstance(peer_id, str):
+        raise ValueError("peerId must be a string")
+    if (isinstance(probe_timeout_seconds, bool)
+            or not isinstance(probe_timeout_seconds, (int, float))
+            or not math.isfinite(float(probe_timeout_seconds))
+            or not 1 <= float(probe_timeout_seconds) <= 30):
+        raise ValueError("probeTimeoutSeconds must be a finite number between 1 and 30")
     report = {"status": "unknown", "bridge": {"status": "unknown"},
               "readAccess": "unknown", "peers": {"status": "unknown"},
               "checks": [], "limitations": [
-                  "Registry information is self-reported and may be stale; no Studio job or runtime capability test was performed.",
-                  "This check does not inspect installed plugins, expose credentials, or verify client RPC or feature support."]}
+                  "Registry information is self-reported and may be stale; no Studio job or runtime capability test was performed unless probeStudio was explicitly requested.",
+                  "Optional Studio probing sends one read-only ping; it does not validate other RPCs, runtime features, physics, replication, or place behavior.",
+                  "Installed-plugin inspection, when requested, checks only the bridge host's discovered plugin folder; remote machines are not inspected and credentials/source are not returned."]}
     try:
         health = client.health()
         if not isinstance(health, dict) or health.get("ok") is not True:
@@ -4346,6 +5100,39 @@ def diagnose_connection_helper(client):
                               "nextStep": "Check bridge_state directory permissions and available disk space locally; doctor does not repair storage."})
     report["checks"].append({"code": "tunnel_untested", "severity": "info",
                               "nextStep": "Use the read-only tunnel status command if tunnel health is relevant."})
+
+    if inspect_installed_plugin:
+        installed = inspect_installed_plugin_helper(bundled)
+        report["installedPlugin"] = installed
+        status = installed["status"]
+        if status == "older_than_bundled":
+            report["checks"].append({"code": "installed_plugin_older_than_bundle", "severity": "warning",
+                                      "nextStep": "Review the installed plugin on this bridge host; update it through the setup workflow if that host is the Studio machine."})
+        elif status == "not_installed":
+            report["checks"].append({"code": "installed_plugin_not_found", "severity": "warning",
+                                      "nextStep": "No ArenaBridge.lua was found in the locally discovered plugin folder; Studio may be running on another machine."})
+        elif status in {"unsafe_path", "unreadable", "file_too_large", "unknown_version", "unknown_bundled_version"}:
+            report["checks"].append({"code": "installed_plugin_" + status, "severity": "warning",
+                                      "nextStep": "The local plugin version could not be safely compared; check the plugin folder locally."})
+        elif status == "unsupported_platform":
+            report["checks"].append({"code": "installed_plugin_unsupported", "severity": "info",
+                                      "nextStep": "Automatic plugin-folder discovery is not supported on this host platform."})
+
+    if probe_studio:
+        if not online:
+            studio_probe = {"status": "no_peer", "roundTripMs": 0.0}
+        else:
+            studio_probe = _diagnostic_ping(
+                client, dm=dm, peer_id=peer_id, timeout=float(probe_timeout_seconds))
+        report["studioProbe"] = studio_probe
+        probe_status = studio_probe["status"]
+        if probe_status == "responded":
+            report["checks"].append({"code": "studio_ping_passed", "severity": "info",
+                                      "nextStep": "The selected peer answered one ping; this does not verify other Studio features."})
+        else:
+            severity = "warning" if probe_status in {"no_peer", "peer_busy", "no_client_peer", "timed_out"} else "error"
+            report["checks"].append({"code": "studio_ping_" + probe_status, "severity": severity,
+                                      "nextStep": "Check the selected peer and bridge queue; no place changes were made by this probe."})
     return report
 
 
@@ -4429,14 +5216,22 @@ def wait_for_helper(client: BridgeClient, args: dict, peer_id: str = None) -> di
     return {"ok": False, "reason": "timeout", "condition": condition, "peer": dm, "warnings": []}
 
 
-#: Tools whose end-to-end evidence lives in a sibling suite rather than the Studio
-#: mock: the web trio needs a network stub, and the two mesh pipelines run entirely
-#: offline. A tool listed here is only credited when the named suite exists, names the
-#: tool, and passes on its own — never by declaration alone.
+#: Tools whose end-to-end evidence lives in a focused suite rather than the broad
+#: Studio mock: some require a network stub, while the offline draft/animation
+#: workflows have their own focused class. A tool is only credited when the suite
+#: exists, names the tool, and passes on its own — never by declaration alone.
+#: Each mapping stores the covered tools and optional unittest targets; an empty
+#: target list runs the full sibling module.
 SELF_TEST_DELEGATE_SUITES = {
-    "test_webtools.py": ("web_fetch", "web_search", "web_download"),
-    "test_meshgen.py": ("generate_mesh",),
-    "test_imagemesh.py": ("image_to_mesh",),
+    "test_webtools.py": (("web_fetch", "web_search", "web_download"), ()),
+    "test_external_tools.py": (("browser_open", "browser_read", "browser_expand", "browser_screenshot",
+                                "youtube_search", "youtube_video_info", "youtube_get_transcript",
+                                "youtube_get_timed_transcript", "youtube_video_frame"), ()),
+    "test_meshgen.py": (("generate_mesh",), ()),
+    "test_imagemesh.py": (("image_to_mesh",), ()),
+    "test_bridge_mcp.py": (("build_rig_animation", "virtual_studio", "publish_staged_place",
+                             "compare_runtime_samples"),
+                           ("TestAnimationAndVirtualStudio", "TestPerformanceSampleComparison")),
 }
 
 
@@ -4503,11 +5298,13 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
                             "durationSec": metric.get("durationSec", 0.0),
                             "testedBy": ("isolated_mock_regression_suite" if measured else
                                          "no_end_to_end_fixture_executed")})
-    missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
+    unmeasured = {row["tool"] for row in tool_matrix if row["status"] == "not_measured"}
 
     delegate_runs = {}
-    for suite_name, tools in SELF_TEST_DELEGATE_SUITES.items():
-        pending = [tool for tool in tools if tool in missing]
+    for suite_name, (tools, test_targets) in SELF_TEST_DELEGATE_SUITES.items():
+        # A focused suite may fill a coverage gap, but must never erase a failure
+        # measured by the main regression process.
+        pending = [tool for tool in tools if tool in unmeasured]
         if not pending:
             continue
         suite_path = test_file.parent / suite_name
@@ -4517,25 +5314,31 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
         if any(tool not in suite_text for tool in pending):
             continue
         if suite_name not in delegate_runs:
+            delegate_started = time.monotonic()
             try:
+                unittest_targets = [f"{suite_path.stem}.{target}" for target in test_targets]
+                if not unittest_targets:
+                    unittest_targets = [suite_path.stem]
                 delegate = subprocess.run(
-                    [sys.executable, "-B", "-m", "unittest", suite_path.stem],
+                    [sys.executable, "-B", "-m", "unittest", *unittest_targets],
                     cwd=str(suite_path.parent), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, timeout=max(30, min(int(timeout), 900)))
-                delegate_runs[suite_name] = delegate.returncode == 0
+                delegate_runs[suite_name] = (delegate.returncode == 0,
+                                             round(time.monotonic() - delegate_started, 4))
             except Exception:  # noqa: BLE001 - a broken delegate is a failed check, not a crash
-                delegate_runs[suite_name] = False
-        if not delegate_runs[suite_name]:
+                delegate_runs[suite_name] = (False, round(time.monotonic() - delegate_started, 4))
+        delegate_passed, delegate_duration = delegate_runs[suite_name]
+        if not delegate_passed:
             continue
         for row in tool_matrix:
-            if row["tool"] in pending:
+            if row["tool"] in pending and row["status"] == "not_measured":
                 row["status"] = "pass"
                 row["testedBy"] = suite_name
+                row["durationSec"] = delegate_duration
                 # One exercised pass, evidenced by that suite: the matrix's
                 # `calls > 0` contract stays meaningful without pretending this
                 # process made the call.
                 row["calls"] = 1
-    missing = [row["tool"] for row in tool_matrix if row["status"] != "pass"]
     failed_tools = [row["tool"] for row in tool_matrix if row["status"] == "fail"]
     unmeasured_tools = [row["tool"] for row in tool_matrix if row["status"] == "not_measured"]
     passed = suite_ok and not failed_tools and smoke["status"] != "fail"
@@ -4581,8 +5384,18 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
         return webtools.handle(name, args)
 
+    if name in external_tools.EXTERNAL_TOOL_NAMES:
+        return external_tools.execute_external_tool(name, args)
+
     if name == "diagnose_connection":
-        return diagnose_connection_helper(client)
+        return diagnose_connection_helper(
+            client,
+            probe_studio=args.get("probeStudio", False),
+            inspect_installed_plugin=args.get("inspectInstalledPlugin", False),
+            dm=dm,
+            peer_id=peer_id,
+            probe_timeout_seconds=args.get("probeTimeoutSeconds", 8),
+        )
 
     if name == "list_studios":
         return client.peers()
@@ -5171,6 +5984,49 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
             "paths": args.get("paths", []),
         }, wait=20.0, dm="edit", peer_id=peer_id))
 
+    if name == "manage_plugin_handoff":
+        action = args.get("action", "capabilities")
+        if action not in ("capabilities", "publish", "inspect", "clear"):
+            raise ValueError("action must be capabilities, publish, inspect, or clear")
+        payload = {"action": action}
+        paths = args.get("paths")
+        if paths is not None:
+            if not isinstance(paths, list) or len(paths) > 200 or any(not isinstance(path, str) for path in paths):
+                raise ValueError("paths must be an array of at most 200 Instance path strings")
+            if action == "publish" and not paths:
+                raise ValueError("publish paths must be non-empty; omit paths to use current Studio selection")
+            if paths:
+                payload["paths"] = paths
+        handoff_id = args.get("handoffId")
+        if handoff_id is not None:
+            if not isinstance(handoff_id, str) or len(handoff_id) > 96:
+                raise ValueError("handoffId must be a string of at most 96 characters")
+            payload["handoffId"] = handoff_id
+        label = args.get("label")
+        if label is not None:
+            if not isinstance(label, str) or len(label) > 120:
+                raise ValueError("label must be a string of at most 120 characters")
+            payload["label"] = label
+        if action == "publish":
+            metadata = args.get("metadata", {})
+            if not isinstance(metadata, dict):
+                raise ValueError("metadata must be a JSON object")
+            try:
+                encoded_metadata = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"metadata must be JSON serializable: {exc}") from exc
+            if len(encoded_metadata.encode("utf-8")) > 16 * 1024:
+                raise ValueError("metadata exceeds the 16 KiB encoded limit")
+            payload["metadata"] = metadata
+        if action == "inspect":
+            limit = args.get("limit", 100)
+            if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
+                raise ValueError("limit must be an integer from 1 to 200")
+            payload["limit"] = limit
+        if action == "clear" and not handoff_id and not paths:
+            raise ValueError("clear requires handoffId or at least one tagged Instance path")
+        return _unwrap_job(client.submit_job("plugin_handoff", payload, wait=30.0, dm="edit", peer_id=peer_id))
+
     if name == "manage_camera":
         camera_args = {k: args[k] for k in ("path", "position", "lookAt", "fov", "distanceMultiplier") if k in args}
         camera_args["action"] = args.get("action", "get")
@@ -5340,9 +6196,25 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         return audit_onboarding_plan(args.get("milestones"), cursor=args.get("cursor", 0), limit=args.get("limit", 50))
 
     if name == "audit_localization":
-        from localization_auditor import audit_localization
-        return audit_localization(args.get("entries"), args.get("locales"),
-                                  args.get("cursor", 0), args.get("limit", 50))
+        from localization_auditor import audit_localization, audit_roblox_localization_csv
+        locales = args.get("locales")
+        cursor, limit = args.get("cursor", 0), args.get("limit", 50)
+        sources = [key for key in ("entries", "csvText", "csvPath")
+                   if key in args and args[key] is not None]
+        if len(sources) != 1:
+            raise ValueError("provide exactly one of entries, csvText, or csvPath")
+        source = sources[0]
+        if source == "entries":
+            return audit_localization(args["entries"], locales, cursor, limit)
+        csv_text = args["csvText"] if source == "csvText" else _read_localization_csv_file(args["csvPath"])
+        return audit_roblox_localization_csv(csv_text, locales, cursor, limit)
+
+    if name == "compare_runtime_samples":
+        from performance_samples import compare_performance_samples
+        return compare_performance_samples(
+            args.get("baseline"), args.get("candidate"),
+            args.get("regressionThresholdPercent", 10.0),
+        )
 
     if name == "skill_references":
         return skill_references_helper(args.get("name"), args.get("action", "list"),
@@ -5389,6 +6261,41 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
     if name == "import_audio":
         return import_audio_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "audit_wav_quality":
+        from audio_quality_auditor import audit_wav_quality
+        local_dir = safe_import_path(args["localDir"], must_exist=True)
+        if not local_dir.is_dir():
+            raise ValueError("localDir must be an existing directory")
+        return audit_wav_quality(
+            local_dir, file_limit=args.get("maxFiles", 100),
+            cursor=args.get("cursor", 0), limit=args.get("limit", 100),
+            time_budget_seconds=args.get("timeBudgetSeconds", 20),
+            silence_threshold_dbfs=args.get("silenceThresholdDbFS", -50),
+            max_edge_silence_ms=args.get("maxEdgeSilenceMs", 250),
+            max_dc_offset=args.get("maxDcOffset", 0.05))
+
+    if name == "audit_png_assets":
+        from png_asset_auditor import audit_png_assets
+        local_dir = safe_import_path(args["localDir"], must_exist=True)
+        if not local_dir.is_dir():
+            raise ValueError("localDir must be an existing directory")
+        return audit_png_assets(
+            local_dir, file_limit=args.get("maxFiles", 100),
+            cursor=args.get("cursor", 0), limit=args.get("limit", 100),
+            time_budget_seconds=args.get("timeBudgetSeconds", 20),
+            max_dimension=args.get("maxDimension", 4096),
+            max_pixels=args.get("maxPixels", 8_388_608))
+
+    if name == "audit_datastore_safety":
+        from datastore_auditor import audit_datastore_safety
+        local_dir = safe_import_path(args["localDir"], must_exist=True)
+        if not local_dir.is_dir():
+            raise ValueError("localDir must be an existing directory")
+        return audit_datastore_safety(
+            local_dir, file_limit=args.get("maxFiles", 500),
+            cursor=args.get("cursor", 0), limit=args.get("limit", 100),
+            time_budget_seconds=args.get("timeBudgetSeconds", 20))
 
     if name == "import_rbxmx":
         return import_rbxmx_helper(client=client, args=args, peer_id=peer_id)
@@ -5505,8 +6412,37 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     if name == "audit_network_security":
         return audit_network_security_helper(client=client, args=args, peer_id=peer_id)
 
+    if name == "audit_luau_module_graph":
+        from luau_dependency_auditor import audit_luau_module_graph
+        local_dir = safe_import_path(args["localDir"], must_exist=True)
+        if not local_dir.is_dir():
+            raise ValueError("localDir must be an existing directory")
+        return audit_luau_module_graph(
+            local_dir, file_limit=args.get("maxFiles", 500),
+            cursor=args.get("cursor", 0), limit=args.get("limit", 100),
+            time_budget_seconds=args.get("timeBudgetSeconds", 20))
+
+    if name == "audit_luau_api_compatibility":
+        from luau_api_auditor import audit_luau_api_compatibility
+        local_dir = safe_import_path(args["localDir"], must_exist=True)
+        if not local_dir.is_dir():
+            raise ValueError("localDir must be an existing directory")
+        return audit_luau_api_compatibility(
+            local_dir, file_limit=args.get("maxFiles", 500),
+            cursor=args.get("cursor", 0), limit=args.get("limit", 100),
+            time_budget_seconds=args.get("timeBudgetSeconds", 20))
+
     if name == "build_cutscene_sequence":
         return build_cutscene_sequence_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "build_rig_animation":
+        return build_rig_animation_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "virtual_studio":
+        return virtual_studio_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "publish_staged_place":
+        return publish_staged_place_helper(args=args)
 
     if name == "generate_ui_theme_pack":
         return generate_ui_theme_pack_helper(client=client, args=args, peer_id=peer_id)
@@ -7575,6 +8511,19 @@ def search_assets_helper(query: str = "", asset_type: str = "any", category: str
     registry = json.loads(registry_path.read_text(encoding="utf-8"))
     if registry.get("schemaVersion") != 1 or not isinstance(registry.get("assets"), list):
         raise ValueError("Unsupported local asset registry schema")
+    repo_root = registry_path.parents[2]
+    sources_path = registry_path.with_name("sources.json")
+    source_map = {}
+    source_warnings = []
+    try:
+        source_doc = json.loads(sources_path.read_text(encoding="utf-8"))
+        if (not isinstance(source_doc, dict) or source_doc.get("schemaVersion") != 1
+                or not isinstance(source_doc.get("sources"), list)):
+            raise ValueError("unsupported source declarations schema")
+        source_map = {row["id"]: row for row in source_doc["sources"]
+                      if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    except (OSError, json.JSONDecodeError, ValueError):
+        source_warnings.append("Pinned source/license declarations could not be loaded; treat rights as unverified")
     terms = [part.casefold() for part in str(query or "").split() if part]
     filtered = []
     for item in registry["assets"]:
@@ -7594,7 +8543,7 @@ def search_assets_helper(query: str = "", asset_type: str = "any", category: str
         result = {key: item.get(key) for key in (
             "name", "path", "assetType", "category", "sourceId", "sourceUrl",
             "sourceCommit", "license", "provenance", "sha256", "bytes",
-            "thumbnail", "thumbnailKind", "upstreamPath", "derivation",
+            "thumbnail", "thumbnailKind", "upstreamPath", "upstreamBlobSha1", "derivation",
         )}
         path = Path(str(item.get("path", "")))
         parts = path.parts
@@ -7610,6 +8559,72 @@ def search_assets_helper(query: str = "", asset_type: str = "any", category: str
     page_size = max(1, min(100, int(limit)))
     page = filtered[start:start + page_size]
     next_cursor = start + len(page) if start + len(page) < len(filtered) else None
+    source_license_evidence = []
+    warnings = list(source_warnings)
+    page_source_ids = sorted({str(row.get("sourceId")) for row in page if row.get("sourceId")})
+
+    def evidence_file(source: dict, path_key: str, hash_key: str) -> dict:
+        relative = source.get(path_key)
+        expected = source.get(hash_key)
+        record = {"path": relative, "sha256": expected, "status": "not_recorded"}
+        if not isinstance(relative, str) or not relative:
+            return record
+        if expected is None or expected == "":
+            record["status"] = "reference_only"
+            return record
+        if not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected):
+            record["status"] = "invalid_hash_reference"
+            return record
+        try:
+            local_file = safe_local_path(repo_root, relative, must_exist=True, allow_dir=False)
+            actual = hashlib.sha256(local_file.read_bytes()).hexdigest()
+        except (OSError, ValueError):
+            record["status"] = "missing_or_unsafe"
+            return record
+        record["status"] = "local_hash_match" if actual == expected else "local_hash_mismatch"
+        if actual != expected:
+            record["actualSha256"] = actual
+        return record
+
+    for source_id in page_source_ids:
+        source = source_map.get(source_id)
+        if not isinstance(source, dict):
+            source_license_evidence.append({"sourceId": source_id, "status": "missing_declaration"})
+            warnings.append(f"No pinned source/license declaration was found for {source_id}; treat rights as unverified")
+            continue
+        license_evidence = evidence_file(source, "licenseEvidence", "licenseEvidenceSha256")
+        source_evidence = evidence_file(source, "sourceEvidence", "sourceEvidenceSha256")
+        generated_reference_only = source_id == "arena-generated" and source_evidence["status"] == "reference_only"
+        if source_evidence["status"] != "local_hash_match" and not generated_reference_only:
+            warnings.append(f"Pinned source documentation for {source_id} is missing or hash-mismatched")
+        if source.get("repositoryLicenseMetadata") == "NOASSERTION":
+            warnings.append(f"{source_id} repository metadata is NOASSERTION; the basis is its pinned human-readable license/source evidence")
+        asset_licenses = sorted({str(row.get("license")) for row in page
+                                 if row.get("sourceId") == source_id and row.get("license")})
+        declared_license = source.get("license")
+        if asset_licenses and any(value != declared_license for value in asset_licenses):
+            status = "license_declaration_mismatch"
+            warnings.append(f"Registry license for {source_id} differs from its source declaration; treat rights as unverified")
+        elif license_evidence["status"] != "local_hash_match":
+            status = license_evidence["status"]
+            warnings.append(f"Pinned license evidence for {source_id} is not a local hash match; treat rights as unverified")
+        else:
+            status = "local_license_hash_match"
+        source_license_evidence.append({
+            "sourceId": source_id,
+            "author": source.get("author"),
+            "declaredLicense": declared_license,
+            "assetLicenses": asset_licenses,
+            "repository": source.get("repository") or source.get("homepage"),
+            "pinnedCommit": source.get("commit"),
+            "repositoryLicenseMetadata": source.get("repositoryLicenseMetadata"),
+            "licenseEvidence": license_evidence,
+            "sourceEvidence": source_evidence,
+            "evidenceNote": source.get("evidenceNote"),
+            "status": status,
+            "scope": "Upstream-source license evidence only; not proof of ownership or permission for a separate Roblox cloud asset ID.",
+        })
+
     return {
         "ok": True,
         "query": str(query or ""),
@@ -7619,7 +8634,8 @@ def search_assets_helper(query: str = "", asset_type: str = "any", category: str
         "nextCursor": next_cursor,
         "hasMore": next_cursor is not None,
         "results": page,
-        "warnings": [],
+        "sourceLicenseEvidence": source_license_evidence,
+        "warnings": warnings,
     }
 
 
@@ -8305,6 +9321,7 @@ def capture_viewport_helper(client: BridgeClient, args: dict, peer_id: str = Non
         yaw_offset_deg=yaw_offset,
         pitch_offset_deg=pitch_offset,
         zoom=zoom,
+        quality=args.get("quality", "high"),
     )
     if args.get("saveFile"):
         sp = safe_import_path(args["saveFile"], must_exist=False,
@@ -8378,7 +9395,8 @@ def render_offline_helper(client: BridgeClient, args: dict, peer_id: str = None,
         gui_nodes = tree.get("children", []) if tree.get("className") in ("StarterGui", "PlayerGui") else [tree]
         world = {"name": "Workspace", "className": "Workspace", "children": []}
         png, meta = render_scene_png(world, gui_tree=gui_nodes, width=width, height=height,
-                                     include_hud=True, show_labels=False, show_grid=False)
+                                     include_hud=True, show_labels=False, show_grid=False,
+                                     quality=args.get("quality", "high"))
         has_live_bounds = _has_absolute_measurements(gui_nodes)
         meta["measuredFrom"] = "client" if dm == "client" and has_live_bounds else "derived"
         meta.setdefault("safeArea", [])
@@ -8423,6 +9441,7 @@ def render_offline_helper(client: BridgeClient, args: dict, peer_id: str = None,
             explicit_look_at=tuple(camera["target"]) if camera.get("target") else None,
             explicit_ortho=bool(camera.get("ortho", False)), fov_deg=float(camera.get("fov", 70)),
             include_hud=bool(args.get("includeHud", False)), show_labels=False,
+            quality=args.get("quality", "high"),
         )
         meta["source"] = source
         meta["measuredFrom"] = "client" if source == "exported_tree" and _has_absolute_measurements(gui_nodes) else "derived"
@@ -8695,36 +9714,175 @@ def generate_mesh_helper(client: BridgeClient, args: dict, peer_id: str = None) 
 
 
 def perf_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    max_depth = 20
+    max_children = 500
     root = _unwrap_job(client.submit_job("inspect", {
         "path": args.get("path", "Workspace"),
-        "depth": 20,
-        "maxChildren": 500,
+        "depth": max_depth,
+        "maxChildren": max_children,
         "includeProperties": True,
         "includeStructured": True,
         "includeStructuredDescendants": True,
         "descendantSummary": True,
     }, wait=60.0, dm="edit", peer_id=peer_id))
-    counts, meshes, models, unanchored, bad_queries, total = {}, 0, 0, 0, 0, 0
-    stack = [root]
+    if not isinstance(root, dict):
+        raise RuntimeError("perf_audit received an invalid inspect result")
+
+    part_classes = (
+        "Part", "MeshPart", "WedgePart", "CornerWedgePart", "UnionOperation",
+        "TrussPart", "SpawnLocation", "Seat", "VehicleSeat",
+    )
+    observed_classes = {}
+    unanchored = bad_queries = observed_parts = nodes_inspected = 0
+    child_limit_indicators = depth_limited_nodes = 0
+    stack = [(root, 0)]
     while stack:
-        node = stack.pop()
-        total += 1
-        cls = node.get("className", "Instance")
-        counts[cls] = counts.get(cls, 0) + 1
-        props = {**(node.get("properties") or {}), **(node.get("structuredProperties") or {})}
-        if cls == "MeshPart":
-            meshes += 1
-        if cls == "Model":
-            models += 1
-        if cls in ("Part", "MeshPart", "WedgePart", "CornerWedgePart", "UnionOperation", "TrussPart", "SpawnLocation", "Seat", "VehicleSeat"):
+        node, depth = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        nodes_inspected += 1
+        cls = node.get("className") or "Instance"
+        observed_classes[cls] = observed_classes.get(cls, 0) + 1
+        raw_properties = node.get("properties")
+        raw_structured = node.get("structuredProperties")
+        props = {}
+        if isinstance(raw_properties, dict):
+            props.update(raw_properties)
+        if isinstance(raw_structured, dict):
+            props.update(raw_structured)
+        if cls in part_classes:
+            observed_parts += 1
             if props.get("Anchored") is False or str(props.get("Anchored")).lower() == "false":
                 unanchored += 1
-            if (props.get("CanQuery") is False or str(props.get("CanQuery")).lower() == "false") and (props.get("CanCollide") is True or str(props.get("CanCollide")).lower() == "true"):
+            if ((props.get("CanQuery") is False or str(props.get("CanQuery")).lower() == "false")
+                    and (props.get("CanCollide") is True or str(props.get("CanCollide")).lower() == "true")):
                 bad_queries += 1
-        stack.extend(node.get("children") or [])
-    part_count = sum(counts.get(c, 0) for c in ("Part", "MeshPart", "WedgePart", "CornerWedgePart", "UnionOperation", "TrussPart", "SpawnLocation", "Seat", "VehicleSeat"))
-    risk = "high" if part_count >= 8000 else "elevated" if part_count >= 3000 or meshes >= 1500 else "moderate" if part_count >= 1000 else "low"
-    return {"ok": True, "partCount": part_count, "triangleCount": None, "uniqueMeshCount": meshes, "textureMemoryEstimateMB": None, "modelCount": models, "unanchoredCount": unanchored, "canQueryCanCollideMisuse": bad_queries, "streamingEnabled": (root.get("structuredProperties") or {}).get("StreamingEnabled"), "mobileVerdict": risk, "warnings": ["Triangle counts and texture memory require mesh/texture metadata not exposed by the plugin."]}
+
+        children = node.get("children")
+        if not isinstance(children, list):
+            children = []
+        child_count = node.get("childCount")
+        known_child_count = (isinstance(child_count, int) and not isinstance(child_count, bool)
+                             and child_count >= 0)
+        missing_children = known_child_count and child_count > len(children)
+        if missing_children and depth >= max_depth:
+            depth_limited_nodes += 1
+        elif missing_children or node.get("childrenTruncated") is True:
+            child_limit_indicators += 1
+        stack.extend((child, depth + 1) for child in children)
+
+    # The plugin's descendant summary uses GetDescendants(), while the serialized
+    # hierarchy above is deliberately bounded. Validate the summary before using it
+    # so a malformed/older response cannot make a partial count look complete.
+    raw_total_descendants = root.get("totalDescendants")
+    raw_class_counts = root.get("descendantClasses")
+    valid_total = (isinstance(raw_total_descendants, int)
+                   and not isinstance(raw_total_descendants, bool)
+                   and raw_total_descendants >= 0)
+    valid_class_counts = isinstance(raw_class_counts, dict) and all(
+        isinstance(class_name, str)
+        and isinstance(count, int)
+        and not isinstance(count, bool)
+        and count >= 0
+        for class_name, count in raw_class_counts.items()
+    )
+    class_summary_complete = bool(
+        valid_total and valid_class_counts
+        and sum(raw_class_counts.values()) == raw_total_descendants
+    )
+    descendant_class_counts = raw_class_counts if class_summary_complete else {}
+
+    root_class = root.get("className") or "Instance"
+    if class_summary_complete:
+        meshes = descendant_class_counts.get("MeshPart", 0) + int(root_class == "MeshPart")
+        models = descendant_class_counts.get("Model", 0) + int(root_class == "Model")
+        part_count = sum(descendant_class_counts.get(class_name, 0) for class_name in part_classes)
+        part_count += int(root_class in part_classes)
+        serialized_descendant_classes = dict(observed_classes)
+        serialized_descendant_classes[root_class] -= 1
+        if serialized_descendant_classes[root_class] == 0:
+            del serialized_descendant_classes[root_class]
+        hierarchy_complete = (
+            nodes_inspected - 1 == raw_total_descendants
+            and serialized_descendant_classes == descendant_class_counts
+        )
+        property_metrics_complete = observed_parts == part_count
+        counts_source = "descendant_class_summary"
+        if part_count >= 8000:
+            risk = "high"
+        elif part_count >= 3000 or meshes >= 1500:
+            risk = "elevated"
+        elif part_count >= 1000:
+            risk = "moderate"
+        else:
+            risk = "low"
+    else:
+        meshes = observed_classes.get("MeshPart", 0)
+        models = observed_classes.get("Model", 0)
+        part_count = sum(observed_classes.get(class_name, 0) for class_name in part_classes)
+        property_metrics_complete = None
+        hierarchy_complete = None
+        counts_source = "bounded_inspected_hierarchy"
+        risk = "unmeasured"
+
+    incomplete_reasons = []
+    if not class_summary_complete:
+        incomplete_reasons.append("descendant_summary_unavailable_or_inconsistent")
+    if depth_limited_nodes:
+        incomplete_reasons.append("depth_limit")
+    if child_limit_indicators and (not class_summary_complete or not hierarchy_complete):
+        incomplete_reasons.append("child_limit")
+    if class_summary_complete and not hierarchy_complete and not (depth_limited_nodes or child_limit_indicators):
+        incomplete_reasons.append("serialized_hierarchy_mismatch")
+    if class_summary_complete and not property_metrics_complete:
+        incomplete_reasons.append("part_property_coverage_incomplete")
+
+    warnings = ["Triangle counts and texture memory require mesh/texture metadata not exposed by the plugin."]
+    if not class_summary_complete:
+        warnings.append(
+            "Descendant class counts are missing or inconsistent; partCount/modelCount/uniqueMeshCount "
+            "reflect only the bounded returned hierarchy and mobileVerdict is unmeasured."
+        )
+    elif not property_metrics_complete:
+        warnings.append(
+            f"Instance-property checks cover {observed_parts} of {part_count} part instances; "
+            "unanchoredCount and canQueryCanCollideMisuse reflect only the inspected subset."
+        )
+    if class_summary_complete and not hierarchy_complete and property_metrics_complete:
+        warnings.append(
+            "The serialized hierarchy does not match the descendant summary, but the class summary "
+            "and recognized part-property coverage are complete."
+        )
+
+    return {
+        "ok": True,
+        "partCount": part_count,
+        "triangleCount": None,
+        "uniqueMeshCount": meshes,
+        "textureMemoryEstimateMB": None,
+        "modelCount": models,
+        "unanchoredCount": unanchored,
+        "canQueryCanCollideMisuse": bad_queries,
+        "streamingEnabled": (root.get("structuredProperties") or {}).get("StreamingEnabled"),
+        "mobileVerdict": risk,
+        "coverage": {
+            "complete": bool(class_summary_complete and hierarchy_complete and property_metrics_complete),
+            "classSummaryComplete": class_summary_complete,
+            "hierarchyComplete": hierarchy_complete,
+            "propertyMetricsComplete": property_metrics_complete,
+            "countsSource": counts_source,
+            "totalDescendants": raw_total_descendants if class_summary_complete else None,
+            "descendantsInspected": max(0, nodes_inspected - 1),
+            "partsTotal": part_count if class_summary_complete else None,
+            "partsInspected": observed_parts,
+            "maxDepth": max_depth,
+            "maxChildrenPerNode": max_children,
+            "childLimitIndicators": child_limit_indicators,
+            "depthLimitedNodes": depth_limited_nodes,
+            "incompleteReasons": incomplete_reasons,
+        },
+        "warnings": warnings,
+    }
 
 
 def audit_3d_scene_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
@@ -8891,12 +10049,29 @@ def open_cloud_action_helper(args: dict) -> dict:
         pid = int(args["placeId"])
         # v6.1.0 (P0-S4): this read any local file the bridge user could open and
         # uploaded it to Roblox's API — an exfiltration primitive dressed as a
-        # publish step (`placeFile:"~/.ssh/id_rsa"`). Import roots only, and the
-        # extension is now checked instead of merely sniffed.
-        pfile = safe_import_path(args["placeFile"], suffixes=(".rbxlx", ".rbxl"))
-        if not pfile.is_file():
-            raise FileNotFoundError(f"Place file not found: {pfile}")
-        raw = pfile.read_bytes()
+        # publish step (`placeFile:"~/.ssh/id_rsa"`). Ordinary calls stay confined
+        # to import roots. The staged publisher supplies a private byte snapshot so
+        # its generated artifact can live in a configured state directory without
+        # reopening a mutable path during the upload.
+        generated_bytes = args.get("_generatedPlaceBytes")
+        if generated_bytes is not None:
+            if not isinstance(generated_bytes, bytes):
+                raise ValueError("generated place artifact must be a byte snapshot")
+            pfile = Path(args["placeFile"])
+            if pfile.suffix.lower() != ".rbxlx":
+                raise ValueError("generated staged-place artifacts must use the .rbxlx format")
+            raw = generated_bytes
+        else:
+            pfile = safe_import_path(args["placeFile"], suffixes=(".rbxlx", ".rbxl"))
+            if not pfile.is_file():
+                raise FileNotFoundError(f"Place file not found: {pfile}")
+            raw = pfile.read_bytes()
+        expected_sha256 = args.get("expectedSha256")
+        if expected_sha256 is not None:
+            if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+                raise ValueError("expectedSha256 must be a 64-character lowercase SHA-256 digest")
+            if hashlib.sha256(raw).hexdigest() != expected_sha256:
+                raise ValueError("place artifact SHA-256 changed; no upload was attempted")
         vtype = args.get("versionType") or "Saved"
         ctype = "application/xml" if pfile.suffix.lower() == ".rbxlx" else "application/octet-stream"
         url = f"https://apis.roblox.com/universes/v1/{uid}/places/{pid}/versions?versionType={quote(vtype)}"
@@ -10816,6 +11991,200 @@ def build_cutscene_sequence_helper(client: BridgeClient, args: dict, peer_id: st
         "rigTree": rig_tree,
         "moduleSource": module_source,
         "builtInStudio": built_in_studio,
+    }
+
+
+def build_rig_animation_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """Create a bounded Motor6D clip, validating its Luau before any Studio write."""
+    import animation_workbench
+
+    result = animation_workbench.build_animation(args)
+    source = result["moduleSource"]
+    syntax = check_luau_source(source, result["moduleName"] + ".lua")
+    if args.get("installInStudio") and (not syntax.get("toolchainAvailable") or syntax.get("undefinedGlobals")):
+        syntax = _check_with_fallback(client, source, result["moduleName"] + ".lua", dm="edit", peer_id=peer_id)
+    measured = bool((syntax.get("checksPerformed") or {}).get("syntax") or syntax.get("backend") == "studio-loadstring")
+    if syntax.get("syntaxOk") is False and measured:
+        raise ValueError("generated animation module failed Luau syntax validation: " + "; ".join(syntax.get("compileErrors") or []))
+    if args.get("installInStudio") and syntax.get("undefinedGlobals"):
+        names = sorted({str(item.get("symbol")) for item in syntax["undefinedGlobals"] if isinstance(item, dict)})
+        raise ValueError("generated animation module has undefined globals: " + ", ".join(names))
+
+    warnings = list(result.get("warnings") or [])
+    if not measured:
+        warnings.append("Luau syntax validation was unavailable; generated source was not proven to compile.")
+    elif syntax.get("warnings"):
+        warnings.extend(str(item) for item in syntax["warnings"])
+
+    result["syntaxCheck"] = {
+        "status": "pass" if measured and syntax.get("syntaxOk") is True else "unavailable",
+        "backend": syntax.get("backend"),
+        "checksPerformed": syntax.get("checksPerformed") or {},
+        "compileErrors": syntax.get("compileErrors") or [],
+    }
+    result["installedInStudio"] = False
+    result["studioPath"] = None
+    if args.get("installInStudio"):
+        if client is None or not client.health().get("studio_connected"):
+            raise NoPeerError("edit")
+        _unwrap_job(client.submit_job("write_script", {
+            "parent": "ReplicatedStorage",
+            "name": result["moduleName"],
+            "className": "ModuleScript",
+            "source": source,
+            "replaceInstance": True,
+        }, note=f"animation_workbench:{result['name']}", wait=30.0, dm="edit", peer_id=peer_id))
+        result["installedInStudio"] = True
+        result["studioPath"] = "ReplicatedStorage." + result["moduleName"]
+    result["warnings"] = list(dict.fromkeys(warnings))
+    result["ok"] = True
+    return result
+
+
+def virtual_studio_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """MCP wrapper for the local offline staging workspace."""
+    import base64 as _b64
+    import virtual_studio
+
+    action = args.get("action", "list")
+    if action == "create":
+        return virtual_studio.create_stage(
+            args.get("name"), services=args.get("services"), tree=args.get("tree"))
+    if action == "clone":
+        return virtual_studio.clone_stage(args["stageId"], name=args.get("name"))
+    if action == "update":
+        return virtual_studio.update_stage(
+            args["stageId"], services=args.get("services"), tree=args.get("tree"))
+    if action == "list":
+        return virtual_studio.list_stages()
+    if action == "inspect":
+        return virtual_studio.inspect_stage(
+            args["stageId"], service=args.get("service"),
+            include_source=bool(args.get("includeSource", False)))
+    if action == "instance_inventory":
+        return virtual_studio.instance_inventory(
+            args["stageId"], cursor=args.get("cursor", 0), limit=args.get("limit", 100),
+            service=args.get("service"), class_name=args.get("className"),
+            name_contains=args.get("nameContains"), tag=args.get("tag"))
+    if action == "script_inventory":
+        return virtual_studio.script_inventory(
+            args["stageId"], cursor=args.get("cursor", 0), limit=args.get("limit", 100))
+    if action == "dependency_audit":
+        return virtual_studio.audit_stage_dependencies(
+            args["stageId"], cursor=args.get("cursor", 0), limit=args.get("limit", 100),
+            script_limit=args.get("scriptLimit", virtual_studio.MAX_SCRIPTS_DEFAULT),
+            time_budget_seconds=args.get("timeBudgetSeconds", 20))
+    if action == "audit_assets":
+        return virtual_studio.audit_staged_assets(args["stageId"], limit=args.get("limit", 50))
+    if action == "security_audit":
+        return virtual_studio.audit_stage_security(
+            args["stageId"], cursor=args.get("cursor", 0), limit=args.get("limit", 100),
+            script_limit=args.get("scriptLimit", virtual_studio.MAX_SCRIPTS_DEFAULT),
+            time_budget_seconds=args.get("timeBudgetSeconds", 20))
+    if action == "manifest":
+        return virtual_studio.stage_manifest(args["stageId"])
+    if action == "save_manifest":
+        return virtual_studio.save_stage_manifest(args["stageId"])
+    if action == "verify_manifest":
+        return virtual_studio.verify_saved_manifest(args["stageId"], args["manifestSha256"])
+    if action == "verify_export":
+        return virtual_studio.verify_export(args["stageId"])
+    if action == "diff":
+        return virtual_studio.diff_stages(
+            args["baseStageId"], args["stageId"], limit=args.get("limit", 100),
+            include_values=args.get("includeValues", False))
+    if action == "restore":
+        return virtual_studio.restore_stage(
+            args["stageId"], args["baseStageId"], args["expectedHash"],
+            args["expectedBaseHash"], args.get("confirmRestore"))
+    if action == "simulate":
+        return virtual_studio.simulate_stage(
+            args["stageId"], luau_check=check_luau_source,
+            script_limit=int(args.get("scriptLimit", virtual_studio.MAX_SCRIPTS_DEFAULT)),
+            time_budget_seconds=float(args.get("timeBudgetSeconds", virtual_studio.MAX_SCRIPT_TIME_DEFAULT)))
+    if action == "render":
+        png, meta = virtual_studio.render_stage(
+            args["stageId"], width=int(args.get("width", 680)),
+            height=int(args.get("height", 360)), preset=args.get("preset", "perspective"),
+            quality=args.get("quality", "balanced"),
+            include_hud=bool(args.get("includeHud", True)),
+            show_labels=bool(args.get("showLabels", True)),
+            show_grid=bool(args.get("showGrid", True)),
+            yaw=float(args.get("yaw", 0.0)), pitch=float(args.get("pitch", 0.0)),
+            zoom=float(args.get("zoom", 1.0)))
+        meta["_mcp_image_png_b64"] = _b64.b64encode(png).decode("ascii")
+        return meta
+    if action == "export":
+        output_file = None
+        if args.get("outputFile"):
+            output_file = str(safe_import_path(args["outputFile"], must_exist=False, suffixes=(".rbxlx",)))
+        return virtual_studio.export_stage(args["stageId"], output_file=output_file)
+    if action == "delete":
+        return virtual_studio.delete_stage(args["stageId"])
+    raise ValueError(f"Unsupported virtual_studio action: {action}")
+
+
+def publish_staged_place_helper(args: dict) -> dict:
+    """Re-simulate a reviewed stage, then make an explicit Open Cloud upload."""
+    import virtual_studio
+
+    stage_id = args["stageId"]
+    expected_hash = args["expectedHash"]
+    version_type = args.get("versionType", "Saved")
+    if version_type not in ("Saved", "Published"):
+        raise ValueError("versionType must be Saved or Published")
+    if not (os.environ.get("ROBLOX_OPEN_CLOUD_API_KEY") or "").strip():
+        raise ValueError("ROBLOX_OPEN_CLOUD_API_KEY is not configured on the bridge host; no file was exported or uploaded")
+    virtual_studio.publish_preflight(stage_id, expected_hash, args.get("confirmPublish"))
+    fresh = virtual_studio.simulate_stage(stage_id, luau_check=check_luau_source)
+    if not fresh.get("simulation", {}).get("passed"):
+        problems = fresh.get("simulation", {}).get("errors") or []
+        short = "; ".join(str(item.get("message") or item.get("code")) for item in problems[:4])
+        raise ValueError("fresh virtual preflight failed; place was not uploaded" + (": " + short if short else ""))
+    virtual_studio.publish_preflight(stage_id, expected_hash, True)
+    artifact_path = virtual_studio._state_root() / f"{stage_id}-{expected_hash}-{uuid.uuid4().hex[:12]}.rbxlx"
+    if artifact_path.is_symlink():
+        raise ValueError("staged publish artifact path is a symlink; place was not uploaded")
+    artifact = virtual_studio.export_stage(stage_id, output_file=str(artifact_path))
+    if artifact.get("contentHash") != expected_hash:
+        raise ValueError("stage content changed during release preparation; place was not uploaded")
+    try:
+        artifact_bytes = Path(artifact["outputFile"]).read_bytes()
+    except OSError as exc:
+        raise ValueError(f"could not read the exported place artifact; place was not uploaded: {exc}") from exc
+    artifact_sha256 = hashlib.sha256(artifact_bytes).hexdigest()
+    if (artifact.get("artifactSha256") != artifact_sha256 or
+            artifact.get("bytes") != len(artifact_bytes)):
+        raise ValueError("exported place artifact changed after serialization; place was not uploaded")
+    # Revalidate after export. Updates that happen during release preparation
+    # invalidate their receipts; edits after this check cannot change the private
+    # byte snapshot handed to Open Cloud below.
+    virtual_studio.publish_preflight(stage_id, expected_hash, True)
+    cloud = open_cloud_action_helper({
+        "action": "publish_place",
+        "universeId": args["universeId"],
+        "placeId": args["placeId"],
+        "placeFile": artifact["outputFile"],
+        "expectedSha256": artifact_sha256,
+        "_generatedPlaceBytes": artifact_bytes,
+        "versionType": version_type,
+    })
+    return {
+        "ok": 200 <= int(cloud.get("status", 0)) < 300,
+        "stageId": stage_id,
+        "contentHash": expected_hash,
+        "universeId": args["universeId"],
+        "placeId": args["placeId"],
+        "versionType": version_type,
+        "artifact": {"path": artifact["outputFile"], "bytes": artifact["bytes"],
+                     "sha256": artifact_sha256},
+        "openCloud": cloud,
+        "warnings": [
+            "This action uploads the staged place file; it does not run Roblox Studio or a production playtest.",
+            "A Published version is public/live according to the target experience's Roblox settings."
+            if version_type == "Published" else
+            "Saved creates a saved place version; it is not an automatic public release.",
+        ],
     }
 
 

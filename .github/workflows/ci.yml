@@ -178,5 +178,8 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Compile and test curated browser guard
+        run: make browser-guard-test
+
       - name: XSS/CSP contract, action delegation and token-free URLs
         run: make harness

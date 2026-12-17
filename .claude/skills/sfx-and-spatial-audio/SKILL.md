@@ -28,3 +28,4 @@ Use this skill to source, synthesize, and wire crisp gameplay sound effects (UI 
 
 ## Verification
 - Test synthesized or imported sounds using `synthesize_sound_effect` or `import_audio`, and verify zero broken `SoundId` warnings in `get_console_output`.
+- A successful load and clean output do not prove the mix is audible, balanced, or permitted for every player; listen in the target client/experience and report untested devices.

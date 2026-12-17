@@ -58,3 +58,8 @@ Protect valuable game state while keeping the loop fair. Anything that grants, s
 - Server validation rules.
 - Abuse cases prevented, with the forged payloads that were rejected.
 - Remaining risks and manual purchase tests for the human.
+
+## Verification
+
+- Map the value source-to-sink, run `luau_check`, and use isolated test data in Studio. With a server and multiple clients where available, test valid, forged, unaffordable, out-of-range, rate-limited, and replayed requests; exercise duplicate receipts and save/rejoin failure paths; confirm authoritative balances/inventory and server output.
+- Static searches, mocks, and a single-client session cannot prove complete value-flow coverage, live receipt behavior, or multi-server DataStore durability. Report the test store/environment and every untested path; do not alter production value or data without explicit authorization.
