@@ -903,7 +903,11 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 .facility-abnormality-art{position:relative;display:grid;place-items:center;height:108px;margin:2px 0 4px;overflow:hidden;
   border:1px solid rgba(190,169,129,.12);border-radius:8px;background:radial-gradient(ellipse at 50% 80%,rgba(145,117,61,.17),transparent 68%),linear-gradient(180deg,rgba(23,29,33,.65),rgba(6,9,11,.75))}
 .facility-abnormality-art::after{content:"";position:absolute;inset:0;pointer-events:none;opacity:.13;background:repeating-linear-gradient(0deg,transparent 0 3px,rgba(255,255,255,.15) 4px,transparent 5px)}
-.facility-abnormality-art img{max-width:100%;max-height:106px;object-fit:contain;image-rendering:pixelated;filter:drop-shadow(0 7px 9px rgba(0,0,0,.5))}
+.facility-art-glyph{position:relative;display:grid;place-items:center;width:76px;height:76px;border:1px solid currentColor;border-radius:50%;background:radial-gradient(circle,rgba(255,255,255,.08),rgba(255,255,255,.015) 62%,transparent 68%);color:#d8c58f;font:700 42px/1 Georgia,serif;text-shadow:0 0 16px currentColor;filter:drop-shadow(0 7px 9px rgba(0,0,0,.5))}
+.facility-art-glyph::before{content:"";position:absolute;inset:7px;border:1px dashed currentColor;border-radius:inherit;opacity:.35;pointer-events:none}
+.facility-art-glyph.motif-ink-gull{color:#b9d2d1;border-radius:46% 54% 58% 42%}
+.facility-art-glyph.motif-porcelain-choir{color:#e3d5ae;box-shadow:inset 0 0 0 7px rgba(227,213,174,.06),0 0 22px rgba(227,213,174,.12)}
+.facility-art-glyph.motif-root-watcher{color:#a9c489;border-radius:42% 58% 45% 55%;transform:rotate(-8deg)}
 .facility-abnormality-art.is-breached{border-color:rgba(243,77,62,.66);background:radial-gradient(ellipse at center,rgba(147,31,25,.26),rgba(20,8,8,.75))}
 .facility-art-stamp{position:absolute;right:5px;bottom:5px;z-index:2;padding:3px 5px;border:1px solid rgba(210,177,105,.28);border-radius:4px;background:rgba(7,8,9,.84);color:#dfc487;font:800 7px ui-monospace,monospace;letter-spacing:.08em}
 .facility-abnormality-art.is-breached .facility-art-stamp{border-color:rgba(246,91,72,.56);color:#ff998a}

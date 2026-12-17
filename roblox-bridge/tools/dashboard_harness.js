@@ -957,14 +957,11 @@ check('Facility is separate, interactive, accessible, and backed by live AgentBu
   assert(/PUBLIC INTENT/.test(src) && /m\.meta\.kind==='public_intent'/.test(src), 'only explicitly authored public intent may receive that timeline label');
   assert(/toLocaleString\(\)/.test(src) && /dateTime/.test(src), 'timeline entries need human-readable and machine-readable timestamps');
   assert(/task\.resultPreview/.test(src), 'task details should show the actual board result preview');
-  for (const name of ['anomaly-ink-gull.png', 'anomaly-porcelain-choir.png', 'anomaly-root-watcher.png']) {
-    const imagePath = path.join(STATIC, 'images', name);
-    assert(fs.existsSync(imagePath), 'original Facility sprite is missing: ' + name);
-    const png = fs.readFileSync(imagePath);
-    assert(png.toString('ascii', 1, 4) === 'PNG' && png.readUInt32BE(16) === 320 && png.readUInt32BE(20) === 320,
-      'Facility sprite must be a local 320 x 320 PNG: ' + name);
-  }
-  return 'real task actions; manager day/quota/equipment loop; breach alarms; local sprites; safe, accessible DOM';
+  assert(/FACILITY_MOTIFS/.test(src) && /facility-art-glyph/.test(src) && /motif\.mark/.test(src)
+    && /facility-art-glyph\.motif-ink-gull/.test(css) && /facility-art-glyph\.motif-porcelain-choir/.test(css)
+    && /facility-art-glyph\.motif-root-watcher/.test(css), 'abstract CSS chamber motifs are incomplete');
+  assert(!/\/static\/images\/anomaly-[^'"\s]+\.png/.test(src), 'Facility must not depend on unreviewed artwork files');
+  return 'real task actions; manager day/quota/equipment loop; breach alarms; abstract local motifs; safe, accessible DOM';
 });
 
 check('workflow canvas surfaces truncation and requests bounded pages', () => {
@@ -1275,7 +1272,7 @@ check('Facility composer emits risk-tagged AgentBus work with enforceable steps'
   let emptyRejected = false;
   try { fac.buildFacilityTaskPayload({ title: '  ' }); } catch (_) { emptyRejected = true; }
   assert(emptyRejected, 'empty abnormality designation was accepted');
-  return 'risk class, local sprite profile, manager day, assignment, directive, default/custom subtasks and review criteria';
+  return 'risk class, local chamber motif, manager day, assignment, directive, default/custom subtasks and review criteria';
 });
 
 check('Facility pure model handles sectors, reverse deps, subtask progress and delivery states', () => {

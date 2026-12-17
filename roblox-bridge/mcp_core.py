@@ -3053,7 +3053,7 @@ TOOL_SPECS = [
                 "suppressionTaskId": {"type": "string", "description": "facility_seal: linked suppression order that has been completed and approved."},
                 "risk": {"type": "string", "enum": ["ZAYIN", "TETH", "HE", "WAW", "ALEPH"], "description": "facility_adopt: manager-selected risk tier."},
                 "workType": {"type": "string", "enum": ["instinct", "insight", "attachment", "repression"], "description": "facility_adopt: work procedure label."},
-                "form": {"type": "string", "enum": ["ink-gull", "porcelain-choir", "root-watcher"], "description": "facility_adopt: original local sprite profile."},
+                "form": {"type": "string", "enum": ["ink-gull", "porcelain-choir", "root-watcher"], "description": "facility_adopt: abstract chamber motif profile."},
                 "day": {"type": "integer", "minimum": 1, "maximum": 1000000, "description": "Facility management day for created/adopted work."},
                 "reason": {"type": "string", "maxLength": 1000, "description": "facility_breach: incident report for an adopted, unbreached Facility abnormality; facility_suppression_order: manager containment objective."},
                 "subtasks": {"type": "array", "maxItems": 50, "items": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "detail": {"type": "string"}}}]}, "description": "push_task: visible subtasks for collaborative participant leases."},

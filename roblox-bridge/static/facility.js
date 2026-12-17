@@ -17,10 +17,10 @@
   const MANAGER_STORAGE_KEY = 'arena_facility_manager_v1';
   const FACILITY_RISK_PE = { ZAYIN: 4, TETH: 8, HE: 14, WAW: 22, ALEPH: 32 };
   const FACILITY_WORK_TYPES = ['instinct', 'insight', 'attachment', 'repression'];
-  const FACILITY_SPRITES = {
-    'ink-gull': { name: 'Ink Gull', src: '/static/images/anomaly-ink-gull.png' },
-    'porcelain-choir': { name: 'Porcelain Choir', src: '/static/images/anomaly-porcelain-choir.png' },
-    'root-watcher': { name: 'Root Watcher', src: '/static/images/anomaly-root-watcher.png' },
+  const FACILITY_MOTIFS = {
+    'ink-gull': { name: 'Ink Gull', mark: '⌁' },
+    'porcelain-choir': { name: 'Porcelain Choir', mark: '◌' },
+    'root-watcher': { name: 'Root Watcher', mark: '✣' },
   };
   const GEAR_CHOICES = {
     weapon: ['', 'Quietus baton', 'Lantern carbine', 'Glass-thread cutter', 'Rootbound maul'],
@@ -155,11 +155,11 @@
   function facilityForm(task) {
     const tag = facilityTags(task).find(value => value.indexOf('facility-form:') === 0);
     const form = tag ? tag.slice('facility-form:'.length).toLowerCase() : '';
-    if (FACILITY_SPRITES[form]) return form;
+    if (FACILITY_MOTIFS[form]) return form;
     const key = String((task && (task.taskId || task.id)) || 'unknown');
     let hash = 0;
     for (let i = 0; i < key.length; i += 1) hash = ((hash * 31) + key.charCodeAt(i)) >>> 0;
-    return Object.keys(FACILITY_SPRITES)[hash % Object.keys(FACILITY_SPRITES).length];
+    return Object.keys(FACILITY_MOTIFS)[hash % Object.keys(FACILITY_MOTIFS).length];
   }
 
   function taskNeedsSuppression(task) {
@@ -847,7 +847,7 @@
     const isAnomaly = isFacilityAbnormality(task);
     const breached = taskNeedsSuppression(task);
     const form = facilityForm(task);
-    const sprite = FACILITY_SPRITES[form];
+    const motif = FACILITY_MOTIFS[form];
     const risk = facilityRisk(task);
     const work = facilityWorkType(task);
     const room = document.createElement('button');
@@ -866,17 +866,14 @@
     room.appendChild(top);
 
     const art = text('div', null, 'facility-abnormality-art' + (breached ? ' is-breached' : ''));
-    const img = document.createElement('img');
-    img.src = sprite.src;
-    img.alt = '';
-    img.setAttribute('aria-hidden', 'true');
-    img.loading = 'lazy';
-    img.title = 'Original local sprite · ' + sprite.name;
-    art.appendChild(img);
+    const glyph = text('span', motif.mark, 'facility-art-glyph motif-' + form);
+    glyph.setAttribute('aria-hidden', 'true');
+    glyph.title = 'Abstract chamber motif · ' + motif.name;
+    art.appendChild(glyph);
     art.appendChild(text('span', breached ? 'BREACH' : risk, 'facility-art-stamp'));
     room.appendChild(art);
     room.appendChild(text('strong', task.title || task.taskId, 'facility-room-title'));
-    room.appendChild(text('div', work.toUpperCase() + ' · ' + sprite.name + (isAnomaly ? '' : ' · unfiled record'), 'facility-anomaly-meta'));
+    room.appendChild(text('div', work.toUpperCase() + ' · ' + motif.name + (isAnomaly ? '' : ' · unfiled record'), 'facility-anomaly-meta'));
 
     const who = (task.assigneeNames && task.assigneeNames.length)
       ? task.assigneeNames.join(', ')
@@ -1186,12 +1183,12 @@
       FACILITY_WORK_TYPES.forEach(work => workPicker.appendChild(new Option(work.charAt(0).toUpperCase() + work.slice(1), work)));
       const formPicker = document.createElement('select');
       formPicker.id = 'facility-adopt-form';
-      formPicker.setAttribute('aria-label', 'Select original sprite profile');
-      Object.keys(FACILITY_SPRITES).forEach(form => formPicker.appendChild(new Option(FACILITY_SPRITES[form].name, form)));
+      formPicker.setAttribute('aria-label', 'Select chamber motif');
+      Object.keys(FACILITY_MOTIFS).forEach(form => formPicker.appendChild(new Option(FACILITY_MOTIFS[form].name, form)));
       riskPicker.value = 'ZAYIN';
       workPicker.value = 'insight';
       formPicker.value = facilityForm(task);
-      [[riskPicker, 'Risk'], [workPicker, 'Procedure'], [formPicker, 'Sprite']].forEach(([control, label]) => {
+      [[riskPicker, 'Risk'], [workPicker, 'Procedure'], [formPicker, 'Motif']].forEach(([control, label]) => {
         const field = text('label', null, 'wf-field');
         field.appendChild(text('span', label));
         field.appendChild(control);
@@ -1210,13 +1207,13 @@
 
     const risk = facilityRisk(task);
     const work = facilityWorkType(task);
-    const form = FACILITY_SPRITES[facilityForm(task)];
+    const motif = FACILITY_MOTIFS[facilityForm(task)];
     const riskLine = text('div', null, 'facility-file-stats');
     riskLine.appendChild(text('span', 'RISK · ' + risk, 'facility-file-risk risk-' + risk.toLowerCase()));
     riskLine.appendChild(text('span', 'WORK · ' + work.toUpperCase()));
     riskLine.appendChild(text('span', 'APPROVED REWARD · ' + FACILITY_RISK_PE[risk] + ' PE'));
     sec.appendChild(riskLine);
-    sec.appendChild(text('div', 'Original sprite file · ' + form.name + ' · Day tag ' + (facilityTags(task).find(tag => tag.indexOf('facility-day:') === 0) || 'facility-day:unknown').slice('facility-day:'.length), 'muted small'));
+    sec.appendChild(text('div', 'Chamber motif · ' + motif.name + ' · Day tag ' + (facilityTags(task).find(tag => tag.indexOf('facility-day:') === 0) || 'facility-day:unknown').slice('facility-day:'.length), 'muted small'));
 
     if (facilityTags(task).includes('facility-contained')) {
       sec.appendChild(text('div', 'CONTAINMENT SEALED · Awaiting the manager’s final review for quota credit.', 'facility-contained-banner'));
@@ -1882,7 +1879,7 @@
     const riskRaw = String(values.risk || 'ZAYIN').toUpperCase();
     const risk = Object.prototype.hasOwnProperty.call(FACILITY_RISK_PE, riskRaw) ? riskRaw : 'ZAYIN';
     const formRaw = String(values.form || 'ink-gull').toLowerCase();
-    const form = FACILITY_SPRITES[formRaw] ? formRaw : 'ink-gull';
+    const form = FACILITY_MOTIFS[formRaw] ? formRaw : 'ink-gull';
     const dayValue = Number(values.day == null ? state.manager.day : values.day);
     const day = Number.isInteger(dayValue) ? Math.max(1, Math.min(1000000, dayValue)) : state.manager.day;
     const requestedSubtasks = Array.isArray(values.subtasks)
@@ -1895,7 +1892,7 @@
     ];
     const workBrief = String(values.detail || '').trim();
     const detail = 'Facility file: ' + risk + ' risk · ' + workType.toUpperCase()
-      + ' procedure · ' + FACILITY_SPRITES[form].name + ' sprite · manager day ' + day + '.'
+      + ' procedure · ' + FACILITY_MOTIFS[form].name + ' chamber motif · manager day ' + day + '.'
       + (workBrief ? '\n\n' + workBrief : '');
     const priorityForRisk = { ZAYIN: 'normal', TETH: 'normal', HE: 'high', WAW: 'high', ALEPH: 'critical' };
     return {
