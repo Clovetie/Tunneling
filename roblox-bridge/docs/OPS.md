@@ -73,8 +73,8 @@ tunnel/LAN page is refused and asks for the token instead.
 | Behaviour | Detail |
 |---|---|
 | Auto-detect | `cloudflared`, then `ngrok` on `PATH` (install hints surface in the UI/API if absent) |
-| URL discovery | Scrapes `trycloudflare.com` / `ngrok` output into a private candidate. The candidate is never returned in `publicUrl`, MCP endpoints, URL history, or log tails until its public health route verifies |
-| URL history | Only verified URLs are persisted in the capped `urlHistory` in `bridge_state/tunnel.json` (last 10 with first/last seen + adoption count); `GET /api/tunnel` and the Ops tab expose the verified history. Legacy history without a verification marker is ignored |
+| URL discovery | Scrapes `trycloudflare.com` / `ngrok` output into a private candidate. It is not returned in `publicUrl`, MCP endpoints, URL history, or log tails until its public health route verifies |
+| URL history | Only verified URLs are persisted in the capped `urlHistory` in `bridge_state/tunnel.json` (last 10 with first/last seen + adoption count); `/api/tunnel` and the Operations section expose verified history. Legacy history without a verification marker is ignored |
 | Auto-restart | Exponential backoff 1 → 2 → 4 … 30 s with ±25% decorrelation when the child exits |
 | Health probes | A managed candidate must respond directly (redirects are rejected) with HTTP 200 JSON containing `ok: true` and the exact `TUNNEL_VERSION` before it is advertised or persisted. Failed candidates retry every 5 s; a later failed health/version check withdraws a verified URL and requires re-verification. After promotion, probes run every 20 s (`BRIDGE_TUNNEL_HEALTH_INTERVAL`, seconds, 2–600); repeated failures restart the child. `BRIDGE_TUNNEL_PROBE_ON_CONNECT=0` cannot bypass the mandatory readiness gate |
 | Latency window | Rolling last-50 probe latencies in `health.latency` (`samples`, `minMs`, `avgMs`, `p50Ms`, `p95Ms`, `maxMs`, nearest-rank); `health.probes` counts probes and `health.versionMatch` reports exact-version agreement |
@@ -82,7 +82,7 @@ tunnel/LAN page is refused and asks for the token instead.
 | Reconnect accounting | `restarts`, `urlChanges`, `onlineSeconds`, `lastError`, `logTail` in `/api/tunnel` |
 | LAN sharing | `lanUrls` for phones/tablets on the same Wi-Fi (no tunnel needed) |
 | Named tunnel | `--tunnel-token` runs `cloudflared tunnel run --token …` for a stable hostname |
-| Kill switch | Ops tab buttons or `POST /api/tunnel {"action":"stop"}` |
+| Kill switch | Operations section buttons or `POST /api/tunnel {"action":"stop"}` |
 
 **Safety guard:** the bridge refuses to start a tunnel when no token is
 configured (state `blocked`, `lastError` explains how to create one), so an
@@ -122,7 +122,7 @@ hostname. Cloudflare owns the ingress config; the bridge only runs the connector
 5. **Verify:**
    ```bash
    curl -s localhost:8077/api/tunnel | python3 -m json.tool | grep -E 'state|publicUrl|namedTokenValid|name'
-   # After the public health route confirms v7.0.0: state=online,
+   # After public /api/health confirms v7.0.0: state=online,
    # publicUrl=https://mcp.example.com, namedTokenValid=true
    python3 jobs/live_acceptance.py --url https://mcp.example.com --token "$BRIDGE_TOKEN"
    ```
@@ -135,7 +135,7 @@ spawns.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `state=error`, `Invalid Cloudflare tunnel token: …whitespace / URL / too short` | pasted a URL, a UUID, or a quoted value | re-copy the token from the tunnel's *Install connector* panel, no quotes |
-| `401` on `/mcp` through the hostname | the bridge has a token but the client sends none | put `Authorization: Bearer <token>` in the MCP client config (Ops tab → *Copy MCP config (tunnel)*) |
+| `401` on `/mcp` through the hostname | the bridge has a token but the client sends none | put `Authorization: Bearer <token>` in the MCP client config (Operations section → *Copy MCP config (tunnel)*) |
 | A `trycloudflare.com` URL still appears | `--tunnel-token` was not passed / env `TUNNEL_TOKEN` empty | check `/api/tunnel` → `named`, `namedTokenValid` |
 | `state=unavailable` | `cloudflared` is not on `PATH` | install it, or use `BRIDGE_PUBLIC_URL` for a tunnel you run yourself |
 
@@ -386,14 +386,9 @@ recent jobs and audit head, plus four v5.2 blocks:
   bridge speaks and how many task-augmented calls are tracked.
 * `recentJobs` / `openTasks` — unchanged, newest first.
 
-**Dashboard.** The Ops Console got a v5.3 visual pass: a sticky **studio strip**
-under the header with one chip per connected Studio (online dot, place, DataModel
-badge, pin button, broadcast ping), animated tab and pane transitions, glass
-panels with hover lift, count-up stat numbers, and a `prefers-reduced-motion`
-opt-out that disables every animation. No external assets, fonts or CDNs — the
-page is one self-contained HTML document served by the bridge itself.
+**Dashboard.** The Control Center uses grouped navigation and responsive workbenches. The Operations section keeps a sticky **studio strip** under the header with one chip per connected Studio (online dot, place, DataModel badge, pin button, broadcast ping), reduced-motion support, and live posture reporting. No external assets, fonts or CDNs are required.
 
-The dashboard's **tab 7 — Ops Console & Agent Bus** renders it live, and adds
+The dashboard's **Operations** tab renders it live, and adds
 three operator controls: **Pause queue / Resume queue**, **Sweep** (release dead
 peers' tasks) and the per-task **Claim / Done** buttons that post as
 `web-operator` (or whatever `arena_agent_id` the browser has stored).
@@ -509,7 +504,7 @@ rewritten by `python3 -B tools/emit_facts.py` and verified by `--check`._
   agents/tasks/lanes/edges and drives the push/pull loop (`push_task`,
   `push_directive`, `claim`, `assign`, `pull_result`, `review`);
   `workflow_brief` renders the same board as markdown/text/HTML. `GET`/`POST
-  /api/workflow` back the dashboard's tab 9. Task results now carry
+  /api/workflow` back the dashboard's **Workflow** tab. Task results now carry
   `pulledAt`/`pulledBy` and a `review` verdict; `changes_requested` reopens the
   task as `todo`. See `docs/WORKFLOW.md`.
 * Read-scoped tokens see mutating tools as blocked, both in `tools/call` and in
@@ -556,7 +551,7 @@ Override with `--state-dir` or `BRIDGE_STATE_DIR`.
 ## 9. Tests
 
 ```bash
-python3 -B roblox-bridge/test_bridge_mcp.py          # 320 tests, ~368 s
+python3 -B roblox-bridge/test_bridge_mcp.py          # 380 tests, ~368 s
 bash roblox-bridge/tools/check_globals.sh roblox-bridge   # undefined Luau globals
 python3 -B tools/verify_licences.py                  # kit asset licence manifest
 python3 roblox-bridge/image_pipeline.py --check      # committed asset manifest
@@ -606,7 +601,7 @@ mailbox/lease expiry/handoff export, stale-agent sweeping, incremental
 (`since` / `summaryOnly`) handoff briefs, MCP prompt rendering with live bus state
 and the offline fallback, named-token validation, idempotency, priority ordering,
 retry-then-fail, orphan requeue, timeout reaping, Prometheus exposition, SSE
-snapshot, audit tamper detection, responsive Ops tab + `node --check` of the
+snapshot, audit tamper detection, responsive Operations section + `node --check` of the
 dashboard script, the latency script (percentiles, 401 path), the two operator
 scripts' failure modes, tunnel URL scraping and the missing-binary path, and
 v5.2's maintenance pause (jobs held, admin-only, resume reclaims the same job),
@@ -870,12 +865,12 @@ script produced them.
 
 ## 12. Console troubleshooting
 
-### The Ops tab in v6.1: posture panel, transports, shortcuts (P5-U1..U3)
+### The Operations section in v6.1: posture panel, transports, shortcuts (P5-U1..U3)
 
-**Security Posture is the first card in the Ops tab.** It renders `GET /api/policy` —
+**Security Posture is the first card in the Operations section.** It renders `GET /api/policy` —
 the same `BridgeState.policy_report()` behind `mcp://bridge/policy` and
 `bridge_ops {"action":"policy"}` (§6.1), so the panel cannot disagree with the resource
-an agent reads. It refreshes with the rest of the Ops tab every 4 s, on `r`, and on its
+an agent reads. It refreshes with the rest of the Operations section every 4 s, on `r`, and on its
 own **Refresh** button.
 
 | What you see | What it means |
@@ -890,7 +885,7 @@ The report carries token **counts** only — never a value, never a prefix — s
 report** is safe to paste into a ticket. (Per-token rows, prefixes included, live on
 admin-only `/api/tokens`; see §3.)
 
-**Three MCP configs, one per transport** (Commands tab, and three buttons in the Ops
+**Three MCP configs, one per transport** (MCP Setup section, and three buttons in the Operations
 tunnel card):
 
 | Button | What it copies |
@@ -905,21 +900,21 @@ There used to be one "Local or Tunnel" snippet built from
 the same, telling a remote agent `Base URL: http://127.0.0.1:8077`. Both now refuse to
 guess: the tunnel card says "No public tunnel URL is known" and explains why it will not
 fall back, the copy button toasts instead of copying, and the prompt carries
-`<NO_TUNNEL_URL — start it in the Ops tab>`. A wrong URL that fails loudly beats a
+`<NO_TUNNEL_URL — start it in the Operations section>`. A wrong URL that fails loudly beats a
 plausible one that fails remotely.
 
-**Keyboard shortcuts** (documented in the Tips tab):
+**Keyboard shortcuts** (documented in the Tips section):
 
 | Keys | Action |
 |---|---|
-| `/` | focus a search field. The two filters live in the Studio Kit tab, so on any other tab it says so and jumps there rather than focusing something unrelated |
+| `/` | focus a visible search field; if the active section has none, open the first section with a search field and focus it |
 | `r` | re-read the bridge: jobs, ops, **posture**, fleet, bus |
-| `g` then `o` | open the Ops tab (1.2 s to press the second key) |
+| `g` then `o` | open Operations (1.2 s to press the second key) |
 
 None of them fire while you are typing in a field, and none fire with Ctrl/Cmd/Alt held,
 so Ctrl+R is still the browser's reload and a `/` in a path is still a `/`.
 
-**At 390×844** (portrait phone) the Ops and fleet tabs stack: control rows go vertical,
+**At 390×844** (portrait phone) the Operations and fleet panels stack: control rows go vertical,
 form controls go fluid, cards keep two columns, risk rows collapse to one. The cause is
 fixed rather than hidden — `html,body{overflow-x:hidden}` was already there, and clipping
 an overflowing control means it is *unreachable*, not that the layout is fine, so the
@@ -930,10 +925,10 @@ that forced the overflow. Every icon-only button (camera orbit, chat refresh) no
 What this section cannot claim: no browser runs in CI. The panel's *behaviour* — banner
 conditions, escaping of server-supplied risk text, and the degradation above — is asserted
 by `node tools/dashboard_harness.js`, which loads the real `static/dashboard.js` into a
-stub DOM (14 checks); the markup, CSS and shortcut wiring are asserted as data by
+stub DOM (34 checks); the markup, CSS and shortcut wiring are asserted as data by
 `TestV61DashboardU1U3`. Rendering in an actual browser at an actual 390×844 viewport is
 operator-verify: open the console on a phone (or a dev-tools device profile), press `g o`,
-and confirm the Ops tab is reachable and readable with no horizontal scroll.
+and confirm the Operations section is reachable and readable with no horizontal scroll.
 
 ### "The dashboard doesn't update"
 
@@ -1159,7 +1154,7 @@ mode. Open mode requires an explicit `--no-auth` (or `--no-generate-token`) and 
 to the audit chain. The demo literal `arena-demo-7f3a` is refused by
 `TokenStore.authenticate()` and `setup.py` will not bake a plugin with it. Body cap
 `32 MiB` (`BRIDGE_MAX_BODY_BYTES`, floor 4096). Read the *effective* values — not these
-prose ones — from `GET /api/policy` (§6.1), the Ops tab posture panel (§12), or
+prose ones — from `GET /api/policy` (§6.1), the Operations section posture panel (§12), or
 `mcp://bridge/policy`; all three are the same `BridgeState.policy_report()`.
 
 **Three properties worth knowing before you change anything:**
@@ -1288,7 +1283,7 @@ curl -s -H "X-Arena-Token: $READ_TOKEN" http://127.0.0.1:8077/api/policy | pytho
 python3 -B test_bridge_mcp.py TestV61SecurityHardening
 ```
 
-The posture panel in the Ops tab (§12) is the same report with a banner that fires on
+The posture panel in the Operations section (§12) is the same report with a banner that fires on
 exactly two things: `auth.mode == "open"` or `confirmGate.mode == "off"`. Those are the two
 configurations where a stranger can drive Studio, or an agent can delete something and
 nobody was asked — which is why the banner is narrower than the risk list.

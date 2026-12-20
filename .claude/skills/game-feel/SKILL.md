@@ -50,5 +50,10 @@ One satisfying event is 5 to 8 tiny responses within about 100 ms: a sound, a bu
 
 Related: `audio-design`, `game-ui-ux`, `roblox-lessons`.
 
+## Verification
+
+- In a connected client Play session, trigger each feedback bundle repeatedly from a server-confirmed event, then exercise a refused action. Confirm only confirmed actions get the payoff, effects return to rest and clean up, input remains usable, and reduce-shake/reduce-flash settings work where provided. Check a phone-sized layout and client output.
+- A mock event or screenshot does not prove timing, comfort, or sensory readability. Test real gameplay pacing and representative output devices; report any device or accessibility path not checked.
+
 ---
 Adapted from awesome-gamedev-agent-skills (Apache-2.0). Modified; see `SOURCE.md`.

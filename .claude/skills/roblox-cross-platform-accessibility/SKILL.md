@@ -15,4 +15,4 @@ Use for HUDs, menus, prompts, navigation, and interactions that must work across
 - Use `audit_ui_layout` for static multi-viewport checks and `capture_viewport` or `screenshot_gui` for visual inspection. These do not prove input accessibility or actual device behavior.
 
 ## Verification
-Run `luau_check` before script writes. In a connected Studio playtest, check keyboard, touch, and gamepad paths where the relevant device or emulator is available; check small screens, long labels, focus order, modal close and return, and reduced motion. Inspect `get_console_output`. Report untested devices and any inability to verify instead of claiming compliance. Persist changes in the edit DataModel.
+Run `luau_check` before script writes. In a connected Studio playtest, check keyboard, touch, and gamepad paths where the relevant device or emulator is available; check small screens, long labels, focus order, modal close and return, and reduced motion. Inspect `get_console_output`. Studio emulation cannot prove behavior on a physical device. Report untested devices and any inability to verify instead of claiming compliance. Persist changes in the edit DataModel.

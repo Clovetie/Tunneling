@@ -6,7 +6,7 @@ Supports every MCP tool and bridge operation from your terminal or HANDS MODE (`
 with strict UTF-8 handling on Windows, macOS, and Linux.
 
 Core commands:
-    python3 arena_studio.py health | doctor | peers | state | ping | watch
+    python3 arena_studio.py health | doctor [--probe-studio] [--inspect-installed-plugin] | peers | state | ping | watch
     python3 arena_studio.py survey [--out survey.json]
     python3 arena_studio.py inspect [Workspace] [--depth 2] [--summary]
     python3 arena_studio.py search [query] [--root game] [--is-a BasePart] [--tag Spot]
@@ -41,6 +41,7 @@ v5 ops & multi-agent commands:
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -58,6 +59,16 @@ for _stream in (sys.stdout, sys.stderr):
             _stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+
+def _diagnostic_timeout(value: str) -> float:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError("timeout must be a number between 1 and 30 seconds") from exc
+    if not math.isfinite(seconds) or not 1 <= seconds <= 30:
+        raise argparse.ArgumentTypeError("timeout must be a finite number between 1 and 30 seconds")
+    return seconds
 
 
 def _resolve_token() -> str:
@@ -183,7 +194,7 @@ def show_tool_output(label: str, client: BridgeClient, tool_name: str, tool_args
 # hand-written cheat sheet does; a renamed subcommand fails loudly instead of
 # printing a command that no longer exists.
 GUIDE_COMMANDS = (
-    ("doctor", "bridge access, peer registry and token state - no Studio job, no credentials printed"),
+    ("doctor", "bridge access and peers by default; optional bounded Studio ping or local plugin-version check"),
     ("health", "one-line liveness check; the fastest way to see whether the bridge is up"),
     ("mcp-tools", "every registered MCP tool with its read-only annotation, as JSON"),
     ("survey", "read the whole place in one job (pass includeSource=false for just the tree)"),
@@ -240,7 +251,17 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("health")
-    sub.add_parser("doctor", help="diagnose bridge access and peer registry without sending Studio jobs or showing credentials")
+    doctor = sub.add_parser("doctor", help="read-only bridge diagnostics; optional explicit Studio ping and local plugin-version check")
+    doctor.add_argument("--probe-studio", action="store_true",
+                        help="send one bounded read-only ping to the selected Studio peer")
+    doctor.add_argument("--inspect-installed-plugin", action="store_true",
+                        help="check only the ArenaBridge.lua version in the locally discovered plugin folder")
+    doctor.add_argument("--probe-timeout", type=_diagnostic_timeout, default=8.0,
+                        help="Studio ping wait in seconds (1-30; default 8)")
+    doctor.add_argument("--dm", dest="dm", choices=["auto", "edit", "server", "client"],
+                        default=argparse.SUPPRESS, help="DataModel selected for the explicit ping")
+    doctor.add_argument("--peer", dest="peer", default=argparse.SUPPRESS,
+                        help="Target a specific peer ID for the explicit ping")
     p = sub.add_parser("bus-backup", help="versioned bus-state backup, verification, or validated dry-run restore (local files only)")
     p.add_argument("action", choices=["export", "import", "verify", "rollback"])
     p.add_argument("file", nargs="?", help="backup filename (basename only) under bridge_state/backups/; omit for rollback")
@@ -676,16 +697,34 @@ def main() -> int:
         return 0 if res["ok"] else 1
 
     if args.cmd == "doctor":
-        result = execute_tool(client, "diagnose_connection", {})
+        result = execute_tool(client, "diagnose_connection", {
+            "probeStudio": args.probe_studio,
+            "inspectInstalledPlugin": args.inspect_installed_plugin,
+            "probeTimeoutSeconds": args.probe_timeout,
+            "dm": args.dm,
+            "peerId": args.peer,
+        })
         if args.raw_json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         else:
-            print("Bridge doctor — read-only diagnostic (no Studio job submitted)")
+            requested = []
+            if args.probe_studio:
+                requested.append("one read-only Studio ping")
+            if args.inspect_installed_plugin:
+                requested.append("local plugin-version inspection")
+            suffix = "; requested " + " and ".join(requested) if requested else "; registry-only, no Studio job"
+            print("Bridge doctor — read-only diagnostic" + suffix)
             print(f"Overall: {result.get('status', 'unknown')}")
             bridge = result.get("bridge", {})
             print(f"Bridge: {bridge.get('status', 'unknown')} · version {bridge.get('version') or 'unknown'} · auth posture {result.get('readAccess', 'unknown')}")
             peers = result.get("peers", {})
             print(f"Studio peers: {peers.get('status', 'unknown')} · online {peers.get('online', '?')} · stale/offline {peers.get('stale', '?')}")
+            if result.get("studioProbe"):
+                probe = result["studioProbe"]
+                print(f"Studio ping: {probe.get('status', 'unknown')} · {probe.get('roundTripMs', '?')} ms · plugin {probe.get('pluginVersion') or 'unknown'}")
+            if result.get("installedPlugin"):
+                installed = result["installedPlugin"]
+                print(f"Installed plugin: {installed.get('status', 'unknown')} · version {installed.get('version') or 'unknown'}")
             for key in ("localPrerequisites", "storage", "tunnel"):
                 item = result.get(key, {})
                 print(f"{key}: {item.get('status', 'untested')}")
@@ -693,8 +732,14 @@ def main() -> int:
                 print(f"- {check.get('severity', 'info')}: {check.get('code', 'check')} — {check.get('nextStep', '')}")
             for limitation in result.get("limitations", []):
                 print(f"Limit: {limitation}")
-            print("No environment changes were made.")
-        return 0 if result.get("status") == "connected" else 1
+            print("No files or place content were changed.")
+        probe_failed = args.probe_studio and result.get("studioProbe", {}).get("status") != "responded"
+        plugin_failed = (args.inspect_installed_plugin
+                         and result.get("installedPlugin", {}).get("status") in {
+                             "older_than_bundled", "not_installed", "unsafe_path", "unreadable",
+                             "file_too_large", "unknown_version", "unknown_bundled_version",
+                         })
+        return 0 if result.get("status") == "connected" and not probe_failed and not plugin_failed else 1
 
     if args.cmd == "health":
         print(json.dumps(call("GET", "/api/health"), indent=2, ensure_ascii=False))

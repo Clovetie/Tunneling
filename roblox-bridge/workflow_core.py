@@ -36,7 +36,12 @@ WORKFLOW_VERSION = "7.0.0"
 #: Actions that only read. Everything else needs a write-scoped credential.
 READ_ACTIONS = frozenset({"board", "snapshot", "scorecard", "brief", "templates", "package_export"})
 ACTIONS = ("board", "snapshot", "scorecard", "brief", "templates", "package_export", "package_import", "push_task", "push_directive",
-           "pull_result", "claim", "complete_subtask", "assign", "review")
+           "pull_result", "claim", "complete_subtask", "assign", "review", "facility_adopt",
+           "facility_breach", "facility_suppression_order", "facility_seal")
+
+FACILITY_RISKS = {"ZAYIN", "TETH", "HE", "WAW", "ALEPH"}
+FACILITY_WORK_TYPES = {"instinct", "insight", "attachment", "repression"}
+FACILITY_FORMS = {"ink-gull", "porcelain-choir", "root-watcher"}
 
 #: Canvas lanes, in reading order. A task belongs to exactly one.
 LANES = ("queued", "active", "blocked", "review", "done")
@@ -781,6 +786,122 @@ def review(bus, payload: dict) -> dict:
                                     note=str(payload.get("note") or ""))}
 
 
+def facility_adopt(bus, payload: dict) -> dict:
+    """Classify an existing bus task as a facility abnormality without changing its work state."""
+    task_id = str(payload.get("taskId") or payload.get("id") or "").strip()
+    if not task_id:
+        raise ValueError("taskId is required")
+    risk = str(payload.get("risk") or "ZAYIN").strip().upper()
+    work_type = str(payload.get("workType") or "insight").strip().lower()
+    form = str(payload.get("form") or "ink-gull").strip().lower()
+    day = payload.get("day", 1)
+    if risk not in FACILITY_RISKS:
+        raise ValueError("risk must be one of " + ", ".join(sorted(FACILITY_RISKS)))
+    if work_type not in FACILITY_WORK_TYPES:
+        raise ValueError("workType must be one of " + ", ".join(sorted(FACILITY_WORK_TYPES)))
+    if form not in FACILITY_FORMS:
+        raise ValueError("form must be one of " + ", ".join(sorted(FACILITY_FORMS)))
+    if isinstance(day, bool) or not isinstance(day, int) or not 1 <= day <= 1_000_000:
+        raise ValueError("day must be an integer between 1 and 1,000,000")
+    with bus.lock:
+        current = bus.tasks.get(task_id)
+        if not current:
+            raise KeyError(f"Unknown task id: {task_id!r}")
+        existing = [str(tag)[:40] for tag in (current.get("tags") or [])
+                    if not str(tag).startswith(("facility-risk:", "facility-work:", "facility-form:", "facility-day:"))]
+        facility_tags = ["facility-mode", "facility-abnormality", f"facility-risk:{risk}",
+                         f"facility-work:{work_type}", f"facility-form:{form}", f"facility-day:{day}"]
+        # Keep within the task's 20-tag budget while reserving room for the full
+        # Facility profile (six tags), including when adopting a heavily tagged task.
+        tags = list(dict.fromkeys(existing[:14] + facility_tags))[:20]
+        task = bus.update_task(task_id, actor=str(payload.get("actor") or "operator"), tags=tags)
+    return {"ok": True, "action": "facility_adopt", "task": task}
+
+
+def facility_breach(bus, payload: dict) -> dict:
+    """Turn a failed or unstable abnormality task into a tracked containment incident."""
+    task_id = str(payload.get("taskId") or payload.get("id") or "").strip()
+    reason = str(payload.get("reason") or "").strip()
+    if not task_id:
+        raise ValueError("taskId is required")
+    if not reason:
+        raise ValueError("reason is required to declare a breach")
+    task = bus.raise_facility_breach(task_id, actor=str(payload.get("actor") or "operator"), reason=reason)
+    return {"ok": True, "action": "facility_breach", "task": task}
+
+
+def facility_suppression_order(bus, payload: dict) -> dict:
+    """Create a real, assigned bus task for an online agent to suppress a breach."""
+    task_id = str(payload.get("taskId") or payload.get("id") or "").strip()
+    agent_id = str(payload.get("agentId") or "").strip()
+    reason = str(payload.get("reason") or "").strip()
+    actor = str(payload.get("actor") or "operator").strip() or "operator"
+    if not task_id or not agent_id:
+        raise ValueError("taskId and an online agentId are required")
+    if not reason:
+        raise ValueError("a suppression reason is required")
+    day = payload.get("day", 1)
+    if isinstance(day, bool) or not isinstance(day, int) or not 1 <= day <= 1_000_000:
+        raise ValueError("day must be an integer between 1 and 1,000,000")
+    note = reason[:1000]
+    # Serialize the open-order check with task creation. Without this one bus
+    # critical section, two concurrent manager actions can both observe no
+    # active order and create duplicate suppression work.
+    with bus.lock:
+        source = bus.tasks.get(task_id)
+        if not source:
+            raise KeyError(f"Unknown task id: {task_id!r}")
+        if "facility-breach" not in (source.get("tags") or []):
+            raise ValueError("declare a breach before issuing a suppression order")
+        source_title = str(source.get("title") or task_id)
+        active_orders = [task for task in bus.tasks.values()
+                         if "facility-suppression" in (task.get("tags") or [])
+                         and f"facility-source:{task_id}" in (task.get("tags") or [])
+                         and task.get("status") not in ("done", "cancelled")]
+        if active_orders:
+            raise ValueError("an open suppression order already exists for this abnormality")
+        agents = bus.list_agents().get("agents") or []
+        agent = next((row for row in agents if row.get("id") == agent_id
+                      or str(row.get("name") or "").casefold() == agent_id.casefold()), None)
+        if not agent:
+            raise ValueError("suppression agent is not registered")
+        if not agent.get("online"):
+            raise ValueError("suppression agent is offline; choose an online agent")
+        pushed = push_task(bus, {
+            "title": "Suppression order — " + source_title[:275],
+            "detail": (f"Contain the reported breach for abnormality {task_id}.\n\n"
+                       f"Manager report: {note}\n\n"
+                       "Record the actual containment result and any residual risk. Do not claim suppression without evidence."),
+            "actor": actor,
+            "agentId": agent["id"],
+            "priority": "critical",
+            "tags": ["facility-mode", "facility-suppression", f"facility-source:{task_id}",
+                     f"facility-day:{day}"],
+            "subtasks": ["Stabilize the abnormality and secure its containment boundary",
+                         "Verify containment, document the result, and report residual risk"],
+            "acceptanceCriteria": ["Suppression outcome is documented with evidence",
+                                   "Containment status and residual risk are reported"],
+            "directive": (f"SUPPRESSION ORDER for {source_title} ({task_id}). {note} "
+                          "Work the assigned task, report your evidence, and do not claim containment without verification."),
+            "pinDirective": True,
+        })
+    return {"ok": True, "action": "facility_suppression_order", "sourceTaskId": task_id,
+            "agentId": agent["id"], "task": pushed["task"], "directive": pushed.get("directive")}
+
+
+def facility_seal(bus, payload: dict) -> dict:
+    """Manager-seal a breached abnormality after its suppression work is approved."""
+    task_id = str(payload.get("taskId") or payload.get("id") or "").strip()
+    suppression_task_id = str(payload.get("suppressionTaskId") or "").strip()
+    if not task_id or not suppression_task_id:
+        raise ValueError("taskId and suppressionTaskId are required")
+    task = bus.seal_facility_breach(
+        task_id, suppression_task_id,
+        actor=str(payload.get("actor") or "operator"), note=str(payload.get("note") or ""),
+    )
+    return {"ok": True, "action": "facility_seal", "task": task}
+
+
 def handle(bus, payload: dict) -> dict:
     """Single entry point for `/api/workflow`, the MCP tool and the tests."""
     payload = dict(payload or {})
@@ -818,6 +939,14 @@ def handle(bus, payload: dict) -> dict:
         return assign(bus, payload)
     if action == "review":
         return review(bus, payload)
+    if action == "facility_adopt":
+        return facility_adopt(bus, payload)
+    if action == "facility_breach":
+        return facility_breach(bus, payload)
+    if action == "facility_suppression_order":
+        return facility_suppression_order(bus, payload)
+    if action == "facility_seal":
+        return facility_seal(bus, payload)
     raise ValueError(f"unknown workflow action {action!r}; expected one of {', '.join(ACTIONS)}")
 
 

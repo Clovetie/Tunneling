@@ -277,6 +277,29 @@ a { color: var(--link); }
 .chat-title .divider { width: 1px; height: 20px; background: var(--border); }
 .chat-title .topic { color: var(--text-muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-header-actions { display: flex; gap: 4px; align-items: center; }
+.connection-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  padding: 7px 16px;
+  border-bottom: 1px solid rgba(242, 63, 67, 0.28);
+  background: rgba(242, 63, 67, 0.10);
+  color: #ffc3c4;
+  font-size: 12px;
+}
+.connection-copy { min-width: 0; overflow-wrap: anywhere; }
+.connection-retry {
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 195, 196, 0.35);
+  border-radius: 4px;
+  padding: 4px 9px;
+  background: rgba(242, 63, 67, 0.16);
+  color: #fff;
+  font-size: 12px;
+}
+.connection-retry:hover { background: rgba(242, 63, 67, 0.32); }
 .icon-btn {
   border: 0;
   background: transparent;

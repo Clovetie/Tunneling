@@ -18,3 +18,8 @@ Build rich, silhouette-distinct 3D worlds by combining seeded procedural layout 
    - Pair every biome/dungeon with an atmosphere preset (`BloodMoon`, `CyberpunkNeon`, `GoldenHour`, `DeepAbyss`, `ArcticBlizzard`) and inspect with `capture_viewport` (checking `meshPartsRendered` in `meta`).
 
 See `references/modular-kitbashing-and-terrain.md` for kitbashing recipes and material harmony tables.
+
+## Verification
+
+- Run `audit_3d_scene` on the generated area and inspect `capture_viewport` from perspective and top-down views. In Play, walk every intended route between rooms and spawns; check collision, clearances, floating props, and that decorative geometry does not block objectives. When the generator exposes a seed, save it and repeat the generation to check reproducibility.
+- A scene audit and a few screenshots cover only their reported checks/views; they do not prove full reachability, playable collision, or progression correctness. Record the seed/parameters and routes actually tested.

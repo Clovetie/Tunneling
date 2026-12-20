@@ -45,6 +45,12 @@ PLACE = os.environ.get("MOCK_PLACE", "DemoPlace (simulated Studio v%s)" % PLUGIN
 # can be exercised without a Studio install.
 STUDIO_VERSION = os.environ.get("MOCK_STUDIO_VERSION", "0.721.0000-live-e17f (mock)")
 DEVICE_BUILTIN_PREFIX = "builtin:"
+PLUGIN_HANDOFF_TAG = "ArenaBridge_Handoff"
+PLUGIN_HANDOFF_ID_ATTRIBUTE = "ArenaBridge_HandoffId"
+PLUGIN_HANDOFF_LABEL_ATTRIBUTE = "ArenaBridge_HandoffLabel"
+PLUGIN_HANDOFF_DATA_ATTRIBUTE = "ArenaBridge_HandoffData"
+PLUGIN_HANDOFF_MAX_INSTANCES = 200
+PLUGIN_HANDOFF_MAX_DATA_BYTES = 16 * 1024
 INPUT_ACTIONS_LUA = {
     "keydown": "SendKey(true)", "keyup": "SendKey(false)", "press": "SendKey(true/false)",
     "type": "SendTextInput", "move": "SendMousePosition", "wheel": "SendMouseWheel",
@@ -120,6 +126,7 @@ class MockWorld:
         self.peer_id = peer_id
         self.root = MockNode("game", "DataModel")
         self.selection = []
+        self.handoff_sequence = 0
         self.camera = {
             "cframe": {"__t": "CFrame", "v": [0, 20, 30, 1, 0, 0, 0, 1, 0, 0, 0, 1]},
             "focus": {"__t": "CFrame", "v": [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]},
@@ -236,7 +243,19 @@ class MockWorld:
             raise RuntimeError(f"path not found: {path}")
         return inst
 
-    def describe_node(self, node: MockNode, depth: int, desc_summary: bool = False) -> dict:
+    def describe_node(self, node: MockNode, depth: int, desc_summary: bool = False, max_children: int = 100) -> dict:
+        try:
+            depth = int(depth)
+        except (TypeError, ValueError, OverflowError):
+            depth = 2
+        depth = max(0, min(depth, 10))
+        try:
+            if isinstance(max_children, bool):
+                raise TypeError("bool is not a child cap")
+            max_children = int(max_children)
+        except (TypeError, ValueError, OverflowError):
+            max_children = 100
+        max_children = max(1, min(max_children, 500))
         out = {
             "name": node.name,
             "className": node.class_name,
@@ -256,7 +275,12 @@ class MockWorld:
             out["sourceBytes"] = len(src.encode("utf-8"))
             out["hash"] = fnv1a_hex(src)
         if depth > 0 and node.children:
-            out["children"] = [self.describe_node(c, depth - 1, False) for c in node.children[:100]]
+            out["children"] = [
+                self.describe_node(c, depth - 1, False, max_children)
+                for c in node.children[:max_children]
+            ]
+            if len(node.children) > max_children:
+                out["childrenTruncated"] = True
         if desc_summary:
             counts = {}
             all_d = node.descendants()
@@ -297,7 +321,8 @@ class MockWorld:
             "terrain", "insert_asset", "import_image",
         } or (kind == "find_replace_scripts" and not p.get("dryRun")) \
           or (kind == "attributes" and p.get("action") in ("set", "delete")) \
-          or (kind == "tags" and p.get("action") in ("add", "remove"))
+          or (kind == "tags" and p.get("action") in ("add", "remove")) \
+          or (kind == "plugin_handoff" and p.get("action") in ("publish", "clear"))
 
         if mutating:
             self.record_undo()
@@ -401,7 +426,12 @@ class MockWorld:
 
         if kind == "inspect":
             node = self.must_resolve(p.get("path", "game"))
-            return self.describe_node(node, int(p.get("depth", 2)), bool(p.get("descendantSummary")))
+            return self.describe_node(
+                node,
+                p.get("depth", 2),
+                bool(p.get("descendantSummary")),
+                p.get("maxChildren", 100),
+            )
 
         if kind == "search_tree":
             root_node = self.must_resolve(p.get("root", "game"))
@@ -914,6 +944,156 @@ class MockWorld:
                 "count": len(self.selection),
             }
 
+        if kind == "plugin_handoff":
+            act = p.get("action", "capabilities")
+            if act == "capabilities":
+                return {
+                    "protocol": "arena-studio-plugin-handoff/1",
+                    "tag": PLUGIN_HANDOFF_TAG,
+                    "attributes": {
+                        "handoffId": PLUGIN_HANDOFF_ID_ATTRIBUTE,
+                        "label": PLUGIN_HANDOFF_LABEL_ATTRIBUTE,
+                        "dataJson": PLUGIN_HANDOFF_DATA_ATTRIBUTE,
+                    },
+                    "sharedSurfaces": {
+                        "studioSelection": {"available": True, "ephemeral": True},
+                        "collectionServiceTags": {"available": True, "persistent": True},
+                        "instanceAttributes": {"available": True, "persistent": True},
+                    },
+                    "externalPluginDiscovery": {"available": False, "reason": "No supported public Plugin API enumerates installed plugins."},
+                    "externalPluginActivation": {"available": False, "reason": "This bridge does not launch or invoke other plugins."},
+                    "privatePluginApis": {"available": False, "reason": "Plugin-specific/private APIs are not inspected or called."},
+                    "persistence": {"writesPlaceData": True, "warning": "Published tags and Attributes are saved with the place; do not include secrets."},
+                    "limits": {"maxInstances": PLUGIN_HANDOFF_MAX_INSTANCES, "maxMetadataBytes": PLUGIN_HANDOFF_MAX_DATA_BYTES},
+                }
+
+            if act == "inspect":
+                handoff_id = p.get("handoffId")
+                if handoff_id is not None and (not isinstance(handoff_id, str) or len(handoff_id) > 96):
+                    raise ValueError("handoffId must be a string of at most 96 characters")
+                limit = int(p.get("limit") or 100)
+                if not 1 <= limit <= PLUGIN_HANDOFF_MAX_INSTANCES:
+                    raise ValueError(f"limit must be between 1 and {PLUGIN_HANDOFF_MAX_INSTANCES}")
+                matched = []
+                for node in self.root.descendants():
+                    if PLUGIN_HANDOFF_TAG in node.tags and (
+                        handoff_id is None or node.attrs.get(PLUGIN_HANDOFF_ID_ATTRIBUTE) == handoff_id
+                    ):
+                        matched.append({
+                            "path": node.full_name(),
+                            "name": node.name,
+                            "className": node.class_name,
+                            "handoffId": node.attrs.get(PLUGIN_HANDOFF_ID_ATTRIBUTE),
+                            "label": node.attrs.get(PLUGIN_HANDOFF_LABEL_ATTRIBUTE),
+                            "metadataJson": node.attrs.get(PLUGIN_HANDOFF_DATA_ATTRIBUTE),
+                        })
+                return {
+                    "protocol": "arena-studio-plugin-handoff/1",
+                    "tag": PLUGIN_HANDOFF_TAG,
+                    "handoffs": matched[:limit],
+                    "total": len(matched),
+                    "limit": limit,
+                    "truncated": len(matched) > limit,
+                }
+
+            if act == "publish":
+                paths = p.get("paths")
+                if paths is None:
+                    targets = list(self.selection)
+                else:
+                    if not isinstance(paths, list) or not paths or len(paths) > PLUGIN_HANDOFF_MAX_INSTANCES:
+                        raise ValueError("publish paths must contain 1-200 Instance paths; omit paths to use current Studio selection")
+                    targets = []
+                    for path in paths:
+                        if not isinstance(path, str):
+                            raise ValueError("each publish path must be a string")
+                        node = self.resolve(path)
+                        if node is None:
+                            raise ValueError(f"could not resolve handoff Instance path: {path}")
+                        if node not in targets:
+                            targets.append(node)
+                if not targets:
+                    raise ValueError("publish needs at least one resolved Instance or a non-empty Studio selection")
+                if len(targets) > PLUGIN_HANDOFF_MAX_INSTANCES:
+                    raise ValueError(f"publish is limited to {PLUGIN_HANDOFF_MAX_INSTANCES} unique Instances")
+                handoff_id = p.get("handoffId")
+                if handoff_id is None or handoff_id == "":
+                    self.handoff_sequence += 1
+                    handoff_id = f"mock-handoff-{self.handoff_sequence}"
+                elif not isinstance(handoff_id, str) or len(handoff_id) > 96:
+                    raise ValueError("handoffId must be a string of at most 96 characters")
+                label = p.get("label") or "Studio plugin handoff"
+                if not isinstance(label, str) or len(label) > 120:
+                    raise ValueError("label must be a string of at most 120 characters")
+                metadata = p.get("metadata") or {}
+                if not isinstance(metadata, dict):
+                    raise ValueError("metadata must be a JSON object")
+                metadata_json = json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                metadata_bytes = len(metadata_json.encode("utf-8"))
+                if metadata_bytes > PLUGIN_HANDOFF_MAX_DATA_BYTES:
+                    raise ValueError("metadata exceeds the 16 KiB encoded limit")
+                handoffs = []
+                for node in targets:
+                    if PLUGIN_HANDOFF_TAG not in node.tags:
+                        node.tags.append(PLUGIN_HANDOFF_TAG)
+                    node.attrs[PLUGIN_HANDOFF_ID_ATTRIBUTE] = handoff_id
+                    node.attrs[PLUGIN_HANDOFF_LABEL_ATTRIBUTE] = label
+                    node.attrs[PLUGIN_HANDOFF_DATA_ATTRIBUTE] = metadata_json
+                    handoffs.append({"path": node.full_name(), "name": node.name, "className": node.class_name})
+                self.selection = targets
+                return {
+                    "ok": True,
+                    "protocol": "arena-studio-plugin-handoff/1",
+                    "handoffId": handoff_id,
+                    "label": label,
+                    "tag": PLUGIN_HANDOFF_TAG,
+                    "count": len(handoffs),
+                    "handoffs": handoffs,
+                    "selectedCount": len(targets),
+                    "metadataJsonBytes": metadata_bytes,
+                    "placeDataPersisted": True,
+                }
+
+            if act == "clear":
+                handoff_id = p.get("handoffId")
+                if handoff_id is not None and (not isinstance(handoff_id, str) or len(handoff_id) > 96):
+                    raise ValueError("handoffId must be a string of at most 96 characters")
+                paths = p.get("paths")
+                if paths is not None and (not isinstance(paths, list) or len(paths) > PLUGIN_HANDOFF_MAX_INSTANCES):
+                    raise ValueError("clear paths must be an array of at most 200 Instance paths")
+                candidates = []
+                if paths:
+                    for path in paths:
+                        if not isinstance(path, str):
+                            raise ValueError("each clear path must be a string")
+                        node = self.resolve(path)
+                        if node is None:
+                            raise ValueError(f"could not resolve handoff Instance path: {path}")
+                        if node not in candidates:
+                            candidates.append(node)
+                if handoff_id is None and not candidates:
+                    raise ValueError("clear requires handoffId or at least one tagged Instance path")
+                if not candidates:
+                    candidates = [node for node in self.root.descendants() if PLUGIN_HANDOFF_TAG in node.tags]
+                cleared = []
+                for node in candidates:
+                    if PLUGIN_HANDOFF_TAG in node.tags and (
+                        handoff_id is None or node.attrs.get(PLUGIN_HANDOFF_ID_ATTRIBUTE) == handoff_id
+                    ):
+                        node.tags.remove(PLUGIN_HANDOFF_TAG)
+                        node.attrs.pop(PLUGIN_HANDOFF_ID_ATTRIBUTE, None)
+                        node.attrs.pop(PLUGIN_HANDOFF_LABEL_ATTRIBUTE, None)
+                        node.attrs.pop(PLUGIN_HANDOFF_DATA_ATTRIBUTE, None)
+                        cleared.append({"path": node.full_name(), "name": node.name, "className": node.class_name})
+                return {
+                    "ok": True,
+                    "protocol": "arena-studio-plugin-handoff/1",
+                    "cleared": cleared,
+                    "count": len(cleared),
+                }
+
+            raise ValueError("action must be capabilities, publish, inspect, or clear")
+
         if kind == "camera":
             act = p.get("action", "get")
             if act in ("focus", "set"):
@@ -1106,6 +1286,8 @@ class MockWorld:
                     "structuredDescendants": True,
                     "playtestForceStop": True,
                     "dockWidgetDashboard": True,
+                    "pluginHandoff": True,
+                    "externalPluginDiscovery": False,
                 },
             }
 

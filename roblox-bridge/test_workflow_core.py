@@ -86,6 +86,146 @@ class TestFacilitySubtasks(WorkflowBusFixture):
             self.bus.complete_subtask(task["id"], qa_subtask, self.builder["id"])
 
 
+class TestFacilityManagementLoop(WorkflowBusFixture):
+    def test_adopt_breach_suppression_and_seal_are_real_bus_work(self):
+        original = self.push(title="The Unfiled Bell", agentId=self.builder["id"],
+                             tags=[f"legacy-{i}" for i in range(20)],
+                             subtasks=["Read containment sensors"])["task"]
+        self.bus.claim_task(original["id"], self.builder["id"], lease_seconds=90)
+        adopted = wf.handle(self.bus, {"action": "facility_adopt", "taskId": original["id"],
+            "risk": "HE", "workType": "repression", "form": "root-watcher", "day": 3})
+        tags = adopted["task"]["tags"]
+        self.assertIn("facility-abnormality", tags)
+        self.assertIn("facility-risk:HE", tags)
+        self.assertIn("facility-work:repression", tags)
+        self.assertIn("facility-form:root-watcher", tags)
+        self.assertIn("facility-day:3", tags)
+        self.assertIn("legacy-0", tags)
+        self.assertLessEqual(len(tags), 20, "adopting must reserve room inside the task's bounded tag list")
+
+        breached = wf.handle(self.bus, {"action": "facility_breach", "taskId": original["id"],
+            "reason": "Work result is unstable; the containment readout is contradictory.", "actor": "Director"})["task"]
+        self.assertEqual(breached["status"], "blocked")
+        self.assertEqual(breached["priority"], "critical")
+        self.assertIsNone(breached["lease"])
+        self.assertIsNone(breached["assignee"])
+        self.assertEqual(breached["subtasks"][0]["status"], "todo")
+        self.assertIn("facility-breach", breached["tags"])
+        self.assertLessEqual(len(breached["tags"]), 20)
+        with self.assertRaisesRegex(KeyError, "Unknown suppression task id"):
+            wf.handle(self.bus, {"action": "facility_seal", "taskId": original["id"],
+                                 "suppressionTaskId": "task-not-created"})
+
+        issued = wf.handle(self.bus, {"action": "facility_suppression_order", "taskId": original["id"],
+            "agentId": self.qa["id"], "reason": "Stabilize the chamber and report evidence.", "day": 3})
+        order = issued["task"]
+        self.assertEqual(order["assignee"], self.qa["id"])
+        self.assertEqual(order["priority"], "critical")
+        self.assertIn("facility-suppression", order["tags"])
+        self.assertIn("facility-source:" + original["id"], order["tags"])
+        self.assertTrue(issued["directive"]["pinned"])
+        with self.assertRaisesRegex(ValueError, "completed and approved"):
+            wf.handle(self.bus, {"action": "facility_seal", "taskId": original["id"],
+                                 "suppressionTaskId": order["id"]})
+        with self.assertRaisesRegex(ValueError, "open suppression order"):
+            wf.handle(self.bus, {"action": "facility_suppression_order", "taskId": original["id"],
+                "agentId": self.builder["id"], "reason": "Duplicate order"})
+
+        for subtask in list(order["subtasks"]):
+            self.bus.claim_task(order["id"], self.qa["id"], lease_seconds=90, subtask_id=subtask["id"])
+            self.bus.complete_subtask(order["id"], subtask["id"], self.qa["id"], "Containment check recorded")
+        self.bus.complete_task(order["id"], self.qa["id"], result="Suppression verified with a stable readout.")
+        self.bus.review_task(order["id"], actor="Director", decision="approved", note="Evidence reviewed")
+        sealed = wf.handle(self.bus, {"action": "facility_seal", "taskId": original["id"],
+            "suppressionTaskId": order["id"], "actor": "Director", "note": "Seal verified."})["task"]
+        self.assertEqual(sealed["status"], "done")
+        self.assertIn("facility-contained", sealed["tags"])
+        self.assertNotIn("facility-breach", sealed["tags"])
+        self.assertLessEqual(len(sealed["tags"]), 20)
+        self.assertEqual(sealed["review"], None)
+        self.assertEqual(wf.lane_of(sealed), "review")
+        self.bus.review_task(original["id"], actor="Director", decision="approved")
+        node = next(n for n in wf.build_board(self.bus)["nodes"] if n.get("taskId") == original["id"])
+        self.assertEqual(node["review"]["state"], "approved")
+
+    def test_facility_breach_requires_adoption_and_rejects_duplicate_incidents(self):
+        task = self.push(title="Unfiled active work", agentId=self.builder["id"])["task"]
+        claimed = self.bus.claim_task(task["id"], self.builder["id"], lease_seconds=90)
+        before = json.dumps(self.bus.tasks[task["id"]], sort_keys=True)
+        with self.assertRaisesRegex(ValueError, "must be registered as a Facility abnormality"):
+            wf.handle(self.bus, {"action": "facility_breach", "taskId": task["id"],
+                                 "reason": "Unstable reading"})
+        self.assertEqual(json.dumps(self.bus.tasks[task["id"]], sort_keys=True), before,
+                         "rejecting an unfiled task must not alter its status, lease, or history")
+        self.assertEqual(claimed["status"], "in_progress")
+
+        wf.handle(self.bus, {"action": "facility_adopt", "taskId": task["id"],
+                             "risk": "TETH", "workType": "insight", "form": "ink-gull", "day": 1})
+        breached = wf.handle(self.bus, {"action": "facility_breach", "taskId": task["id"],
+                                        "reason": "Unstable reading"})["task"]
+        self.assertEqual(breached["status"], "blocked")
+        self.assertIsNone(breached["lease"])
+        after_breach = json.dumps(self.bus.tasks[task["id"]], sort_keys=True)
+        with self.assertRaisesRegex(ValueError, "already has an open facility breach"):
+            wf.handle(self.bus, {"action": "facility_breach", "taskId": task["id"],
+                                 "reason": "Duplicate incident"})
+        self.assertEqual(json.dumps(self.bus.tasks[task["id"]], sort_keys=True), after_breach,
+                         "a duplicate incident must not append another report or disturb a handoff")
+
+    def test_facility_actions_validate_fields_and_require_online_suppression_agents(self):
+        task = self.push(title="A file")["task"]
+        with self.assertRaisesRegex(ValueError, "risk must be"):
+            wf.handle(self.bus, {"action": "facility_adopt", "taskId": task["id"], "risk": "OMEGA"})
+        with self.assertRaisesRegex(ValueError, "workType must be"):
+            wf.handle(self.bus, {"action": "facility_adopt", "taskId": task["id"], "workType": "luck"})
+        wf.handle(self.bus, {"action": "facility_adopt", "taskId": task["id"]})
+        wf.handle(self.bus, {"action": "facility_breach", "taskId": task["id"], "reason": "unexpected error"})
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            wf.handle(self.bus, {"action": "facility_suppression_order", "taskId": task["id"],
+                "agentId": "unknown", "reason": "Contain it"})
+        offline = self.bus.register_agent("Expired suppression agent", "qa", ttl=1)
+        with self.bus.lock:
+            self.bus.agents[offline["id"]]["lastSeen"] = 0
+        with self.assertRaisesRegex(ValueError, "offline"):
+            wf.handle(self.bus, {"action": "facility_suppression_order", "taskId": task["id"],
+                "agentId": offline["id"], "reason": "Contain it"})
+
+    def test_concurrent_managers_cannot_create_duplicate_open_suppression_orders(self):
+        task = self.push(title="Concurrent containment source")["task"]
+        wf.handle(self.bus, {"action": "facility_adopt", "taskId": task["id"]})
+        wf.handle(self.bus, {"action": "facility_breach", "taskId": task["id"], "reason": "Concurrent handoff"})
+        barrier = threading.Barrier(2)
+        outcomes = []
+        result_lock = threading.Lock()
+
+        def issue(agent_id):
+            barrier.wait()
+            try:
+                result = wf.handle(self.bus, {"action": "facility_suppression_order", "taskId": task["id"],
+                    "agentId": agent_id, "reason": "Stabilize the incident"})
+                row = ("ok", result["task"]["id"])
+            except ValueError as exc:
+                row = ("error", str(exc))
+            with result_lock:
+                outcomes.append(row)
+
+        workers = [threading.Thread(target=issue, args=(agent_id,))
+                   for agent_id in (self.builder["id"], self.qa["id"])]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=3)
+            self.assertFalse(worker.is_alive(), "suppression-order request deadlocked")
+        self.assertEqual(sum(1 for outcome in outcomes if outcome[0] == "ok"), 1)
+        self.assertEqual(sum(1 for outcome in outcomes if outcome[0] == "error"), 1)
+        self.assertIn("open suppression order", next(outcome[1] for outcome in outcomes if outcome[0] == "error"))
+        linked = [candidate for candidate in self.bus.tasks.values()
+                  if "facility-suppression" in candidate.get("tags", [])
+                  and f"facility-source:{task['id']}" in candidate.get("tags", [])
+                  and candidate.get("status") not in ("done", "cancelled")]
+        self.assertEqual(len(linked), 1)
+
+
 class TestBoardModel(WorkflowBusFixture):
     def test_board_has_lanes_edges_and_kpis(self):
         first = self.push(title="Build the HUD", agentId="Builder", priority="high",
@@ -546,6 +686,37 @@ class TestMcpWiring(unittest.TestCase):
                               {"action": "push_task", "title": "MCP task",
                                "agentId": agent["id"]})
         self.assertEqual(pushed["action"], "push_task")
+        adopted = execute_tool(client, "workflow_board", {
+            "action": "facility_adopt", "taskId": pushed["task"]["id"],
+            "risk": "TETH", "workType": "insight", "form": "ink-gull", "day": 2,
+        })
+        self.assertIn("facility-abnormality", adopted["task"]["tags"])
+        breached = execute_tool(client, "workflow_board", {
+            "action": "facility_breach", "taskId": pushed["task"]["id"],
+            "reason": "MCP round-trip containment incident",
+        })
+        self.assertEqual(breached["task"]["status"], "blocked")
+        issued = execute_tool(client, "workflow_board", {
+            "action": "facility_suppression_order", "taskId": pushed["task"]["id"],
+            "agentId": agent["id"], "reason": "Stabilize and document verified containment.", "day": 2,
+        })
+        order = issued["task"]
+        for subtask in list(order["subtasks"]):
+            state.bus.claim_task(order["id"], agent["id"], subtask_id=subtask["id"])
+            state.bus.complete_subtask(order["id"], subtask["id"], agent["id"], "Verified by MCP test fixture")
+        state.bus.complete_task(order["id"], agent["id"], result="Containment verified with evidence.")
+        execute_tool(client, "workflow_board", {
+            "action": "review", "taskId": order["id"], "decision": "approved",
+        })
+        sealed = execute_tool(client, "workflow_board", {
+            "action": "facility_seal", "taskId": pushed["task"]["id"],
+            "suppressionTaskId": order["id"],
+        })
+        self.assertEqual(sealed["task"]["status"], "done")
+        self.assertIn("facility-contained", sealed["task"]["tags"])
+        execute_tool(client, "workflow_board", {
+            "action": "review", "taskId": pushed["task"]["id"], "decision": "approved",
+        })
         brief = execute_tool(client, "workflow_brief", {"format": "markdown"})
         self.assertIn("# Workflow brief", brief["markdown"])
         scores = execute_tool(client, "workflow_board", {"action": "scorecard"})
@@ -811,6 +982,11 @@ class TestFacilityBackendHardening(WorkflowBusFixture):
         self.assertIn("complete_subtask", wf_props["action"]["enum"])
         self.assertIn("subtasks", wf_props)
         self.assertIn("subtaskId", wf_props)
+        for action in ("facility_adopt", "facility_breach", "facility_suppression_order", "facility_seal"):
+            self.assertIn(action, wf_props["action"]["enum"])
+            self.assertFalse(is_tool_call_read_only("workflow_board", {"action": action}))
+        for field in ("risk", "workType", "form", "day", "reason", "suppressionTaskId"):
+            self.assertIn(field, wf_props)
         self.assertFalse(is_tool_call_read_only("workflow_board", {"action": "complete_subtask"}))
 
     def test_persistence_mode_0600_expiry_durability_and_subtask_reap_counter(self):

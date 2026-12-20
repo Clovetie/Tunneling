@@ -32,3 +32,8 @@ Agents can import images directly into Roblox Studio **without leaving the workf
 - Always add a root `UIScale` inside `ScreenGui` and set `ResetOnSpawn = false`, `ZIndexBehavior = Enum.ZIndexBehavior.Sibling`.
 - Use `AnchorPoint = Vector2.new(0.5, 0.5)` for centered modals and `UIListLayout` / `UIGridLayout` + `UIPadding` instead of hardcoded pixel offsets.
 - Combine dark translucent fills (`BackgroundColor3 = [0.09, 0.12, 0.17]`, `BackgroundTransparency = 0.12`), `UICorner`, subtle `UIStroke`, and `SpringUI.bindButton` hover feedback.
+
+## Verification
+
+- Run `audit_ui_layout` for the target UI and test each import in connected Studio at its actual target (`ImageLabel`/`ImageButton`, `Decal`, `Texture`, or `ParticleEmitter`). Inspect client output and representative screen sizes; if a permanent asset ID is required, verify it in the intended test experience under the creator that will own it.
+- A local `rbxasset://` preview or screenshot does not prove moderation, permission, or availability to other players, and a layout audit does not prove readability or interaction quality. Do not publish assets or change production places without authorization; list what was tested.

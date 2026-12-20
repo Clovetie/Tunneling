@@ -8,12 +8,12 @@
 > audit-correlated (`no_peer` / `peer_busy` / `probe_timeout` with job and `auditSeq`
 > identifiers), proven by a mid-probe Studio-stop drill. Bundled Luau binaries are the
 > SHA-256-stamped official 0.748 release.
-> Current surface: **110 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> Current surface: **129 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
 > skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
 > (+20 `.rbxmx` models) and 4,320 licensed kit assets.
 
 > **v6.5 note (2026-11-29):** the bridge was `6.5.0` then, and so was the `ArenaBridge.lua`
-> Studio plugin. New: the **Workflow Canvas** (dashboard tab 9) draws every agent and task the
+> Studio plugin. New: the **Workflow Canvas** draws every agent and task the
 > bus knows about — lanes, assignment and dependency edges, drag-to-place cards — and lets the
 > operator **push** work onto an agent and **pull** a finished result back for review, over
 > `GET`/`POST /api/workflow`, the `workflow_board` MCP tool and `workflow_brief` (a markdown,
@@ -50,7 +50,7 @@
 > `de_slop_audit` for eliminating `—` em-dashes and text dumps, `spawn_kit_mesh` for 3D Mesh Priority over blocky
 > primitives, `build_vfx_emitter` for `:Emit(n)` particle bursts, and `operator_chat` for Direct Operator ↔ Agent
 > Live Chat push-injected into every tool call), 16 bundled skills (`.claude/skills/`), 29 Luau modules (`VFXManager`),
-> 32 prefabs, Control Center Tab 8 (`Studio Plugin & Playtest v6`), and sculpted 3D mesh viewport rendering.
+> 32 prefabs, the `Studio Plugin & Playtest` dashboard section, and sculpted 3D mesh viewport rendering.
 >
 > **v5.5 note (2026-11-13):** adds SEP-1649 `.well-known/mcp/server-card.json` & RFC 9728
 > `.well-known/oauth-protected-resource/mcp` discovery, SEP-2243 Base64 header validation, `completion/complete`,

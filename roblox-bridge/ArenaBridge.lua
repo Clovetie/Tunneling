@@ -62,6 +62,15 @@ local Selection = game:GetService("Selection")
 local ServerStorage = game:GetService("ServerStorage")
 local TweenService = game:GetService("TweenService")
 
+-- Public, place-backed handoff contract for plugins that consume Studio
+-- Selection, CollectionService tags, and Instance Attributes.
+local PLUGIN_HANDOFF_TAG = "ArenaBridge_Handoff"
+local PLUGIN_HANDOFF_ID_ATTRIBUTE = "ArenaBridge_HandoffId"
+local PLUGIN_HANDOFF_LABEL_ATTRIBUTE = "ArenaBridge_HandoffLabel"
+local PLUGIN_HANDOFF_DATA_ATTRIBUTE = "ArenaBridge_HandoffData"
+local MAX_PLUGIN_HANDOFF_INSTANCES = 200
+local MAX_PLUGIN_HANDOFF_DATA_BYTES = 16 * 1024
+
 local okSES, ScriptEditorService = pcall(function()
 	return game:GetService("ScriptEditorService")
 end)
@@ -786,7 +795,11 @@ local function readAttributesMap(inst: Instance): { [string]: any }
 end
 
 local function describe(inst: Instance, depth: number, maxChildren: number?, includeStructured: boolean?, structuredDescendants: boolean?): any
-	local childCap = maxChildren or 100
+	local requestedChildCap = tonumber(maxChildren) or 100
+	if requestedChildCap ~= requestedChildCap then
+		requestedChildCap = 100
+	end
+	local childCap = math.floor(math.clamp(requestedChildCap, 1, 500))
 	local node: any = {
 		name = inst.Name,
 		className = inst.ClassName,
@@ -820,12 +833,12 @@ local function describe(inst: Instance, depth: number, maxChildren: number?, inc
 	node.childCount = #allChildren
 	if depth > 0 then
 		local kids = {}
-		for _, child in ipairs(allChildren) do
-			table.insert(kids, describe(child, depth - 1, childCap, structuredDescendants == true, structuredDescendants == true))
-			if #kids >= childCap then
-				node.childrenTruncated = true
-				break
-			end
+		local returnedCount = math.min(#allChildren, childCap)
+		for i = 1, returnedCount do
+			table.insert(kids, describe(allChildren[i], depth - 1, childCap, structuredDescendants == true, structuredDescendants == true))
+		end
+		if #allChildren > childCap then
+			node.childrenTruncated = true
 		end
 		if #kids > 0 then
 			node.children = kids
@@ -1707,12 +1720,17 @@ end
 
 handlers["inspect"] = function(p)
 	local inst = mustResolve(p.path or "game")
+	local requestedDepth = tonumber(p.depth) or 2
+	if requestedDepth ~= requestedDepth then
+		requestedDepth = 2
+	end
+	local inspectDepth = math.floor(math.clamp(requestedDepth, 0, 10))
 	local wantStructured = p.includeStructured ~= false and p.includeProperties ~= false
 	local wantStructuredDesc = (p.includeStructuredDescendants == true) or (p.includeStructuredDescendants ~= false and wantStructured)
 	local out = describe(
 		inst,
-		tonumber(p.depth) or 2,
-		tonumber(p.maxChildren) or 100,
+		inspectDepth,
+		p.maxChildren or 100,
 		wantStructured,
 		wantStructuredDesc
 	)
@@ -2232,6 +2250,192 @@ handlers["selection"] = function(p)
 	return { selection = out, count = #out }
 end
 
+handlers["plugin_handoff"] = function(p)
+	local action = (p and p.action) or "capabilities"
+	if action == "capabilities" then
+		return {
+			protocol = "arena-studio-plugin-handoff/1",
+			tag = PLUGIN_HANDOFF_TAG,
+			attributes = {
+				handoffId = PLUGIN_HANDOFF_ID_ATTRIBUTE,
+				label = PLUGIN_HANDOFF_LABEL_ATTRIBUTE,
+				dataJson = PLUGIN_HANDOFF_DATA_ATTRIBUTE,
+			},
+			sharedSurfaces = {
+				studioSelection = { available = true, ephemeral = true },
+				collectionServiceTags = { available = true, persistent = true },
+				instanceAttributes = { available = true, persistent = true },
+			},
+			externalPluginDiscovery = { available = false, reason = "No supported public Plugin API enumerates installed plugins." },
+			externalPluginActivation = { available = false, reason = "This bridge does not launch or invoke other plugins." },
+			privatePluginApis = { available = false, reason = "Plugin-specific/private APIs are not inspected or called." },
+			persistence = { writesPlaceData = true, warning = "Published tags and Attributes are saved with the place; do not include secrets." },
+			limits = { maxInstances = MAX_PLUGIN_HANDOFF_INSTANCES, maxMetadataBytes = MAX_PLUGIN_HANDOFF_DATA_BYTES },
+		}
+	end
+
+	if action == "inspect" then
+		local handoffId = p.handoffId
+		if handoffId ~= nil and (type(handoffId) ~= "string" or #handoffId > 96) then
+			error("handoffId must be a string of at most 96 characters", 0)
+		end
+		local limit = math.floor(tonumber(p.limit) or 100)
+		if limit < 1 or limit > MAX_PLUGIN_HANDOFF_INSTANCES then
+			error("limit must be between 1 and " .. tostring(MAX_PLUGIN_HANDOFF_INSTANCES), 0)
+		end
+		local matched = {}
+		for _, inst in ipairs(CollectionService:GetTagged(PLUGIN_HANDOFF_TAG)) do
+			if handoffId == nil or inst:GetAttribute(PLUGIN_HANDOFF_ID_ATTRIBUTE) == handoffId then
+				table.insert(matched, {
+					path = fullName(inst),
+					name = inst.Name,
+					className = inst.ClassName,
+					handoffId = inst:GetAttribute(PLUGIN_HANDOFF_ID_ATTRIBUTE),
+					label = inst:GetAttribute(PLUGIN_HANDOFF_LABEL_ATTRIBUTE),
+					metadataJson = inst:GetAttribute(PLUGIN_HANDOFF_DATA_ATTRIBUTE),
+				})
+			end
+		end
+		local out = {}
+		for i = 1, math.min(#matched, limit) do
+			table.insert(out, matched[i])
+		end
+		return { protocol = "arena-studio-plugin-handoff/1", tag = PLUGIN_HANDOFF_TAG, handoffs = out, total = #matched, limit = limit, truncated = #matched > limit }
+	end
+
+	if action == "publish" then
+		local handoffId = p.handoffId
+		if handoffId == nil or handoffId == "" then
+			handoffId = HttpService:GenerateGUID(false)
+		elseif type(handoffId) ~= "string" or #handoffId > 96 then
+			error("handoffId must be a string of at most 96 characters", 0)
+		end
+		local label = p.label or "Studio plugin handoff"
+		if type(label) ~= "string" or #label > 120 then
+			error("label must be a string of at most 120 characters", 0)
+		end
+		local metadata = p.metadata or {}
+		if type(metadata) ~= "table" then
+			error("metadata must be a JSON object", 0)
+		end
+		local encodedOk, metadataJson = pcall(function()
+			return HttpService:JSONEncode(metadata)
+		end)
+		if not encodedOk then
+			error("metadata must be JSON serializable: " .. tostring(metadataJson), 0)
+		end
+		if #metadataJson > MAX_PLUGIN_HANDOFF_DATA_BYTES then
+			error("metadata exceeds the 16 KiB encoded limit", 0)
+		end
+
+		local targets = {}
+		local seen = {}
+		if p.paths ~= nil then
+			if type(p.paths) ~= "table" or #p.paths == 0 or #p.paths > MAX_PLUGIN_HANDOFF_INSTANCES then
+				error("publish paths must contain 1-200 Instance paths; omit paths to use current Studio selection", 0)
+			end
+			for _, path in ipairs(p.paths) do
+				if type(path) ~= "string" then
+					error("each publish path must be a string", 0)
+				end
+				local inst = resolve(path)
+				if not inst then
+					error("could not resolve handoff Instance path: " .. path, 0)
+				end
+				if not seen[inst] then
+					seen[inst] = true
+					table.insert(targets, inst)
+				end
+			end
+		else
+			for _, inst in ipairs(Selection:Get()) do
+				if not seen[inst] then
+					seen[inst] = true
+					table.insert(targets, inst)
+				end
+			end
+		end
+		if #targets == 0 then
+			error("publish needs at least one resolved Instance or a non-empty Studio selection", 0)
+		end
+		if #targets > MAX_PLUGIN_HANDOFF_INSTANCES then
+			error("publish is limited to " .. tostring(MAX_PLUGIN_HANDOFF_INSTANCES) .. " unique Instances", 0)
+		end
+		local handoffs = {}
+		for _, inst in ipairs(targets) do
+			CollectionService:AddTag(inst, PLUGIN_HANDOFF_TAG)
+			inst:SetAttribute(PLUGIN_HANDOFF_ID_ATTRIBUTE, handoffId)
+			inst:SetAttribute(PLUGIN_HANDOFF_LABEL_ATTRIBUTE, label)
+			inst:SetAttribute(PLUGIN_HANDOFF_DATA_ATTRIBUTE, metadataJson)
+			table.insert(handoffs, {
+				path = fullName(inst),
+				name = inst.Name,
+				className = inst.ClassName,
+			})
+		end
+		Selection:Set(targets)
+		return {
+			ok = true,
+			protocol = "arena-studio-plugin-handoff/1",
+			handoffId = handoffId,
+			label = label,
+			tag = PLUGIN_HANDOFF_TAG,
+			count = #handoffs,
+			handoffs = handoffs,
+			selectedCount = #targets,
+			metadataJsonBytes = #metadataJson,
+			placeDataPersisted = true,
+		}
+	end
+
+	if action == "clear" then
+		local handoffId = p.handoffId
+		if handoffId ~= nil and (type(handoffId) ~= "string" or #handoffId > 96) then
+			error("handoffId must be a string of at most 96 characters", 0)
+		end
+		local candidates = {}
+		local seen = {}
+		if p.paths ~= nil then
+			if type(p.paths) ~= "table" or #p.paths > MAX_PLUGIN_HANDOFF_INSTANCES then
+				error("clear paths must be an array of at most 200 Instance paths", 0)
+			end
+			for _, path in ipairs(p.paths) do
+				if type(path) ~= "string" then
+					error("each clear path must be a string", 0)
+				end
+				local inst = resolve(path)
+				if not inst then
+					error("could not resolve handoff Instance path: " .. path, 0)
+				end
+				if not seen[inst] then
+					seen[inst] = true
+					table.insert(candidates, inst)
+				end
+			end
+		end
+		if handoffId == nil and #candidates == 0 then
+			error("clear requires handoffId or at least one tagged Instance path", 0)
+		end
+		if #candidates == 0 then
+			candidates = CollectionService:GetTagged(PLUGIN_HANDOFF_TAG)
+		end
+		local cleared = {}
+		for _, inst in ipairs(candidates) do
+			if CollectionService:HasTag(inst, PLUGIN_HANDOFF_TAG)
+				and (handoffId == nil or inst:GetAttribute(PLUGIN_HANDOFF_ID_ATTRIBUTE) == handoffId) then
+				CollectionService:RemoveTag(inst, PLUGIN_HANDOFF_TAG)
+				inst:SetAttribute(PLUGIN_HANDOFF_ID_ATTRIBUTE, nil)
+				inst:SetAttribute(PLUGIN_HANDOFF_LABEL_ATTRIBUTE, nil)
+				inst:SetAttribute(PLUGIN_HANDOFF_DATA_ATTRIBUTE, nil)
+				table.insert(cleared, { path = fullName(inst), name = inst.Name, className = inst.ClassName })
+			end
+		end
+		return { ok = true, protocol = "arena-studio-plugin-handoff/1", cleared = cleared, count = #cleared }
+	end
+
+	error("action must be capabilities, publish, inspect, or clear", 0)
+end
+
 handlers["camera"] = function(p)
 	local cam = workspace.CurrentCamera
 	if not cam then
@@ -2626,6 +2830,8 @@ handlers["plugin_info"] = function(_p)
 			structuredDescendants = true,
 			playtestForceStop = true,
 			dockWidgetDashboard = dockWidgetAvailable,
+			pluginHandoff = true,
+			externalPluginDiscovery = false,
 		},
 	}
 end
@@ -3961,6 +4167,10 @@ local function isJobReadOnly(job: any): boolean
 		return true
 	end
 	local p = job.payload or {}
+	if job.type == "plugin_handoff" then
+		local action = p.action or "capabilities"
+		return action == "capabilities" or action == "inspect"
+	end
 	if job.type == "selection" and ((p.action or "get") == "get") then
 		return true
 	end

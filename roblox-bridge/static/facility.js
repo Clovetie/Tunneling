@@ -12,8 +12,21 @@
 (function () {
   'use strict';
 
-  const VERSION = '6.5.0';
+  const VERSION = '7.5.0';
   const POLL_MS = 6000;
+  const MANAGER_STORAGE_KEY = 'arena_facility_manager_v1';
+  const FACILITY_RISK_PE = { ZAYIN: 4, TETH: 8, HE: 14, WAW: 22, ALEPH: 32 };
+  const FACILITY_WORK_TYPES = ['instinct', 'insight', 'attachment', 'repression'];
+  const FACILITY_MOTIFS = {
+    'ink-gull': { name: 'Ink Gull', mark: '⌁' },
+    'porcelain-choir': { name: 'Porcelain Choir', mark: '◌' },
+    'root-watcher': { name: 'Root Watcher', mark: '✣' },
+  };
+  const GEAR_CHOICES = {
+    weapon: ['', 'Quietus baton', 'Lantern carbine', 'Glass-thread cutter', 'Rootbound maul'],
+    suit: ['', 'Containment weave', 'Charcoal ward', 'Porcelain shell', 'Mycelium mantle'],
+    gift: ['', 'Red thread charm', 'Silent bell pin', 'Seed of resolve', 'Night-shift badge'],
+  };
   const SECTOR_ORDER = ['active', 'review', 'blocked', 'queued', 'done'];
   const SECTOR_LABELS = {
     active: 'Active chambers',
@@ -25,7 +38,156 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function defaultManagerState(nowSeconds) {
+    return {
+      schema: 'arena-facility-manager/1', day: 1, phase: 'active', quota: 40, endedQuota: null,
+      startedAt: nowSeconds, endedAt: null, history: [], loadouts: {},
+    };
+  }
+
+  function normalizeManagerState(raw, nowSeconds) {
+    const now = Number.isFinite(Number(nowSeconds)) ? Number(nowSeconds) : Date.now() / 1000;
+    const fallback = defaultManagerState(now);
+    if (!raw || typeof raw !== 'object' || raw.schema !== 'arena-facility-manager/1') return fallback;
+    const day = Number.isInteger(raw.day) && raw.day > 0 && raw.day <= 1000000 ? raw.day : 1;
+    const quota = Number.isFinite(Number(raw.quota)) ? Math.max(1, Math.min(10000, Math.round(Number(raw.quota)))) : 40;
+    const phase = raw.phase === 'intermission' ? 'intermission' : 'active';
+    const startedAt = Number.isFinite(Number(raw.startedAt)) && Number(raw.startedAt) > 0
+      ? Number(raw.startedAt) : now;
+    const endedAt = phase === 'intermission' && raw.endedAt != null
+      && Number.isFinite(Number(raw.endedAt)) && Number(raw.endedAt) > 0
+      ? Number(raw.endedAt) : null;
+    const endedQuota = phase === 'intermission'
+      ? (raw.endedQuota != null && Number.isFinite(Number(raw.endedQuota))
+        ? Math.max(1, Math.min(10000, Math.round(Number(raw.endedQuota)))) : quota)
+      : null;
+    const history = Array.isArray(raw.history) ? raw.history.slice(-30).filter(row => row && typeof row === 'object').map(row => ({
+      day: Math.max(1, Math.min(1000000, Math.round(Number(row.day) || 1))),
+      earned: Math.max(0, Math.round(Number(row.earned) || 0)),
+      quota: Math.max(1, Math.min(10000, Math.round(Number(row.quota) || 40))),
+      endedAt: row.endedAt != null && Number.isFinite(Number(row.endedAt)) && Number(row.endedAt) > 0
+        ? Number(row.endedAt) : null,
+    })) : [];
+    const loadouts = {};
+    if (raw.loadouts && typeof raw.loadouts === 'object' && !Array.isArray(raw.loadouts)) {
+      Object.keys(raw.loadouts).slice(0, 200).forEach(id => {
+        const row = raw.loadouts[id];
+        if (!row || typeof row !== 'object' || id.length > 160) return;
+        const clean = {};
+        Object.keys(GEAR_CHOICES).forEach(slot => {
+          const value = String(row[slot] || '');
+          if (GEAR_CHOICES[slot].includes(value)) clean[slot] = value;
+        });
+        if (Object.values(clean).some(Boolean)) loadouts[id] = clean;
+      });
+    }
+    return { schema: 'arena-facility-manager/1', day, phase, quota, endedQuota, startedAt, endedAt, history, loadouts };
+  }
+
+  function readManagerState() {
+    const now = Date.now() / 1000;
+    try {
+      const raw = localStorage.getItem(MANAGER_STORAGE_KEY);
+      return raw ? normalizeManagerState(JSON.parse(raw), now) : defaultManagerState(now);
+    } catch (_) { return defaultManagerState(now); }
+  }
+
+  function saveManagerState() {
+    try {
+      localStorage.setItem(MANAGER_STORAGE_KEY, JSON.stringify(state.manager));
+      return true;
+    } catch (_) { return false; }
+  }
+
+  function handleManagerStorage(event) {
+    if (!event || (event.key !== MANAGER_STORAGE_KEY && event.key !== null)) return false;
+    const now = Date.now() / 1000;
+    let next;
+    if (event.key === null || event.newValue === null) {
+      next = defaultManagerState(now);
+    } else {
+      let raw;
+      try { raw = JSON.parse(String(event.newValue)); }
+      catch (_) {
+        setStatus('Ignored invalid manager-state update from another tab.');
+        return false;
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+          || raw.schema !== 'arena-facility-manager/1') {
+        setStatus('Ignored incompatible manager-state update from another tab.');
+        return false;
+      }
+      next = normalizeManagerState(raw, now);
+    }
+    state.manager = next;
+    render();
+    renderLoadoutEditor();
+    setStatus(event.key === null || event.newValue === null
+      ? 'Manager state cleared in another tab.'
+      : 'Manager state synchronized from another Facility tab.');
+    return true;
+  }
+
+  function facilityTags(task) {
+    return Array.isArray(task && task.tags) ? task.tags.map(tag => String(tag)) : [];
+  }
+
+  function isFacilityAbnormality(task) {
+    return facilityTags(task).includes('facility-abnormality');
+  }
+
+  function isFacilitySuppression(task) {
+    return facilityTags(task).includes('facility-suppression');
+  }
+
+  function facilityRisk(task) {
+    const tag = facilityTags(task).find(value => value.indexOf('facility-risk:') === 0);
+    const risk = tag ? tag.slice('facility-risk:'.length).toUpperCase() : 'ZAYIN';
+    return Object.prototype.hasOwnProperty.call(FACILITY_RISK_PE, risk) ? risk : 'ZAYIN';
+  }
+
+  function facilityWorkType(task) {
+    const tag = facilityTags(task).find(value => value.indexOf('facility-work:') === 0);
+    const work = tag ? tag.slice('facility-work:'.length).toLowerCase() : 'insight';
+    return FACILITY_WORK_TYPES.includes(work) ? work : 'insight';
+  }
+
+  function facilityForm(task) {
+    const tag = facilityTags(task).find(value => value.indexOf('facility-form:') === 0);
+    const form = tag ? tag.slice('facility-form:'.length).toLowerCase() : '';
+    if (FACILITY_MOTIFS[form]) return form;
+    const key = String((task && (task.taskId || task.id)) || 'unknown');
+    let hash = 0;
+    for (let i = 0; i < key.length; i += 1) hash = ((hash * 31) + key.charCodeAt(i)) >>> 0;
+    return Object.keys(FACILITY_MOTIFS)[hash % Object.keys(FACILITY_MOTIFS).length];
+  }
+
+  function taskNeedsSuppression(task) {
+    // Only an explicit manager-declared breach should open the suppression
+    // workflow; a dependency-blocked or adopted blocked task still needs review.
+    return facilityTags(task).includes('facility-breach');
+  }
+
+  function quotaProgress(tasks, manager, nowSeconds) {
+    const m = manager || defaultManagerState(Date.now() / 1000);
+    const now = Number.isFinite(Number(nowSeconds)) ? Number(nowSeconds) : Date.now() / 1000;
+    const end = m.phase === 'intermission' && m.endedAt != null && Number.isFinite(Number(m.endedAt)) ? Number(m.endedAt) : now;
+    let earned = 0;
+    let approved = 0;
+    (tasks || []).forEach(task => {
+      if (!isFacilityAbnormality(task)) return;
+      const review = task.review || {};
+      const at = Number(review.at);
+      if (review.state !== 'approved' || !Number.isFinite(at) || at < Number(m.startedAt || 0) || at > end) return;
+      earned += FACILITY_RISK_PE[facilityRisk(task)] || FACILITY_RISK_PE.ZAYIN;
+      approved += 1;
+    });
+    const target = Math.max(1, Math.min(10000, Math.round(Number(m.quota) || 40)));
+    return { earned, target, remaining: Math.max(0, target - earned), approved, complete: earned >= target };
+  }
+
   const state = {
+    manager: readManagerState(),
     agents: [],
     tasks: [],
     activity: [],
@@ -114,6 +276,278 @@
     if (s < 3600) return Math.round(s / 60) + 'm ago';
     if (s < 86400) return Math.round(s / 3600) + 'h ago';
     return Math.round(s / 86400) + 'd ago';
+  }
+
+  function currentQuota() {
+    const manager = state.manager.phase === 'intermission'
+      ? Object.assign({}, state.manager, { quota: state.manager.endedQuota || state.manager.quota })
+      : state.manager;
+    return quotaProgress(state.tasks, manager, Date.now() / 1000);
+  }
+
+  function fillLoadoutAgentSelect() {
+    const sel = $('facility-loadout-agent');
+    if (!sel) return;
+    const previous = sel.value || '';
+    sel.replaceChildren(new Option('Select a registered agent', ''));
+    state.agents.forEach(agent => {
+      const id = agent.agentId || agent.id;
+      const option = new Option((agent.name || id) + ' · ' + (agent.online ? 'online' : 'offline'), id);
+      option.disabled = false;
+      sel.appendChild(option);
+    });
+    const retained = previous && state.agents.some(agent => (agent.agentId || agent.id) === previous);
+    if (retained) sel.value = previous;
+    else if (previous) renderLoadoutEditor();
+  }
+
+  function renderLoadoutEditor() {
+    const sel = $('facility-loadout-agent');
+    const summary = $('facility-gear-current');
+    const agentId = sel && sel.value;
+    if (!agentId) {
+      ['weapon', 'suit', 'gift'].forEach(slot => {
+        const control = $('facility-gear-' + slot);
+        if (control) control.value = '';
+      });
+      if (summary) summary.textContent = 'Select a registered agent to inspect their loadout.';
+      return;
+    }
+    const agent = agentById(agentId);
+    const gear = state.manager.loadouts[agentId] || {};
+    ['weapon', 'suit', 'gift'].forEach(slot => {
+      const control = $('facility-gear-' + slot);
+      if (control) control.value = gear[slot] || '';
+    });
+    if (summary) {
+      const rows = [gear.weapon, gear.suit, gear.gift].filter(Boolean);
+      summary.textContent = (agent ? agent.name : agentId) + ': '
+        + (rows.length ? rows.join(' · ') : 'no equipment issued');
+    }
+  }
+
+  function renderManagerConsole() {
+    const manager = state.manager;
+    const progress = currentQuota();
+    const day = $('facility-day-number');
+    const phase = $('facility-day-phase');
+    const earned = $('facility-quota-earned');
+    const targetLabel = $('facility-quota-target-label');
+    const targetInputLabel = $('facility-quota-input-label');
+    const target = $('facility-quota-target');
+    const bar = $('facility-quota-progress');
+    const note = $('facility-quota-note');
+    const endButton = $('facility-end-day');
+    const startButton = $('facility-start-day');
+    const dayStatus = $('facility-day-status');
+    if (day) day.textContent = String(manager.day).padStart(2, '0');
+    if (phase) {
+      phase.textContent = manager.phase === 'active' ? 'DAY ACTIVE' : 'DEPLOYMENT WINDOW';
+      phase.classList.toggle('is-intermission', manager.phase === 'intermission');
+    }
+    if (earned) earned.textContent = String(progress.earned);
+    if (targetLabel) targetLabel.textContent = String(progress.target);
+    if (targetInputLabel) targetInputLabel.textContent = manager.phase === 'active' ? 'Set quota' : 'Next day quota';
+    if (target && target.value !== String(manager.quota)) target.value = String(manager.quota);
+    if (bar) {
+      bar.max = String(progress.target);
+      bar.value = String(Math.min(progress.earned, progress.target));
+      bar.setAttribute('aria-valuetext', progress.earned + ' of ' + progress.target + ' PE');
+    }
+    if (note) {
+      let message;
+      if (manager.phase === 'intermission') message = 'Day closed at '
+        + progress.earned + ' / ' + progress.target + ' PE. Next day target: '
+        + manager.quota + ' PE. Active agent work continues.';
+      else if (progress.complete) message = 'Quota met. The day remains open until you end it.';
+      else message = progress.remaining + ' PE remaining. Only manager-approved abnormality work earns quota.';
+      if (state.pagination && state.pagination.truncated) {
+        message += ' Board is paginated; PE may be incomplete until all tasks are loaded.';
+      }
+      note.textContent = message;
+    }
+    if (endButton) endButton.hidden = manager.phase !== 'active';
+    if (startButton) {
+      startButton.hidden = manager.phase !== 'intermission';
+      startButton.textContent = 'Begin Day ' + (manager.day + 1);
+    }
+    if (dayStatus) dayStatus.textContent = manager.phase === 'active'
+      ? 'Day ' + manager.day + ' · work continues'
+      : 'Day ' + manager.day + ' closed · agents still working';
+    fillLoadoutAgentSelect();
+    renderDayHistory();
+  }
+
+  function renderDayHistory() {
+    const list = $('facility-history-list');
+    const count = $('facility-history-count');
+    if (!list) return;
+    list.replaceChildren();
+    const history = Array.isArray(state.manager.history) ? state.manager.history : [];
+    const rows = history.slice(-8).reverse();
+    const exportButton = $('facility-history-export');
+    if (exportButton) exportButton.disabled = history.length === 0;
+    if (count) count.textContent = history.length
+      ? history.length + ' closed day' + (history.length === 1 ? '' : 's')
+      : 'No closed days yet';
+    if (!rows.length) {
+      list.appendChild(text('li', 'Close your first day to create a quota record.', 'muted small'));
+      return;
+    }
+    rows.forEach(row => {
+      const item = document.createElement('li');
+      item.className = 'facility-history-row';
+      const head = text('div', null, 'facility-history-row-head');
+      head.appendChild(text('strong', 'DAY ' + String(row.day).padStart(2, '0')));
+      const met = row.earned >= row.quota;
+      head.appendChild(text('span', met ? 'QUOTA MET' : (Math.max(0, row.quota - row.earned) + ' PE SHORT'),
+        'facility-history-result' + (met ? ' is-met' : ' is-short')));
+      item.appendChild(head);
+      item.appendChild(text('div', row.earned + ' / ' + row.quota + ' PE earned', 'facility-history-pe'));
+      const ended = row.endedAt == null ? NaN : Number(row.endedAt);
+      const date = new Date(ended * 1000);
+      const stamp = text('time', Number.isFinite(ended) && Number.isFinite(date.getTime())
+        ? date.toLocaleString() : 'Close time unavailable', 'facility-history-date');
+      stamp.dateTime = Number.isFinite(date.getTime()) ? date.toISOString() : '';
+      item.appendChild(stamp);
+      list.appendChild(item);
+    });
+  }
+
+  function buildDayHistoryCsv(history) {
+    const fields = [['day', 'earned_pe', 'quota_pe', 'shortfall_pe', 'quota_met', 'closed_at_utc']];
+    (Array.isArray(history) ? history.slice(-30) : []).forEach(row => {
+      if (!row || typeof row !== 'object') return;
+      const day = Math.max(1, Math.min(1000000, Math.round(Number(row.day) || 1)));
+      const earnedValue = Number(row.earned);
+      const earned = Number.isFinite(earnedValue) ? Math.max(0, Math.round(earnedValue)) : 0;
+      const quotaValue = Number(row.quota);
+      const quota = Number.isFinite(quotaValue) ? Math.max(1, Math.min(10000, Math.round(quotaValue))) : 40;
+      const endedAt = Number(row.endedAt);
+      const closedAt = Number.isFinite(endedAt) && endedAt > 0
+        && Number.isFinite(new Date(endedAt * 1000).getTime())
+        ? new Date(endedAt * 1000).toISOString() : '';
+      fields.push([day, earned, quota, Math.max(0, quota - earned), earned >= quota ? 'yes' : 'no', closedAt]);
+    });
+    return fields.map(row => row.map(value => '"' + String(value).replace(/"/g, '""') + '"').join(',')).join('\r\n') + '\r\n';
+  }
+
+  function exportDayHistory() {
+    const history = Array.isArray(state.manager.history) ? state.manager.history : [];
+    if (!history.length) {
+      setStatus('There are no closed days to export yet.');
+      return false;
+    }
+    if (typeof Blob !== 'function' || !window.URL
+        || typeof window.URL.createObjectURL !== 'function') {
+      setStatus('CSV export is unavailable in this browser.');
+      return false;
+    }
+    let url = '';
+    let link = null;
+    let appended = false;
+    try {
+      const blob = new Blob([buildDayHistoryCsv(history)], { type: 'text/csv;charset=utf-8' });
+      url = window.URL.createObjectURL(blob);
+      link = document.createElement('a');
+      link.href = url;
+      link.download = 'facility-quota-ledger-' + new Date().toISOString().slice(0, 10) + '.csv';
+      link.hidden = true;
+      if (!document.body) throw new Error('document body is unavailable');
+      document.body.appendChild(link);
+      appended = true;
+      link.click();
+      setStatus('Downloaded ' + history.length + ' quota record' + (history.length === 1 ? '' : 's') + ' as CSV.');
+      return true;
+    } catch (error) {
+      setStatus('CSV export failed: ' + (error && error.message ? error.message : 'browser download unavailable'));
+      return false;
+    } finally {
+      if (appended && document.body) document.body.removeChild(link);
+      if (url && typeof window.URL.revokeObjectURL === 'function') {
+        window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+      }
+    }
+  }
+
+  function setQuotaTarget(value) {
+    const amount = Number(value);
+    if (!Number.isFinite(amount) || amount < 1) return false;
+    state.manager.quota = Math.max(1, Math.min(10000, Math.round(amount)));
+    const saved = saveManagerState();
+    renderManagerConsole();
+    setStatus(saved ? (state.manager.phase === 'intermission'
+      ? 'Next day quota set to ' + state.manager.quota + ' PE. Day ' + state.manager.day + ' remains closed at its recorded target.'
+      : 'Quota set to ' + state.manager.quota + ' PE for Day ' + state.manager.day + '.')
+      : 'Quota updated for this session, but browser storage is unavailable.');
+    return true;
+  }
+
+  function endDay() {
+    if (state.manager.phase !== 'active') return false;
+    const progress = currentQuota();
+    const prompt = 'End Day ' + state.manager.day + ' at ' + progress.earned + ' / ' + progress.target
+      + ' PE? This closes only the local quota window; all agent tasks and leases continue.';
+    if (typeof window.confirm === 'function' && !window.confirm(prompt)) return false;
+    const now = Date.now() / 1000;
+    state.manager.history.push({ day: state.manager.day, earned: progress.earned,
+      quota: progress.target, endedAt: now });
+    state.manager.history = state.manager.history.slice(-30);
+    state.manager.endedAt = now;
+    state.manager.endedQuota = progress.target;
+    state.manager.phase = 'intermission';
+    const saved = saveManagerState();
+    renderManagerConsole();
+    setStatus(saved ? 'Day ' + state.manager.day + ' ended. Agents continue their active work; equip loadouts, then begin the next day.'
+      : 'Day ended for this session, but browser storage is unavailable. Agent tasks were not changed.');
+    return true;
+  }
+
+  function startNextDay() {
+    if (state.manager.phase !== 'intermission') return false;
+    state.manager.day = Math.min(1000000, state.manager.day + 1);
+    state.manager.phase = 'active';
+    state.manager.startedAt = Date.now() / 1000;
+    state.manager.endedAt = null;
+    state.manager.endedQuota = null;
+    const saved = saveManagerState();
+    renderManagerConsole();
+    setStatus(saved ? 'Day ' + state.manager.day + ' started. Existing tasks and leases carried on without interruption.'
+      : 'New day started for this session, but browser storage is unavailable. Agent tasks were not changed.');
+    return true;
+  }
+
+  function saveLoadout() {
+    const sel = $('facility-loadout-agent');
+    const agentId = sel && sel.value;
+    if (!agentId || !agentById(agentId)) { setStatus('Select a registered agent before issuing equipment.'); return false; }
+    const gear = {};
+    ['weapon', 'suit', 'gift'].forEach(slot => {
+      const control = $('facility-gear-' + slot);
+      const value = String((control && control.value) || '');
+      if (GEAR_CHOICES[slot].includes(value) && value) gear[slot] = value;
+    });
+    if (Object.keys(gear).length) state.manager.loadouts[agentId] = gear;
+    else delete state.manager.loadouts[agentId];
+    const saved = saveManagerState();
+    renderLoadoutEditor();
+    render();
+    setStatus(saved ? 'Loadout saved for ' + (agentById(agentId).name || agentId) + ' in this browser.'
+      : 'Loadout updated for this session, but browser storage is unavailable.');
+    return true;
+  }
+
+  function clearLoadout() {
+    const sel = $('facility-loadout-agent');
+    const agentId = sel && sel.value;
+    if (!agentId) { setStatus('Select an agent first.'); return false; }
+    delete state.manager.loadouts[agentId];
+    const saved = saveManagerState();
+    renderLoadoutEditor();
+    render();
+    setStatus(saved ? 'Equipment returned to storage for ' + (agentById(agentId) || {}).name + '.'
+      : 'Loadout cleared for this session, but browser storage is unavailable.');
+    return true;
   }
 
   function makeStamp(ts, prefix) {
@@ -336,6 +770,25 @@
     }
   }
 
+  function renderContainmentAlerts() {
+    const host = $('facility-alerts');
+    if (!host) return;
+    const incidents = state.tasks.filter(taskNeedsSuppression);
+    host.replaceChildren();
+    host.hidden = incidents.length === 0;
+    if (!incidents.length) return;
+    const intro = text('div', null, 'facility-alert-copy');
+    intro.appendChild(text('strong', 'Containment alarm · ' + incidents.length + ' incident' + (incidents.length === 1 ? '' : 's')));
+    intro.appendChild(text('span', 'Blocked abnormality work is not silently treated as success. Open the file, record the failure, and issue a suppression task.'));
+    host.appendChild(intro);
+    incidents.slice(0, 8).forEach(task => {
+      const row = makeBtn((task.title || task.taskId) + ' · ' + task.taskId, 'facility-alert-item', () => selectTask(task, true));
+      row.setAttribute('aria-label', 'Open containment incident ' + (task.title || task.taskId));
+      host.appendChild(row);
+    });
+    if (incidents.length > 8) host.appendChild(text('span', '+' + (incidents.length - 8) + ' more incidents', 'muted small'));
+  }
+
   function applyZoom() {
     const world = $('facility-world');
     const lbl = $('facility-zoom-label');
@@ -370,6 +823,11 @@
     const badges = text('div', null, 'facility-room-badges');
     if (agent.openTasks) badges.appendChild(text('span', agent.openTasks + ' open', 'facility-badge'));
     if (agent.inboxUnread) badges.appendChild(text('span', agent.inboxUnread + ' unread', 'facility-badge is-review'));
+    const loadout = state.manager.loadouts[aid];
+    if (loadout && Object.values(loadout).some(Boolean)) {
+      const equipped = [loadout.weapon, loadout.suit, loadout.gift].filter(Boolean);
+      badges.appendChild(text('span', 'E.G.O. · ' + equipped.join(' / '), 'facility-badge is-gear'));
+    }
     if (badges.children.length) pod.appendChild(badges);
 
     const avWrap = text('div', null, 'facility-avatars');
@@ -386,22 +844,36 @@
     const lane = task.lane || 'queued';
     const isSel = state.selected && state.selected.kind === 'task' && state.selected.id === task.taskId;
     const isLinked = !isSel && linkedSet.has(task.taskId);
+    const isAnomaly = isFacilityAbnormality(task);
+    const breached = taskNeedsSuppression(task);
+    const form = facilityForm(task);
+    const motif = FACILITY_MOTIFS[form];
+    const risk = facilityRisk(task);
+    const work = facilityWorkType(task);
     const room = document.createElement('button');
     room.type = 'button';
-    room.className = 'facility-room lane-' + lane
+    room.className = 'facility-room lane-' + lane + ' facility-abnormality-card'
       + (isSel ? ' is-selected' : '')
-      + (isLinked ? ' is-linked' : '');
+      + (isLinked ? ' is-linked' : '')
+      + (isAnomaly ? ' is-filed' : ' is-unfiled')
+      + (breached ? ' is-breached' : '');
     room.dataset.id = task.taskId;
     room.setAttribute('aria-pressed', String(Boolean(isSel)));
 
     const top = text('div', null, 'facility-room-top');
     top.appendChild(text('span', task.taskId));
-    const pri = task.priority || 'normal';
-    const priCls = pri === 'critical' ? 'pri-critical' : (pri === 'high' ? 'pri-high' : '');
-    top.appendChild(text('span', pri, 'facility-badge ' + priCls));
+    top.appendChild(text('span', isAnomaly ? risk : 'UNFILED', 'facility-badge facility-risk-tag risk-' + risk.toLowerCase()));
     room.appendChild(top);
 
+    const art = text('div', null, 'facility-abnormality-art' + (breached ? ' is-breached' : ''));
+    const glyph = text('span', motif.mark, 'facility-art-glyph motif-' + form);
+    glyph.setAttribute('aria-hidden', 'true');
+    glyph.title = 'Abstract chamber motif · ' + motif.name;
+    art.appendChild(glyph);
+    art.appendChild(text('span', breached ? 'BREACH' : risk, 'facility-art-stamp'));
+    room.appendChild(art);
     room.appendChild(text('strong', task.title || task.taskId, 'facility-room-title'));
+    room.appendChild(text('div', work.toUpperCase() + ' · ' + motif.name + (isAnomaly ? '' : ' · unfiled record'), 'facility-anomaly-meta'));
 
     const who = (task.assigneeNames && task.assigneeNames.length)
       ? task.assigneeNames.join(', ')
@@ -409,6 +881,8 @@
     room.appendChild(text('div', (task.lane || task.status || 'unknown') + ' · ' + who, 'facility-room-meta'));
 
     const badges = text('div', null, 'facility-room-badges');
+    if (breached) badges.appendChild(text('span', 'SUPPRESSION REQUIRED', 'facility-badge is-breach'));
+    if (isFacilitySuppression(task)) badges.appendChild(text('span', 'SUPPRESSION ORDER', 'facility-badge is-gear'));
     if (task.needsReview) badges.appendChild(text('span', 'needs review', 'facility-badge is-review'));
     if (task.pulledAt) badges.appendChild(text('span', 'pulled', 'facility-badge is-pulled'));
     if (task.leaseRemainingSeconds != null) {
@@ -543,7 +1017,9 @@
       map.classList.toggle('facility-paused', Boolean(state.paused || (reduced && reduced.checked)));
     }
     applyZoom();
+    renderManagerConsole();
     renderKpis();
+    renderContainmentAlerts();
 
     const linkedSet = linkedTaskIdsForSelection();
 
@@ -590,7 +1066,7 @@
         host.appendChild(box);
       });
     } else {
-      host.appendChild(text('div', q ? 'No chambers match your search.' : 'No task chambers on the board. Use "Push chamber" to add one.', 'facility-empty'));
+      host.appendChild(text('div', q ? 'No chambers match your search.' : 'No work orders on the board. Use "Register abnormality" to start a containment file.', 'facility-empty'));
     }
 
     const stEl = $('facility-state');
@@ -675,6 +1151,151 @@
     }
   }
 
+  function linkedSuppressionOrders(taskId) {
+    const marker = 'facility-source:' + taskId;
+    return state.tasks.filter(candidate => isFacilitySuppression(candidate) && facilityTags(candidate).includes(marker));
+  }
+
+  function addFacilityTaskControls(host, task) {
+    if (!host || !task) return;
+    const sec = text('div', null, 'facility-sec facility-case-file');
+    sec.appendChild(text('h4', isFacilitySuppression(task) ? 'Suppression assignment' : 'Abnormality file'));
+
+    if (isFacilitySuppression(task)) {
+      const sourceTag = facilityTags(task).find(tag => tag.indexOf('facility-source:') === 0);
+      const source = sourceTag ? taskById(sourceTag.slice('facility-source:'.length)) : null;
+      sec.appendChild(text('p', 'This is a real AgentBus task. Its linked containment file can only be sealed after this order is completed and manager-approved.', 'muted small'));
+      if (source) sec.appendChild(makeBtn('Open source abnormality · ' + source.taskId, '', () => selectTask(source, true)));
+      host.appendChild(sec);
+      return;
+    }
+
+    if (!isFacilityAbnormality(task)) {
+      sec.appendChild(text('p', 'This existing workflow task is not yet counted as Facility work. Register it with a manager-selected risk and work profile; its current status, assignment, and lease remain unchanged.', 'muted small'));
+      const choices = text('div', null, 'facility-adopt-grid');
+      const riskPicker = document.createElement('select');
+      riskPicker.id = 'facility-adopt-risk';
+      riskPicker.setAttribute('aria-label', 'Select abnormality risk class');
+      Object.keys(FACILITY_RISK_PE).forEach(risk => riskPicker.appendChild(new Option(risk + ' · ' + FACILITY_RISK_PE[risk] + ' PE', risk)));
+      const workPicker = document.createElement('select');
+      workPicker.id = 'facility-adopt-work';
+      workPicker.setAttribute('aria-label', 'Select work procedure');
+      FACILITY_WORK_TYPES.forEach(work => workPicker.appendChild(new Option(work.charAt(0).toUpperCase() + work.slice(1), work)));
+      const formPicker = document.createElement('select');
+      formPicker.id = 'facility-adopt-form';
+      formPicker.setAttribute('aria-label', 'Select chamber motif');
+      Object.keys(FACILITY_MOTIFS).forEach(form => formPicker.appendChild(new Option(FACILITY_MOTIFS[form].name, form)));
+      riskPicker.value = 'ZAYIN';
+      workPicker.value = 'insight';
+      formPicker.value = facilityForm(task);
+      [[riskPicker, 'Risk'], [workPicker, 'Procedure'], [formPicker, 'Motif']].forEach(([control, label]) => {
+        const field = text('label', null, 'wf-field');
+        field.appendChild(text('span', label));
+        field.appendChild(control);
+        choices.appendChild(field);
+      });
+      sec.appendChild(choices);
+      sec.appendChild(makeBtn('Register as abnormality', 'primary', async () => {
+        const res = await runWorkflow({ action: 'facility_adopt', taskId: task.taskId,
+          risk: riskPicker.value, workType: workPicker.value, form: formPicker.value,
+          day: state.manager.day, actor: actorName() }, 'Abnormality registered. Existing agent work was not changed.');
+        if (res && res.task) selectTask(taskById(task.taskId) || res.task, false);
+      }));
+      host.appendChild(sec);
+      return;
+    }
+
+    const risk = facilityRisk(task);
+    const work = facilityWorkType(task);
+    const motif = FACILITY_MOTIFS[facilityForm(task)];
+    const riskLine = text('div', null, 'facility-file-stats');
+    riskLine.appendChild(text('span', 'RISK · ' + risk, 'facility-file-risk risk-' + risk.toLowerCase()));
+    riskLine.appendChild(text('span', 'WORK · ' + work.toUpperCase()));
+    riskLine.appendChild(text('span', 'APPROVED REWARD · ' + FACILITY_RISK_PE[risk] + ' PE'));
+    sec.appendChild(riskLine);
+    sec.appendChild(text('div', 'Chamber motif · ' + motif.name + ' · Day tag ' + (facilityTags(task).find(tag => tag.indexOf('facility-day:') === 0) || 'facility-day:unknown').slice('facility-day:'.length), 'muted small'));
+
+    if (facilityTags(task).includes('facility-contained')) {
+      sec.appendChild(text('div', 'CONTAINMENT SEALED · Awaiting the manager’s final review for quota credit.', 'facility-contained-banner'));
+      host.appendChild(sec);
+      return;
+    }
+
+    const breached = taskNeedsSuppression(task);
+    const orders = linkedSuppressionOrders(task.taskId);
+    const activeOrder = orders.find(order => order.status !== 'done' && order.status !== 'cancelled');
+    const approvedOrder = orders.find(order => order.status === 'done' && (order.review || {}).state === 'approved');
+    if (breached) {
+      sec.appendChild(text('div', 'BREACH / INSTABILITY · Original task is held in the blocked lane. Declare a suppression order for an online agent.', 'facility-breach-banner'));
+    } else if (task.status === 'done' || task.status === 'cancelled') {
+      sec.appendChild(text('div', 'Work is finished. Use the normal manager review controls below; changes requested reopen the abnormality work.', 'muted small'));
+      host.appendChild(sec);
+      return;
+    } else {
+      sec.appendChild(text('div', 'If a result is unsafe, failed, or unstable, record the breach here. Active leases are released only when you explicitly declare it.', 'muted small'));
+    }
+
+    const reason = document.createElement('textarea');
+    reason.id = 'facility-breach-reason';
+    reason.rows = 2;
+    reason.maxLength = 1000;
+    reason.placeholder = breached ? 'Containment objective / suppression brief' : 'What failed or became unstable?';
+    sec.appendChild(reason);
+
+    if (!breached) {
+      sec.appendChild(makeBtn('Declare breach · release leases', 'danger', async () => {
+        const report = String(reason.value || '').trim();
+        if (!report) { setStatus('Enter a brief incident report before declaring a breach.'); return; }
+        if (typeof window.confirm === 'function' && !window.confirm('Declare a breach for ' + (task.title || task.taskId)
+            + '? Active leases for this task will be released so suppression can be assigned.')) return;
+        await runWorkflow({ action: 'facility_breach', taskId: task.taskId, reason: report,
+          actor: actorName() }, 'Breach declared. The task is blocked and its active leases were released.');
+      }));
+      host.appendChild(sec);
+      return;
+    }
+
+    if (activeOrder) {
+      sec.appendChild(text('div', 'Suppression order ' + activeOrder.taskId + ' · ' + (activeOrder.lane || activeOrder.status), 'facility-order-banner'));
+      sec.appendChild(makeBtn('Open suppression order', '', () => selectTask(activeOrder, true)));
+    } else if (approvedOrder) {
+      sec.appendChild(text('div', 'Suppression order ' + approvedOrder.taskId + ' is completed and approved.', 'facility-contained-banner'));
+      sec.appendChild(makeBtn('Seal containment', 'primary', async () => {
+        if (typeof window.confirm === 'function' && !window.confirm('Seal ' + (task.title || task.taskId)
+            + ' using approved suppression order ' + approvedOrder.taskId + '? The abnormality will move to manager review.')) return;
+        await runWorkflow({ action: 'facility_seal', taskId: task.taskId,
+          suppressionTaskId: approvedOrder.taskId, note: String(reason.value || '').trim(),
+          actor: actorName() }, 'Containment sealed. Review the abnormality file to award its quota PE.');
+      }));
+      sec.appendChild(makeBtn('Open suppression order', '', () => selectTask(approvedOrder, true)));
+    } else {
+      const agentPicker = document.createElement('select');
+      agentPicker.id = 'facility-suppression-agent';
+      agentPicker.setAttribute('aria-label', 'Choose online agent for suppression order');
+      agentPicker.appendChild(new Option('Select online suppression agent', ''));
+      state.agents.filter(agent => agent.online).forEach(agent => {
+        const id = agent.agentId || agent.id;
+        agentPicker.appendChild(new Option((agent.name || id) + ' · ' + (agent.role || 'agent'), id));
+      });
+      sec.appendChild(agentPicker);
+      if (!state.agents.some(agent => agent.online)) {
+        sec.appendChild(text('div', 'No online agents are available. The breach stays visible; reconnect an agent before issuing an order.', 'muted small'));
+      }
+      sec.appendChild(makeBtn('Issue real suppression task', 'danger', async () => {
+        const agentId = agentPicker.value;
+        const report = String(reason.value || '').trim();
+        if (!agentId) { setStatus('Choose an online agent for the suppression order.'); return; }
+        if (!report) { setStatus('Describe the containment objective before issuing suppression.'); return; }
+        if (typeof window.confirm === 'function' && !window.confirm('Create a critical AgentBus suppression task for ' + agentNameById(agentId) + '?')) return;
+        const res = await runWorkflow({ action: 'facility_suppression_order', taskId: task.taskId,
+          agentId, reason: report, day: state.manager.day, actor: actorName() },
+          'Suppression order assigned to ' + agentNameById(agentId) + '.');
+        if (res && res.task) selectTask(taskById(res.task.id) || task, false);
+      }));
+    }
+    host.appendChild(sec);
+  }
+
   function renderTaskDetail(host, task) {
     const prog = subtaskProgress(task);
     host.appendChild(buildKv([
@@ -688,6 +1309,7 @@
       ['Subtasks', prog.total ? (prog.done + ' of ' + prog.total + ' done') : 'none'],
       ['Tags', (task.tags || []).join(', ')],
     ]));
+    addFacilityTaskControls(host, task);
 
     if (task.detailPreview) {
       const sec = text('div', null, 'facility-sec');
@@ -989,7 +1611,9 @@
 
     if (state.selected.kind === 'task') {
       const task = state.selected.item;
-      if (kindEl) { kindEl.hidden = false; kindEl.textContent = 'CHAMBER · ' + (task.lane || task.status || 'task'); }
+      const identity = isFacilitySuppression(task) ? 'SUPPRESSION ORDER'
+        : (isFacilityAbnormality(task) ? facilityRisk(task) + ' ABNORMALITY' : 'UNFILED TASK');
+      if (kindEl) { kindEl.hidden = false; kindEl.textContent = identity + ' · ' + (task.lane || task.status || 'task'); }
       titleEl.textContent = task.title || task.taskId;
       if (sendBtn) sendBtn.disabled = true;
       renderTaskDetail(host, task);
@@ -1246,25 +1870,65 @@
     }
   }
 
+  function buildFacilityTaskPayload(input) {
+    const values = input || {};
+    const title = String(values.title || '').trim();
+    if (!title) throw new Error('title is required');
+    const workRaw = String(values.workType || 'insight').toLowerCase();
+    const workType = FACILITY_WORK_TYPES.includes(workRaw) ? workRaw : 'insight';
+    const riskRaw = String(values.risk || 'ZAYIN').toUpperCase();
+    const risk = Object.prototype.hasOwnProperty.call(FACILITY_RISK_PE, riskRaw) ? riskRaw : 'ZAYIN';
+    const formRaw = String(values.form || 'ink-gull').toLowerCase();
+    const form = FACILITY_MOTIFS[formRaw] ? formRaw : 'ink-gull';
+    const dayValue = Number(values.day == null ? state.manager.day : values.day);
+    const day = Number.isInteger(dayValue) ? Math.max(1, Math.min(1000000, dayValue)) : state.manager.day;
+    const requestedSubtasks = Array.isArray(values.subtasks)
+      ? values.subtasks.map(value => String(value || '').trim()).filter(Boolean)
+      : String(values.subtasks || '').split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    const subtasks = requestedSubtasks.length ? requestedSubtasks : [
+      'Review containment conditions and the assigned ' + workType + ' procedure',
+      'Perform one bounded work cycle and record observations',
+      'Submit the outcome, residual risk, and containment status',
+    ];
+    const workBrief = String(values.detail || '').trim();
+    const detail = 'Facility file: ' + risk + ' risk · ' + workType.toUpperCase()
+      + ' procedure · ' + FACILITY_MOTIFS[form].name + ' chamber motif · manager day ' + day + '.'
+      + (workBrief ? '\n\n' + workBrief : '');
+    const priorityForRisk = { ZAYIN: 'normal', TETH: 'normal', HE: 'high', WAW: 'high', ALEPH: 'critical' };
+    return {
+      action: 'push_task', title, priority: priorityForRisk[risk],
+      tags: ['facility-mode', 'facility-abnormality', 'facility-risk:' + risk,
+        'facility-work:' + workType, 'facility-form:' + form, 'facility-day:' + day],
+      agentId: String(values.agentId || ''), detail,
+      acceptanceCriteria: [
+        'The work result records the procedure performed and observations.',
+        'Residual risk is stated; unstable or unsafe outcomes are reported as a breach.',
+        'Manager approval is required before this abnormality earns quota PE.',
+      ],
+      subtasks,
+      directive: String(values.directive || '').trim(),
+      pinDirective: Boolean(values.pinDirective),
+      actor: String(values.actor || 'operator'),
+    };
+  }
+
   async function submitChamber() {
     const titleEl = $('facility-new-title');
     const title = String((titleEl && titleEl.value) || '').trim();
-    if (!title) { setStatus('Chamber title is required.'); return; }
-    const subRaw = String(($('facility-new-subtasks') && $('facility-new-subtasks').value) || '');
-    const subtasks = subRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    const payload = {
-      action: 'push_task',
+    if (!title) { setStatus('Abnormality designation is required.'); return; }
+    const payload = buildFacilityTaskPayload({
       title,
-      template: ($('facility-new-template') && $('facility-new-template').value) || '',
-      priority: ($('facility-new-priority') && $('facility-new-priority').value) || 'normal',
-      agentId: ($('facility-new-agent') && $('facility-new-agent').value) || '',
-      detail: ($('facility-new-detail') && $('facility-new-detail').value) || '',
-      directive: ($('facility-new-directive') && $('facility-new-directive').value) || '',
-      pinDirective: Boolean($('facility-new-pin') && $('facility-new-pin').checked),
-      actor: actorName(),
-    };
-    if (subtasks.length) payload.subtasks = subtasks;
-    const res = await runWorkflow(payload, 'Chamber created.');
+      workType: $('facility-new-template') && $('facility-new-template').value,
+      risk: $('facility-new-risk') && $('facility-new-risk').value,
+      form: $('facility-new-form') && $('facility-new-form').value,
+      detail: $('facility-new-detail') && $('facility-new-detail').value,
+      subtasks: $('facility-new-subtasks') && $('facility-new-subtasks').value,
+      agentId: $('facility-new-agent') && $('facility-new-agent').value,
+      directive: $('facility-new-directive') && $('facility-new-directive').value,
+      pinDirective: $('facility-new-pin') && $('facility-new-pin').checked,
+      actor: actorName(), day: state.manager.day,
+    });
+    const res = await runWorkflow(payload, 'Abnormality work order created.');
     if (res && res.task) {
       if (titleEl) titleEl.value = '';
       ['facility-new-detail', 'facility-new-subtasks', 'facility-new-directive'].forEach((id) => {
@@ -1321,6 +1985,11 @@
     if (state.mounted) return true;
     const map = $('facility-map');
     if (!map) return false;
+    // Facility is lazy-mounted; pick up manager changes made in another tab
+    // since this script was first evaluated, then show the local console before
+    // the first AgentBus refresh completes.
+    state.manager = readManagerState();
+    renderManagerConsole();
     state.mounted = true;
 
     const bind = (id, ev, fn) => { const el = $(id); if (el) el.addEventListener(ev, fn); };
@@ -1348,6 +2017,13 @@
     bind('facility-sweep', 'click', sweepStale);
     bind('facility-open-canvas', 'click', openInCanvas);
     bind('facility-reset-view', 'click', resetView);
+    bind('facility-end-day', 'click', endDay);
+    bind('facility-start-day', 'click', startNextDay);
+    bind('facility-quota-target', 'change', (e) => setQuotaTarget(e.target.value));
+    bind('facility-history-export', 'click', exportDayHistory);
+    bind('facility-loadout-agent', 'change', renderLoadoutEditor);
+    bind('facility-gear-save', 'click', saveLoadout);
+    bind('facility-gear-clear', 'click', clearLoadout);
     bind('facility-zoom-in', 'click', () => { state.zoom = Math.min(1.5, Number((state.zoom + 0.1).toFixed(2))); render(); });
     bind('facility-zoom-out', 'click', () => { state.zoom = Math.max(0.6, Number((state.zoom - 0.1).toFixed(2))); render(); });
 
@@ -1458,15 +2134,16 @@
       if (r) r.checked = true;
     }
     if (window.addEventListener) {
+      window.addEventListener('storage', handleManagerStorage);
       window.addEventListener('resize', () => { if (state.active) renderLinks(); });
       window.addEventListener('keydown', (e) => {
         if (!state.active || e.key !== 'Escape') return;
-        const form = $('facility-push-form');
+        const form = $('facility-composer') || $('facility-push-form');
         if (form && !form.hidden) {
           form.hidden = true;
-          const btn = $('facility-push-toggle');
+          const btn = $('facility-compose-btn') || $('facility-push-toggle');
           if (btn) btn.setAttribute('aria-expanded', 'false');
-          setStatus('Closed chamber composer.');
+          setStatus('Closed abnormality composer.');
         }
       });
     }
@@ -1490,12 +2167,31 @@
   window.Facility = {
     VERSION,
     state,
+    normalizeManagerState,
+    handleManagerStorage,
+    buildDayHistoryCsv,
+    exportDayHistory,
+    quotaProgress,
+    isFacilityAbnormality,
+    isFacilitySuppression,
+    taskNeedsSuppression,
+    facilityRisk,
+    facilityWorkType,
+    facilityForm,
     isPublicIntent,
     subtaskProgress,
     computeDependents,
     buildSectors,
     summarizeDelivery,
     filterTimeline,
+    renderManagerConsole,
+    renderContainmentAlerts,
+    endDay,
+    startNextDay,
+    setQuotaTarget,
+    saveLoadout,
+    clearLoadout,
+    buildFacilityTaskPayload,
     mount,
     activate,
     refresh,

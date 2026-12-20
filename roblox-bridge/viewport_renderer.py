@@ -945,11 +945,23 @@ def render_scene_png(
     yaw_offset_deg: float = 0.0,
     pitch_offset_deg: float = 0.0,
     zoom: float = 1.0,
+    quality: str = "high",
 ) -> Tuple[bytes, dict]:
     t_render_start = time.monotonic()
-    w = max(240, min(1280, int(width)))
-    h = max(160, min(800, int(height)))
-    parts = collect_parts_from_tree(workspace_tree)
+    output_w = max(240, min(1280, int(width)))
+    output_h = max(160, min(800, int(height)))
+    quality_key = str(quality or "high").strip().lower()
+    quality_scale = {"draft": 0.5, "balanced": 0.75, "high": 1.0}
+    if quality_key not in quality_scale:
+        raise ValueError("quality must be one of: draft, balanced, high")
+    scale = quality_scale[quality_key]
+    w = output_w if scale == 1.0 else max(120, int(round(output_w * scale)))
+    h = output_h if scale == 1.0 else max(80, int(round(output_h * scale)))
+    all_parts = collect_parts_from_tree(workspace_tree)
+    total_part_count = len(all_parts)
+    parts = all_parts
+    parts_pruned = 0
+    quality_part_limit = {"draft": 1200, "balanced": 2500, "high": None}[quality_key]
     mesh_parts_count = sum(1 for p in parts if p.get("isMesh"))
     prim_parts_count = max(0, len(parts) - mesh_parts_count)
 
@@ -994,13 +1006,25 @@ def render_scene_png(
         cam_pos, look_at, ortho = tuple(map(float, explicit_cam_pos)), tuple(map(float, explicit_look_at)), bool(explicit_ortho)
     else:
         cam_pos, look_at, ortho = _compute_auto_camera(
-            parts,
+            all_parts,
             camera_preset,
             yaw_offset_deg=yaw_offset_deg,
             pitch_offset_deg=pitch_offset_deg,
             zoom=zoom,
         )
         ortho = bool(ortho or explicit_ortho)
+
+    if quality_part_limit is not None and len(parts) > quality_part_limit:
+        nearest = sorted(parts, key=lambda p: (
+            (p["pos"][0] - look_at[0]) ** 2 + (p["pos"][1] - look_at[1]) ** 2 + (p["pos"][2] - look_at[2]) ** 2,
+            p.get("path") or p.get("name") or "",
+        ))[:quality_part_limit]
+        selected = {id(part) for part in nearest}
+        # Preserve source traversal order for stable labels and tie-breaking.
+        parts = [part for part in parts if id(part) in selected]
+        parts_pruned = max(0, total_part_count - len(parts))
+        mesh_parts_count = sum(1 for p in parts if p.get("isMesh"))
+        prim_parts_count = max(0, len(parts) - mesh_parts_count)
 
     fwd = _v_norm(_v_sub(look_at, cam_pos))
     up_hint = (0.0, 0.0, -1.0) if abs(fwd[1]) > 0.985 else (0.0, 1.0, 0.0)
@@ -1053,6 +1077,8 @@ def render_scene_png(
     shadow_polys = []
     model_anchors: Dict[str, Tuple[float, float, float, float]] = {}
     part_anchors: List[Tuple[float, float, float, str]] = []
+    visible_part_count = 0
+    parts_culled_by_view = 0
 
     for p in parts:
         px, py, pz = p["pos"]
@@ -1116,6 +1142,26 @@ def render_scene_png(
                 sh_proj = [v for v in sh_proj if v is not None]
                 if len(sh_proj) >= 3:
                     shadow_polys.append(sh_proj)
+
+        # Exact object-level frustum culling: off-screen convex meshes cannot
+        # contribute pixels, so avoid building/sorting their faces. Objects that
+        # cross the near plane stay on the slow path to preserve clipping.
+        depths = [v[2] for v in cam_verts]
+        if not ortho and max(depths, default=-1.0) <= 0.25:
+            parts_culled_by_view += 1
+            continue
+        if ortho or min(depths, default=0.0) > 0.25:
+            projected_bounds = [project_camera(v) for v in cam_verts]
+            projected_bounds = [v for v in projected_bounds if v is not None]
+            if projected_bounds:
+                min_px = min(v[0] for v in projected_bounds)
+                max_px = max(v[0] for v in projected_bounds)
+                min_py = min(v[1] for v in projected_bounds)
+                max_py = max(v[1] for v in projected_bounds)
+                if max_px < -1 or min_px >= w + 1 or max_py < -1 or min_py >= h + 1:
+                    parts_culled_by_view += 1
+                    continue
+        visible_part_count += 1
 
         for idxs, lnrm in mesh_faces:
             wnrm = _v_norm((
@@ -1311,26 +1357,41 @@ def render_scene_png(
                 )
 
     total_faces = len(opaque_faces) + len(trans_faces)
-    render_ms = round((time.monotonic() - t_render_start) * 1000.0, 1)
-    # Top-left HUD telemetry bar
-    banner = f"CAM:{camera_preset.upper()}  PARTS:{len(parts)}  MESH:{mesh_parts_count}  FACES:{total_faces}  {w}X{h}"
+    raster_ms = round((time.monotonic() - t_render_start) * 1000.0, 1)
+    # Top-left HUD telemetry bar (the original full-quality text stays unchanged).
+    banner = f"CAM:{camera_preset.upper()}  PARTS:{len(parts)}  MESH:{mesh_parts_count}  FACES:{total_faces}  {output_w}X{output_h}"
     bw = len(banner) * 4 + 16
     _fill_poly_alpha(buf, w, h, [(8, 8), (8 + bw, 8), (8 + bw, 24), (8, 24)], (9, 13, 21, 195))
     _draw_text(buf, w, h, 14, 13, banner, (125, 211, 252), scale=1)
 
-    png_bytes = encode_png_rgba(w, h, bytes(buf))
+    if w != output_w or h != output_h:
+        output_buf = bytearray(output_w * output_h * 4)
+        _blit_scaled_rgba(output_buf, output_w, output_h, bytes(buf), w, h,
+                          0, 0, output_w, output_h)
+    else:
+        output_buf = buf
+    png_bytes = encode_png_rgba(output_w, output_h, bytes(output_buf))
+    render_ms = round((time.monotonic() - t_render_start) * 1000.0, 1)
     meta = {
-        "width": w,
-        "height": h,
+        "width": output_w,
+        "height": output_h,
+        "internalWidth": w,
+        "internalHeight": h,
+        "quality": quality_key,
         "renderer": "software_3d_hud_rasterizer",
         "cameraPreset": camera_preset,
         "cameraPosition": [round(x, 2) for x in cam_pos],
         "cameraLookAt": [round(x, 2) for x in look_at],
         "partsRendered": len(parts),
+        "partsTotal": total_part_count,
+        "partsVisible": visible_part_count,
+        "partsCulledByView": parts_culled_by_view,
+        "partsPrunedForQuality": parts_pruned,
         "meshPartsRendered": mesh_parts_count,
         "primitivePartsRendered": prim_parts_count,
         "facesRasterized": total_faces,
         "hudElementsComposited": hud_count,
+        "rasterMs": raster_ms,
         "renderMs": render_ms,
         "bytes": len(png_bytes),
     }
