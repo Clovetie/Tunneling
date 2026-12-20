@@ -2396,6 +2396,7 @@ async function refreshOps(){
       (health.latencyMs != null ? ` · ${health.latencyMs}ms` : '') +
       (lat.p50Ms != null ? ` · p50 ${lat.p50Ms}ms / p95 ${lat.p95Ms}ms (n=${lat.samples})` : '') +
       (health.versionMatch === false ? ' · bridge version mismatch behind tunnel' : '') +
+      (t.urlVerificationPending ? ' · URL withheld while /api/health verifies the exact bridge version' : '') +
       (t.lastError ? ' · ' + t.lastError : '') +
       // A state name is not advice. `/api/tunnel` pairs a reason with a remedy,
       // so a tunnel that cannot publish says what to do about it right here.

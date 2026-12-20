@@ -100,6 +100,29 @@ def dashboard_bundle() -> str:
     return "\n".join(dashboard_source(n) for n in DASHBOARD_SOURCES)
 
 
+class _MockTunnelHealthResponse:
+    def __init__(self, version="7.0.0", ok=True, status=200, final_url=None):
+        self.status = status
+        self.final_url = final_url
+        self._body = json.dumps({"ok": ok, "version": version}).encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def geturl(self):
+        return self.final_url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+
+def _mock_tunnel_health_response(version="7.0.0", ok=True, status=200, final_url=None):
+    return _MockTunnelHealthResponse(version=version, ok=ok, status=status, final_url=final_url)
+
+
 class TestSkillDiscovery(unittest.TestCase):
     def test_offline_search_pagination_and_application(self):
         from mcp_core import search_skills_helper, apply_skill_helper, read_mcp_resource
@@ -2835,6 +2858,23 @@ class TestV5OpsPlatform(unittest.TestCase):
                               bridge_setup.describe_launch(cmd, False, "auto", "https://x.example", 8077))
         self.assertIn("external https://x.example", external)
 
+    def test_studio_plugin_dashboard_embeds_generated_mark_and_status_cards(self):
+        import base64
+        plugin_source = (HERE / "ArenaBridge.lua").read_text(encoding="utf-8")
+        for needle in ("mountStudioDashboardMark", "EditableImage", "ImageContent = Content.fromObject(editable)",
+                       "ScrollingFrame", "JOBS COMPLETED", "LATEST ACTIVITY", "STOP PLAYTEST",
+                       "CLEAN TEMP RUNNERS", "FallbackMark", "addButtonMotion", "TweenService:Create(scale",
+                       "MouseButton1Down", "UIScale"):
+            self.assertIn(needle, plugin_source)
+        match = re.search(r"local STUDIO_MARK_RLE = table.concat\(\{(.*?)\n\}\)",
+                          plugin_source, re.S)
+        self.assertIsNotNone(match, "the plugin mark must be embedded as a local payload")
+        chunks = re.findall(r'"([A-Za-z0-9+/=]+)"', match.group(1))
+        encoded = base64.b64decode("".join(chunks), validate=True)
+        self.assertEqual(len(encoded), 2494)
+        self.assertEqual(sum(encoded[0::2]), 64 * 64)
+        self.assertTrue(all(index < 16 for index in encoded[1::2]))
+
     # -- tunnel supervisor --------------------------------------------------
 
     def test_tunnel_supervisor_scrapes_url_and_restarts(self):
@@ -2852,19 +2892,21 @@ class TestV5OpsPlatform(unittest.TestCase):
         tunnel = TunnelManager(port=self.port, binary=fake, flavor="cloudflared",
                                state_dir=self.tmp, health_interval=3600)
         try:
-            started = tunnel.start()
-            self.assertIn(started["state"], ("starting", "online"))
-            for _ in range(60):
-                if tunnel.status()["state"] == "online":
-                    break
-                time.sleep(0.1)
-            status = tunnel.status()
-            self.assertEqual(status["state"], "online")
-            self.assertEqual(status["publicUrl"], "https://unit-test-tunnel.trycloudflare.com")
-            self.assertEqual(status["mcpEndpoint"], "https://unit-test-tunnel.trycloudflare.com/mcp")
-            self.assertTrue(status["running"])
-            stopped = tunnel.stop()
-            self.assertEqual(stopped["state"], "stopped")
+            with mock.patch("tunnel_manager.urllib.request.urlopen",
+                            return_value=_mock_tunnel_health_response()):
+                started = tunnel.start()
+                self.assertIn(started["state"], ("starting", "online"))
+                for _ in range(60):
+                    if tunnel.status()["state"] == "online":
+                        break
+                    time.sleep(0.1)
+                status = tunnel.status()
+                self.assertEqual(status["state"], "online")
+                self.assertEqual(status["publicUrl"], "https://unit-test-tunnel.trycloudflare.com")
+                self.assertEqual(status["mcpEndpoint"], "https://unit-test-tunnel.trycloudflare.com/mcp")
+                self.assertTrue(status["running"])
+                stopped = tunnel.stop()
+                self.assertEqual(stopped["state"], "stopped")
         finally:
             tunnel.stop()
 
@@ -2886,6 +2928,225 @@ class TestV5OpsPlatform(unittest.TestCase):
         self.assertEqual(result["state"], "unavailable")
         self.assertIn("cloudflared", result["lastError"])
         self.assertTrue(result["installHints"])
+
+    def test_scraped_hostname_waits_for_exact_public_health_before_exposure(self):
+        from tunnel_manager import TunnelManager
+        hostname = "https://health-gated-test.trycloudflare.com"
+        fake = Path(self.tmp) / "fake-gated-tunnel"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import time\n"
+            f"print('INF | {hostname} | host={hostname.split('://', 1)[1]}', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        tunnel = TunnelManager(port=self.port, binary=str(fake), flavor="cloudflared",
+                               state_dir=self.tmp, health_interval=3600,
+                               probe_on_connect=False)
+        try:
+            with mock.patch("tunnel_manager.urllib.request.urlopen",
+                            return_value=_mock_tunnel_health_response(version="7.0.1")):
+                tunnel.start()
+                deadline = time.time() + 5
+                while time.time() < deadline and not tunnel.status()["health"]["probes"]:
+                    time.sleep(0.05)
+                pending = tunnel.status()
+                self.assertGreater(pending["health"]["probes"], 0)
+                self.assertTrue(pending["urlVerificationPending"])
+                self.assertIsNone(pending["publicUrl"])
+                self.assertIsNone(pending["mcpEndpoint"])
+                self.assertIsNone(pending["mcpUrl"])
+                self.assertNotIn("candidateUrl", pending)
+                self.assertNotIn(hostname, json.dumps(pending))
+                self.assertFalse(tunnel.state_path.exists(), "unverified candidates must not reach disk")
+                self.assertEqual(pending["urlHistory"], [])
+                self.assertFalse(pending["health"]["ok"])
+                self.assertFalse(pending["health"]["versionMatch"])
+                self.assertIn("version mismatch", pending["health"]["detail"])
+                log_tail = "\n".join(pending["logTail"])
+                self.assertIn("[unverified tunnel URL]", log_tail)
+                self.assertNotIn(hostname.split("://", 1)[1], log_tail)
+                self.assertIsNone(pending["health"]["bridgeVersion"],
+                                  "an untrusted mismatched version is not echoed through status")
+                message = bridge_setup.tunnel_pending_message(pending)
+                self.assertIn("withheld", message)
+                self.assertIn("7.0.0", message)
+                self.assertNotIn(hostname, message)
+
+            with mock.patch("tunnel_manager.urllib.request.urlopen",
+                            return_value=_mock_tunnel_health_response(
+                                final_url="https://redirected.example/api/health")):
+                redirected = tunnel.probe()
+            self.assertFalse(redirected["ok"], "redirects must not satisfy the public route check")
+            self.assertIn("redirected health route rejected", redirected["detail"])
+            self.assertNotIn(hostname, json.dumps(tunnel.status()))
+            self.assertFalse(tunnel.state_path.exists())
+
+            bare_host = hostname.split("://", 1)[1]
+            with mock.patch("tunnel_manager.urllib.request.urlopen",
+                            side_effect=RuntimeError(f"network failure for {bare_host}/api/health")):
+                failed = tunnel.probe()
+            self.assertFalse(failed["ok"])
+            self.assertNotIn(bare_host, json.dumps(tunnel.status()),
+                             "probe diagnostics must not echo a pending hostname")
+
+            with mock.patch("tunnel_manager.urllib.request.urlopen",
+                            return_value=_mock_tunnel_health_response(version="7.0.0")):
+                verified = tunnel.probe()
+            self.assertTrue(verified["ok"])
+            status = tunnel.status()
+            self.assertFalse(status["urlVerificationPending"])
+            self.assertEqual(status["publicUrl"], hostname)
+            self.assertEqual(status["mcpEndpoint"], hostname + "/mcp")
+            self.assertEqual([entry["url"] for entry in status["urlHistory"]], [hostname])
+            saved = json.loads(tunnel.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["urlVerification"], "public-health-v1")
+            self.assertEqual(saved["verifiedBridgeVersion"], "7.0.0")
+            self.assertEqual(saved["lastKnownUrl"], hostname)
+        finally:
+            tunnel.stop()
+
+    def test_explicit_public_url_keeps_its_unmanaged_reporting_behavior(self):
+        from tunnel_manager import TunnelManager
+        manager = TunnelManager(port=self.port, public_url=self.base,
+                                state_dir=self.tmp, health_interval=3600)
+        initial = manager.status()
+        self.assertEqual(initial["state"], "online")
+        self.assertTrue(initial["running"])
+        self.assertEqual(initial["publicUrl"], self.base)
+        self.assertFalse(initial["urlVerificationPending"])
+        self.assertEqual(manager.start()["publicUrl"], self.base)
+        self.assertIsNone(manager._thread, "an external URL remains unmanaged")
+        manager.last_error = "external path keeps its report-only diagnostics"
+        with mock.patch("tunnel_manager.urllib.request.urlopen",
+                        return_value=_mock_tunnel_health_response(version="other-bridge")):
+            health = manager.probe()
+        self.assertTrue(health["ok"], "explicit URL health semantics remain unchanged")
+        self.assertFalse(health["versionMatch"])
+        self.assertEqual(manager.status()["publicUrl"], self.base)
+        self.assertEqual(manager.last_error, "external path keeps its report-only diagnostics")
+        self.assertEqual(manager.stop()["publicUrl"], self.base)
+
+    def test_legacy_unverified_tunnel_state_is_not_reexposed(self):
+        from tunnel_manager import TunnelManager
+        state_dir = Path(self.tmp) / "legacy-state"
+        state_dir.mkdir()
+        stale_url = "https://legacy-unverified.trycloudflare.com"
+        (state_dir / "tunnel.json").write_text(json.dumps({
+            "publicUrl": stale_url,
+            "lastKnownUrl": stale_url,
+            "urlHistory": [{"url": stale_url, "firstSeen": 1, "lastSeen": 1, "count": 1}],
+        }), encoding="utf-8")
+        manager = TunnelManager(port=self.port, state_dir=state_dir)
+        status = manager.status()
+        self.assertIsNone(status["lastKnownUrl"])
+        self.assertEqual(status["urlHistory"], [])
+        self.assertNotIn(stale_url, json.dumps(status))
+
+    def test_superseded_process_output_and_probe_cannot_publish(self):
+        import io
+        from types import SimpleNamespace
+        from tunnel_manager import TunnelManager
+        stale_url = "https://stale-process.trycloudflare.com"
+        current_proc = SimpleNamespace(poll=lambda: None)
+        stale_proc = SimpleNamespace(
+            stdout=io.StringIO(f"INF | {stale_url} |\n"), poll=lambda: None)
+        manager = TunnelManager(port=self.port, state_dir=self.tmp)
+        manager._proc = current_proc
+        manager.state = "starting"
+        manager._read_output(stale_proc)
+        self.assertIsNone(manager.candidate_url)
+        self.assertEqual(manager.status()["logTail"], [])
+
+        class ProbeProc:
+            def poll(self):
+                return None
+
+        probe_proc = ProbeProc()
+        manager._proc = probe_proc
+        with manager.lock:
+            manager._set_candidate_unlocked(stale_url, source_proc=probe_proc)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_health(_request, timeout=10):
+            entered.set()
+            if not release.wait(timeout=3):
+                raise TimeoutError("test probe timed out")
+            return _mock_tunnel_health_response()
+
+        with mock.patch("tunnel_manager.urllib.request.urlopen", side_effect=slow_health):
+            worker = threading.Thread(target=manager._probe_once, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(2), "probe did not reach the mocked health route")
+            with manager.lock:
+                manager._set_candidate_unlocked(
+                    "https://replacement.trycloudflare.com", source_proc=probe_proc)
+            release.set()
+            worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        status = manager.status()
+        self.assertIsNone(status["publicUrl"])
+        self.assertTrue(status["urlVerificationPending"])
+        self.assertEqual(status["health"]["probes"], 0,
+                         "a superseded probe result must not update readiness")
+        self.assertEqual(status["urlHistory"], [])
+        self.assertFalse(manager.state_path.exists())
+        manager.stop_event.set()
+
+    def test_exited_process_output_and_probe_cannot_publish(self):
+        import io
+        from tunnel_manager import TunnelManager
+
+        hostname = "https://exited-process.trycloudflare.com"
+
+        class FakeProcess:
+            exited = False
+
+            def poll(self):
+                return 0 if self.exited else None
+
+        process = FakeProcess()
+        manager = TunnelManager(port=self.port, state_dir=self.tmp)
+        manager._proc = process
+        manager.state = "starting"
+        process.exited = True
+        process.stdout = io.StringIO(f"INF | {hostname} |\n")
+        manager._read_output(process)
+        self.assertIsNone(manager.candidate_url)
+        self.assertEqual(manager.status()["logTail"], [])
+
+        process.exited = False
+        manager._proc = process
+        with manager.lock:
+            manager._set_candidate_unlocked(hostname, source_proc=process)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_health(_request, timeout=10):
+            entered.set()
+            if not release.wait(timeout=3):
+                raise TimeoutError("test probe timed out")
+            return _mock_tunnel_health_response()
+
+        with mock.patch("tunnel_manager.urllib.request.urlopen", side_effect=slow_health):
+            worker = threading.Thread(target=manager._probe_once, daemon=True)
+            worker.start()
+            self.assertTrue(entered.wait(2), "probe did not reach the mocked health route")
+            process.exited = True
+            release.set()
+            worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        status = manager.status()
+        self.assertIsNone(status["publicUrl"])
+        self.assertTrue(status["urlVerificationPending"])
+        self.assertEqual(status["health"]["probes"], 0,
+                         "a probe started by an exited process must be discarded")
+        self.assertEqual(status["urlHistory"], [])
+        self.assertNotIn(hostname, json.dumps(status))
+        self.assertFalse(manager.state_path.exists())
+        manager.stop()
 
 
 def _free_port() -> int:
@@ -5175,7 +5436,9 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         state_dir = Path(self.tmp) / "tun-state"
         state_dir.mkdir(parents=True, exist_ok=True)
         (state_dir / "tunnel.json").write_text(json.dumps({
-            "lastPublicUrl": "https://old-dead-url.trycloudflare.com",
+            "lastKnownUrl": "https://old-dead-url.trycloudflare.com",
+            "urlVerification": "public-health-v1",
+            "verifiedBridgeVersion": "7.0.0",
             "flavor": "cloudflared",
         }), encoding="utf-8")
         mgr = TunnelManager(port=self.port, state_dir=state_dir)
@@ -5203,18 +5466,20 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
 
         mgr_fb = TunnelManager(port=self.port, binary=str(fake_cf), flavor="cloudflared", protocol="auto", state_dir=state_dir)
         try:
-            mgr_fb.start()
-            deadline = time.time() + 8.0
-            while time.time() < deadline and mgr_fb.public_url != "https://fallback-http2-test.trycloudflare.com":
-                time.sleep(0.1)
-            st_fb = mgr_fb.status()
-            self.assertEqual(st_fb["state"], "online")
-            self.assertEqual(st_fb["activeProtocol"], "http2")
-            self.assertEqual(st_fb["wellKnownMcp"], "https://fallback-http2-test.trycloudflare.com/.well-known/mcp/server-card.json")
-            recorded = args_log.read_text(encoding="utf-8").splitlines()
-            self.assertGreaterEqual(len(recorded), 2)
-            self.assertNotIn("--protocol http2", recorded[0])
-            self.assertIn("--protocol http2", recorded[-1])
+            with mock.patch("tunnel_manager.urllib.request.urlopen",
+                            return_value=_mock_tunnel_health_response()):
+                mgr_fb.start()
+                deadline = time.time() + 8.0
+                while time.time() < deadline and mgr_fb.public_url != "https://fallback-http2-test.trycloudflare.com":
+                    time.sleep(0.1)
+                st_fb = mgr_fb.status()
+                self.assertEqual(st_fb["state"], "online")
+                self.assertEqual(st_fb["activeProtocol"], "http2")
+                self.assertEqual(st_fb["wellKnownMcp"], "https://fallback-http2-test.trycloudflare.com/.well-known/mcp/server-card.json")
+                recorded = args_log.read_text(encoding="utf-8").splitlines()
+                self.assertGreaterEqual(len(recorded), 2)
+                self.assertNotIn("--protocol http2", recorded[0])
+                self.assertIn("--protocol http2", recorded[-1])
         finally:
             mgr_fb.stop()
             self.assertIsNone(mgr_fb.status()["publicUrl"])
@@ -5246,9 +5511,13 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             mgr._record_latency_unlocked(1.0)
         self.assertEqual(mgr.status()["health"]["latency"]["samples"], LATENCY_WINDOW)
 
-        # Adopting a new public URL feeds the persisted, capped history.
+        # Simulate verified candidate promotions to exercise the persisted,
+        # capped history without reaching an external network.
         for i in range(URL_HISTORY_LIMIT + 3):
-            mgr._set_url(f"https://quick-{i}.trycloudflare.com")
+            with mgr.lock:
+                mgr.candidate_url = f"https://quick-{i}.trycloudflare.com"
+                mgr._set_url_unlocked(mgr.candidate_url)
+            mgr._persist_url()
         hist = mgr.status()["urlHistory"]
         self.assertEqual(len(hist), URL_HISTORY_LIMIT)
         self.assertEqual(hist[-1]["url"], f"https://quick-{URL_HISTORY_LIMIT + 2}.trycloudflare.com")
@@ -5294,24 +5563,49 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             )
         os.chmod(fake, 0o755)
         token = "eyJhIjoiY2Y4ZjQxY2EiLCJ0IjoiYWJjZGVmIn0="
+        pending = TunnelManager(port=self.port, binary=fake, flavor="cloudflared",
+                                named_token=token, name="mcp.example.com",
+                                state_dir=Path(self.tmp) / "named-pending",
+                                probe_on_connect=False)
+        try:
+            with mock.patch("tunnel_manager.urllib.request.urlopen",
+                            return_value=_mock_tunnel_health_response(version="7.0.1")):
+                pending.start()
+                deadline = time.time() + 5
+                while time.time() < deadline and not pending.status()["health"]["probes"]:
+                    time.sleep(0.05)
+                status = pending.status()
+                self.assertTrue(status["urlVerificationPending"])
+                self.assertIsNone(status["publicUrl"])
+                self.assertIsNone(status["mcpEndpoint"])
+                self.assertIsNone(status["mcpUrl"])
+                self.assertEqual(status["name"], "mcp.example.com",
+                                 "the operator-provided tunnel label remains metadata")
+                self.assertFalse(pending.state_path.exists())
+        finally:
+            pending.stop()
+
         mgr = TunnelManager(port=self.port, binary=fake, flavor="cloudflared",
                             named_token=token, name="mcp.example.com",
                             state_dir=self.tmp, probe_on_connect=False)
         try:
-            mgr.start()
-            deadline = time.time() + 8.0
-            while time.time() < deadline and mgr.status()["state"] != "online":
-                time.sleep(0.1)
-            status = mgr.status()
-            self.assertEqual(status["state"], "online")
-            self.assertEqual(status["publicUrl"], "https://mcp.example.com")
-            hist = status["urlHistory"]
-            self.assertEqual([e["url"] for e in hist], ["https://mcp.example.com"])
-            # Named-tunnel adoption goes through the same persist path as
-            # scraped URLs, so tunnel.json carries the history too.
-            saved = json.loads((Path(self.tmp) / "tunnel.json").read_text(encoding="utf-8"))
-            self.assertEqual([e["url"] for e in saved.get("urlHistory", [])],
-                             ["https://mcp.example.com"])
+            with mock.patch("tunnel_manager.urllib.request.urlopen",
+                            return_value=_mock_tunnel_health_response()):
+                mgr.start()
+                deadline = time.time() + 8.0
+                while time.time() < deadline and mgr.status()["state"] != "online":
+                    time.sleep(0.1)
+                status = mgr.status()
+                self.assertEqual(status["state"], "online")
+                self.assertEqual(status["publicUrl"], "https://mcp.example.com")
+                hist = status["urlHistory"]
+                self.assertEqual([e["url"] for e in hist], ["https://mcp.example.com"])
+                # Named-tunnel adoption goes through the same verified persistence
+                # path as scraped URLs, so tunnel.json carries the history too.
+                saved = json.loads((Path(self.tmp) / "tunnel.json").read_text(encoding="utf-8"))
+                self.assertEqual([e["url"] for e in saved.get("urlHistory", [])],
+                                 ["https://mcp.example.com"])
+                self.assertEqual(saved.get("verifiedBridgeVersion"), "7.0.0")
         finally:
             mgr.stop()
 
@@ -6356,6 +6650,20 @@ class TestV61SecurityHardening(unittest.TestCase):
             self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff", path)
             self.assertEqual(headers.get("Referrer-Policy"), "no-referrer", path)
             self.assertEqual(ctype, headers.get("Content-Type", "").split(";")[0].strip(), path)
+        for path in ("/static/arena-dashboard-hero.png", "/static/studio-plugin-mark.png"):
+            status, _body, headers = self.raw(path)
+            self.assertEqual(status, 200, path)
+            self.assertEqual(headers.get("Content-Type", "").split(";")[0].strip(), "image/png")
+            self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff", path)
+
+    def test_dashboard_controls_have_clear_accessible_states(self):
+        css = (HERE / "static" / "dashboard.css").read_text(encoding="utf-8")
+        for selector in (
+            "button.primary:hover:not(:disabled)", "button.danger", "button:disabled",
+            "button:focus-visible", "nav .tab-btn.active", 'input[type="checkbox"]',
+            "@media(max-width:430px)", ".facility-room.is-selected", ".wf-toolbar",
+        ):
+            self.assertIn(selector, css, f"dashboard control style is missing: {selector}")
 
     def test_served_page_has_no_inline_script_or_handler(self):
         """The CSP above is only honest if the page obeys it. Pre-6.1.0 the page
@@ -6366,17 +6674,28 @@ class TestV61SecurityHardening(unittest.TestCase):
         self.assertNotRegex(html, r"\son[a-z]+\s*=", "an inline handler would be CSP-blocked")
         self.assertIn('<link rel="stylesheet" href="/static/dashboard.css?v=', html)
         self.assertIn('<script src="/static/dashboard.js?v=', html)
+        self.assertIn("/static/studio-plugin-mark.png?v=", html)
+        self.assertIn("Build in Studio.", html)
+        self.assertNotIn("__BRIDGE_ASSET_HASH__", html)
         self.assertIn(f"v{bridge_server.VERSION}", html)
         self.assertNotIn("__BRIDGE_VERSION__", html)
         self.assertGreater(html.count("data-act="), 100, "the delegated surface should be intact")
 
     def test_static_route_serves_only_whitelisted_assets(self):
-        for path in ("/static/dashboard.js", "/static/dashboard.css", "/static/index.html"):
+        for path in ("/static/dashboard.js", "/static/dashboard.css", "/static/index.html",
+                     "/static/arena-dashboard-hero.png", "/static/studio-plugin-mark.png"):
             status, body, headers = self.raw(path)
             self.assertEqual(status, 200, path)
             self.assertGreater(len(body), 1000, path)
             self.assertNotIn("__BRIDGE_VERSION__", body, f"{path} must be version-stamped")
             self.assertIn("max-age", headers.get("Cache-Control", ""))
+        for name in ("arena-dashboard-hero.png", "studio-plugin-mark.png"):
+            image, content_type = bridge_server.static_asset(name)
+            self.assertEqual(content_type, "image/png")
+            self.assertTrue(image.startswith(bytes.fromhex("89504e470d0a1a0a")), name)
+        css = bridge_server.static_asset("dashboard.css")[0]
+        hero_hash = bridge_server._asset_fingerprint("arena-dashboard-hero.png")
+        self.assertIn(f"/static/arena-dashboard-hero.png?v={hero_hash}", css)
         for path in ("/static/../../server.py", "/static/..%2fserver.py", "/static/bridge.token",
                      "/static/nope.js", "/static/", "/static/index.html/../../mcp_core.py"):
             status, body, _ = self.raw(path)

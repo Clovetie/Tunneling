@@ -386,6 +386,25 @@ def describe_launch(server_cmd, supervised_tunnel: bool, tunnel_flavor: str,
     ]
 
 
+def tunnel_pending_message(info: dict) -> str:
+    """Explain why a managed URL is still hidden without printing the candidate."""
+    status = info if isinstance(info, dict) else {}
+    state = str(status.get("state") or "starting")
+    if status.get("urlVerificationPending"):
+        health = status.get("health") if isinstance(status.get("health"), dict) else {}
+        version = str(status.get("version") or "current")
+        detail = health.get("detail")
+        if detail and health.get("probes"):
+            return (
+                f"Tunnel URL withheld until public /api/health confirms bridge v{version}; "
+                f"latest check: {str(detail)[:160]}."
+            )
+        return (
+            f"Tunnel URL detected; withholding it until public /api/health confirms bridge v{version}."
+        )
+    return f"Tunnel: {state} — no public URL yet (this can take a few seconds)."
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8077)
@@ -573,7 +592,7 @@ def main():
                 # not show up anymore" impossible to diagnose from the terminal.
                 if not public and state not in ("error", "blocked", "unavailable") and not pending_reported:
                     pending_reported = True
-                    say(f"\n  Tunnel: {state} — no public URL yet (this can take a few seconds).", YELLOW)
+                    say("\n  " + tunnel_pending_message(info), YELLOW)
                     say(f"    binary:  {info.get('binary') or 'not found on PATH'}", DIM)
                     for line in (info.get("logTail") or [])[-3:]:
                         say(f"    {line}", DIM)

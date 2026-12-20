@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	ArenaBridge v6.1.0 — Roblox Studio local MCP & bridge plugin
+	ArenaBridge v7.0.0 — Roblox Studio local MCP & bridge plugin
 	Connects your open Studio place (Edit, Server, and Client DataModels) to the
 	bridge & Model Context Protocol (MCP) server running on your machine.
 
@@ -11,7 +11,7 @@
 	  3. Restart Studio once when installing or rotating tokens.
 	     v2+/v3+/v6+ auto-connects on DataModel load — no toolbar click needed.
 
-	Key v6.1.0 / v6.0.0 upgrades:
+	Key v7.0.0 / v6.1.0 upgrades:
 	  - Built-in Studio DockWidgetPluginGui Dashboard (`ArenaBridgeDashboardV6`):
 	    live connection badge, Peer ID, job counter, last job latency, playtest state,
 	    and one-click Connect/Pause, Force-Stop Playtest, and Temp Runner Cleanup.
@@ -60,6 +60,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local Selection = game:GetService("Selection")
 local ServerStorage = game:GetService("ServerStorage")
+local TweenService = game:GetService("TweenService")
 
 local okSES, ScriptEditorService = pcall(function()
 	return game:GetService("ScriptEditorService")
@@ -108,7 +109,7 @@ if DM_MODE == "edit" then
 	toolbar = plugin:CreateToolbar("Arena")
 	button = toolbar:CreateButton(
 		"ArenaBridge",
-		"Connect this place to your Arena / MCP agent (v6.1.0)",
+		"Connect this place to your Arena / MCP agent (v7.0.0)",
 		"",
 		"Arena MCP"
 	)
@@ -116,9 +117,9 @@ if DM_MODE == "edit" then
 	pcall(function()
 		dashButton = toolbar:CreateButton(
 			"ArenaDashboard",
-			"Open Arena MCP v6.0 Studio Dashboard & Playtest Controller",
+			"Open the Arena Bridge Studio Dashboard & Playtest Controller",
 			"",
-			"Arena v6 UI"
+			"Arena UI"
 		)
 		dashButton.ClickableWhenViewportHidden = true
 	end)
@@ -138,6 +139,7 @@ local lastJobAt = 0
 local lastJobDurationMs = 0
 local dockWidgetAvailable = false
 local refreshDashboardUI: (() -> ())? = nil
+local dockWidgetMark: any = nil
 
 local function log(fmt: string, ...: any)
 	local msg = select("#", ...) > 0 and string.format(fmt, ...) or fmt
@@ -4239,8 +4241,121 @@ if button then
 	end)
 end
 
+-- Generated from `studio-plugin-mark.png`; indexed pixels keep the plugin self-contained.
+local STUDIO_MARK_WIDTH = 64
+local STUDIO_MARK_HEIGHT = 64
+local STUDIO_MARK_RLE_BYTES = 2494
+local STUDIO_MARK_PALETTE = {
+	Color3.fromRGB(240, 254, 246),
+	Color3.fromRGB(89, 119, 161),
+	Color3.fromRGB(11, 22, 53),
+	Color3.fromRGB(7, 21, 46),
+	Color3.fromRGB(9, 22, 51),
+	Color3.fromRGB(44, 71, 108),
+	Color3.fromRGB(21, 22, 63),
+	Color3.fromRGB(27, 45, 79),
+	Color3.fromRGB(140, 160, 197),
+	Color3.fromRGB(177, 236, 232),
+	Color3.fromRGB(97, 132, 169),
+	Color3.fromRGB(111, 164, 188),
+	Color3.fromRGB(12, 25, 58),
+	Color3.fromRGB(14, 28, 60),
+	Color3.fromRGB(59, 91, 130),
+	Color3.fromRGB(83, 103, 150),
+}
+local STUDIO_MARK_RLE = table.concat({
+	"lwMBBAgDAwQzAwEEAgMOBAQDAQQqAxMEAgMBBCcDCwQDAgEEAQIKBAIDAQQiAwYECQIBBAMC",
+	"AQQDAgYEIAMCBAEDBAQBAgIEAgIFBAICAwQEAgcEHgMBBAEDBgQCAgEEBwIBBAcCAQQCAgEE",
+	"AQIFBBsDBQQBAgEEDgIBBAICAQQHAgYEAgMBBBMDAQQCAwQEDAIHDAMCAQQIAgUEFQMBBAED",
+	"AwQBAgMEBQIBDAECAQwBAgEMAQIDDAUCAQwBAgEMBgICBAECBAQVAwQEAgIBBAUCAQwEAgwM",
+	"AgIBDAUCAQQCAgYEEQMFBAUCEQwBAgMMAwIBDAQCCQQMAwIEAgMEBAUCAgwBAgYMAQ0IDAEN",
+	"BgwBAgEMBgIBBAECAwQPAwUEBwIGDAINAQwIDQIMAg0EDAICAQwFAgQEDwMDBAECAQQBDAMC",
+	"AQwBAgcMAw0DBwgNAgwBDQQMAQIBDAYCAwQMAwQEBwIBBAUMBQ0BBwMFAgcHDQEMAQ0FDAEC",
+	"AQwEAgEEAQIDBAwDAwQBAgEMAwIBDAECBgwFDQEHAwkBBQQHBw0FDAECAQwDAgEEAQIDBAsD",
+	"BAQGAgYMBQ0BBwEFAwkBCwEJAQgCBQIHBg0DDAcCAQQBAgMECgMDBAECAQQDAgcMBQ0BBwIF",
+	"AwkBAAMJAQABCQEFAgcGDQMMAQIBDAMCBwQFAwEEAQMFBAMCAQwBAgUMBA0CBwEFAgACCQEO",
+	"AgUBDgEJAQ4CCQEOAQUCBwUNAwwBAgEMAwIBBAECAgQJAwUEBAIDDAENAQwEDQIHAQUCAAEO",
+	"AQUBCQMFAQ4BAAEBAQoBCQEAAQ8CBQIHBA0CDAEEAQMDBAECBAQIAwIEBQIGDAENAQwCDQIH",
+	"AQ4BAAEJAQUBBwEFAQABBQEOAQ8IAAEKAQUBBwIFAgcCDQECAQcBCAQCAwQIAwIEBgIFDAQN",
+	"AQcBBQEAAQkBBQIHAQUBAAEKBAABCAMPBAACCwEJAgsCCgEHAQwBDQEHAQUBAgYEBQMCBAUC",
+	"AQwBAgQMBA0BBwEFAQABCQEAAgUBDgEJAwACCAEAAQsCCQEPAQABCQELAgADCQEKAwEBCgEI",
+	"Ag0BCAIDAwQFAwUEBQIEDAINAgcBBQIAAQUBAAEOAQkBAAEJAgABCwEKAQsBAAMLAQgCAAIL",
+	"AQABCQEAAQsBCgMBAQoCAQEMAQIBBAEIAwQFAwMEBQIFDAINAQcCBQEOAQACBQIAAggCAAEL",
+	"AgoBCwEAAggDAAEIAgsBCQIAAQsBCgYBAQ8BCgECAQwBCAEEAQMBBAUDAgQFAgUMAQ0BBwEF",
+	"AgkBAAEJAQUBCQEAAQsBCAEAAQgBAAEIAQsBCAoAAQgCAAELAQoJAQEFAQwBCAUDAQQBAwIE",
+	"BAIFDAINAQcBDgIJAQABDgEJAQACCwIAAQgBAAEIAwABCgIBAg8BDgELAQgEAAELAQoJAQEP",
+	"AgIFAwQEBgICDAMNAQcBBQQJAQACCwIAAQsBCAMAAQ8BBQQOAQUDDgEKAwABCwoBAQ8CDAEC",
+	"BQMDBAUCAwwBAwEGAwcBCQEAAQoBAAELAgkBAAIIAgABDgIFAgcCDgIFBA4BAQIAAQoIAQEP",
+	"AQ4BBQIGAQIBBAQDAwQCAgEMAQIBBAECAQgDDAENAgcBCQIAAgsCCQEAAQgCAAIFAQcBBQQH",
+	"Bg4BDwIIAQoHAQEOAwcCBgECBQMDBAQCAQoCAgENAgsCCgELAQkBAAEJAgsFAAEFAgcBDQEP",
+	"AQcBBgMFAQcEDgEPAggGAQEPAwcBBQENAQYBCAEDAQQEAwMEAQIBAwECAQgBDQEMAQsCAQQK",
+	"AQkBAAMLAgABCQEAAQoDBwINAQ8CBgEFAQ4CBQEOAQEDCgILAgoBCwEKAQ8CBwEFAQ8CBgEI",
+	"BAMBBAIDAwQBAwEIAgIBBwEKAQEBCgUBAQkBAAMKAwABDgEFAQcBDwEGAQ0BBgENAQcDBgIO",
+	"AQUCDgQFAgcFBQMGAQgCAwEEBgMCBAEPAQIBAwEKAQEBCgcBAgsBDgIKAwABDwEOAQcBBgEP",
+	"AQYBDQMGAQ8CBgEHDQUCBgEIAwIHAwEEAQMBCAEMAQoBAQEKCQECCwEKAQ8BCgIAAQEDDgEH",
+	"AQYBAQENBQYBBQMGBQUCDgEFAwYBBQEGBAIBBAgDAQIBDAIKCgEBCgELAwoCAAEBAQ8DDgIH",
+	"Aw0EBgEPAQcKBgEHAQgBBgICAQMEBAUDAQQBAwEMAQIBDwsBAQoBCwMKAggBCgEBAg8BCgIG",
+	"Aw0PBgQCBQQHAwIEAQwBAgIFAQ8JAQUKAwgBCgEBAQUCBwEGAg0BBgINAQYBDAUGAgIBBgYC",
+	"AQQCAgIDAQQHAwIEAQYBAgEFAQ4BBQEPCgEDCgIIAgoBDwEOAQUBBgEOBQ0BBgINBgwHAgEE",
+	"AQICBAIDAQQIAwEBAgICDgIFAQ8KAQEKAQsBCAMFAQ4CBgEICQ0DDAECAQwIAgUECgMBAQIG",
+	"AQ4DBQEPAQsJCAEOAwUBBwIGAQgBDAgNBQwIAgEEAQIFBAcDAQQCAgIHAgIBDgEFAQ8BAQEP",
+	"AQ4JBQEPAgYBDwIGCw0EDAMCAgwDAgUECQMBBAMCAQ8CAgEHAQ4BDwIOBwUBDgECAgYBCAEC",
+	"AQYNDQQMAQIDDAICAgQCAgMEBgMBBAEDAwQDAgEPAwYBDAENBAYBBwQGAQgCBgMMDA0HDAMC",
+	"AgQCAgEEDAMBBAQCAg4CAggGAQoBBwICAgwBAgIMCQ0CDAENAwwBAgIMAwIFBAsDAQQDAwEE",
+	"AgIBAwMCAQwNAgIMAQ0BDAYNAQwBDQMMAQ0CDAUCBQQFAwEEBgMBBAMDAQQCAxACAgwGDQEM",
+	"Ag0HDAECAQwDAgQEDQMCBAUDAQQCAgEDAgQGAgEEBAIEDAINAgwCDQcMBAIGBAoDAQQIAwEE",
+	"AQMHBAQCAQQDAgQMAQ0BDAINCQwFAgUEEQMDBAIDAQQBAgMEBQIBBAECAQwBAgMMAQIBDQwM",
+	"BgIEBBUDBAQBAgEEAQMDBAICAQQSDAgCAQQBAgIEFgMGBAECBQQDAgUMAQIBDAECAQwDAgEM",
+	"BgIBBAECAQQBAgQEAgMBBBYDAQQCAgQECAIDDAECAgwBAgEMBgIDBAECAgQBAwEEGgMDBAED",
+	"AwQDAgIEAwIBDAUCAQwFAgQEAQIDBAEDAQQYAwEEBQMFBAMCAQQIAgEMBQIIBCIDAwQBAgQE",
+	"AgICBAECAQQBAggEAQIEBAIDAQQGAwEEEwMBBAgDBwQBAgEEAQIBBAECAwQBAgQEAQIEBAQD",
+	"AQQkAwUEAQIEBAICCAQqAwEEAwMBBAEDBgQBAgMEAQMDBAEDAQQ2AwQEBwMBBAQDAQQkAwEE",
+	"AQMDBAsDAgQZAw==",
+})
+
+local function mountStudioDashboardMark(imageLabel: ImageLabel): boolean
+	local ok, editable = pcall(function()
+		local encodedPixels = decodeBase64ToBuffer(STUDIO_MARK_RLE, STUDIO_MARK_RLE_BYTES)
+		local rgba = buffer.create(STUDIO_MARK_WIDTH * STUDIO_MARK_HEIGHT * 4)
+		local outPixel = 0
+		for offset = 0, STUDIO_MARK_RLE_BYTES - 1, 2 do
+			local run = buffer.readu8(encodedPixels, offset)
+			local color = STUDIO_MARK_PALETTE[buffer.readu8(encodedPixels, offset + 1) + 1]
+			if run < 1 or color == nil or outPixel + run > STUDIO_MARK_WIDTH * STUDIO_MARK_HEIGHT then
+				error("invalid embedded Studio mark data")
+			end
+			for _ = 1, run do
+				local byteOffset = outPixel * 4
+				buffer.writeu8(rgba, byteOffset, math.floor(color.R * 255 + 0.5))
+				buffer.writeu8(rgba, byteOffset + 1, math.floor(color.G * 255 + 0.5))
+				buffer.writeu8(rgba, byteOffset + 2, math.floor(color.B * 255 + 0.5))
+				buffer.writeu8(rgba, byteOffset + 3, 255)
+				outPixel += 1
+			end
+		end
+		if outPixel ~= STUDIO_MARK_WIDTH * STUDIO_MARK_HEIGHT then
+			error("embedded Studio mark pixel count is incomplete")
+		end
+		local assetService = game:GetService("AssetService")
+		local image = assetService:CreateEditableImage({ Size = Vector2.new(STUDIO_MARK_WIDTH, STUDIO_MARK_HEIGHT) })
+		image:WritePixelsBuffer(Vector2.new(0, 0), Vector2.new(STUDIO_MARK_WIDTH, STUDIO_MARK_HEIGHT), rgba)
+		return image
+	end)
+	if not ok or editable == nil then
+		return false
+	end
+	local assigned = pcall(function()
+		imageLabel.ImageContent = Content.fromObject(editable)
+	end)
+	if not assigned then
+		pcall(function() editable:Destroy() end)
+		return false
+	end
+	dockWidgetMark = editable
+	return true
+end
 ------------------------------------------------------------------------------
--- v6.1.0 In-Studio DockWidgetPluginGui Dashboard & Playtest Controller
+-- In-Studio DockWidgetPluginGui Dashboard & Playtest Controller
 ------------------------------------------------------------------------------
 
 if DM_MODE == "edit" then
@@ -4249,77 +4364,339 @@ if DM_MODE == "edit" then
 			Enum.InitialDockState.Float,
 			false,
 			false,
-			340,
-			360,
-			260,
-			260
+			380,
+			460,
+			300,
+			360
 		)
 		local widget = plugin:CreateDockWidgetPluginGui("ArenaBridgeDashboardV6", info)
-		widget.Title = "Arena MCP Bridge v" .. PLUGIN_VERSION
+		widget.Title = "Arena Bridge · Studio"
 		dockWidgetAvailable = true
 
 		local root = Instance.new("Frame")
 		root.Name = "Root"
 		root.Size = UDim2.fromScale(1, 1)
-		root.BackgroundColor3 = Color3.fromRGB(13, 18, 30)
+		root.BackgroundColor3 = Color3.fromRGB(9, 14, 25)
 		root.BorderSizePixel = 0
 		root.Parent = widget
 
-		local headerLabel = Instance.new("TextLabel")
-		headerLabel.Size = UDim2.new(1, -24, 0, 28)
-		headerLabel.Position = UDim2.fromOffset(12, 10)
-		headerLabel.BackgroundTransparency = 1
-		headerLabel.Font = Enum.Font.GothamBold
-		headerLabel.TextSize = 14
-		headerLabel.TextXAlignment = Enum.TextXAlignment.Left
-		headerLabel.TextColor3 = Color3.fromRGB(99, 179, 237)
-		headerLabel.Text = "ARENA MCP STUDIO · v" .. PLUGIN_VERSION
-		headerLabel.Parent = root
+		local rootGradient = Instance.new("UIGradient")
+		rootGradient.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(15, 25, 43)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(8, 13, 23)),
+		})
+		rootGradient.Rotation = 95
+		rootGradient.Parent = root
 
-		local statusLabel = Instance.new("TextLabel")
-		statusLabel.Size = UDim2.new(1, -24, 0, 128)
-		statusLabel.Position = UDim2.fromOffset(12, 42)
-		statusLabel.BackgroundColor3 = Color3.fromRGB(20, 27, 45)
-		statusLabel.BorderSizePixel = 0
-		statusLabel.Font = Enum.Font.Code
-		statusLabel.TextSize = 12
-		statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-		statusLabel.TextYAlignment = Enum.TextYAlignment.Top
-		statusLabel.TextWrapped = true
-		statusLabel.TextColor3 = Color3.fromRGB(226, 232, 240)
-		statusLabel.Parent = root
+		local content = Instance.new("ScrollingFrame")
+		content.Name = "Content"
+		content.Size = UDim2.fromScale(1, 1)
+		content.BackgroundTransparency = 1
+		content.BorderSizePixel = 0
+		content.ScrollBarThickness = 4
+		content.ScrollBarImageColor3 = Color3.fromRGB(62, 101, 138)
+		content.ScrollingDirection = Enum.ScrollingDirection.Y
+		content.CanvasSize = UDim2.new(0, 0, 0, 448)
+		content.Parent = root
 
-		local function makeBtn(text: string, yOffset: number, bg: Color3): TextButton
-			local btn = Instance.new("TextButton")
-			btn.Size = UDim2.new(1, -24, 0, 32)
-			btn.Position = UDim2.fromOffset(12, yOffset)
-			btn.BackgroundColor3 = bg
-			btn.BorderSizePixel = 0
-			btn.Font = Enum.Font.GothamBold
-			btn.TextSize = 12
-			btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-			btn.Text = text
-			btn.Parent = root
-			return btn
+		local contentPadding = Instance.new("UIPadding")
+		contentPadding.PaddingTop = UDim.new(0, 14)
+		contentPadding.PaddingBottom = UDim.new(0, 14)
+		contentPadding.PaddingLeft = UDim.new(0, 14)
+		contentPadding.PaddingRight = UDim.new(0, 14)
+		contentPadding.Parent = content
+
+		local contentLayout = Instance.new("UIListLayout")
+		contentLayout.SortOrder = Enum.SortOrder.LayoutOrder
+		contentLayout.Padding = UDim.new(0, 9)
+		contentLayout.Parent = content
+
+		local function addLabel(parent: Instance, name: string, text: string, size: UDim2,
+			position: UDim2, font: Enum.Font, textSize: number, color: Color3,
+			alignment: Enum.TextXAlignment?): TextLabel
+			local label = Instance.new("TextLabel")
+			label.Name = name
+			label.Size = size
+			label.Position = position
+			label.BackgroundTransparency = 1
+			label.Font = font
+			label.TextSize = textSize
+			label.TextColor3 = color
+			label.TextXAlignment = alignment or Enum.TextXAlignment.Left
+			label.TextYAlignment = Enum.TextYAlignment.Center
+			label.TextWrapped = false
+			label.Text = text
+			label.Parent = parent
+			return label
 		end
 
-		local toggleBtn = makeBtn("Connect / Pause Bridge", 182, Color3.fromRGB(37, 99, 235))
-		local stopPlayBtn = makeBtn("Force Stop Playtest (EndTest + LeaveTest)", 222, Color3.fromRGB(185, 28, 28))
-		local cleanBtn = makeBtn("Clean Temp Test Runners", 262, Color3.fromRGB(51, 65, 85))
+		local function addCard(parent: Instance, name: string, order: number, height: number): Frame
+			local card = Instance.new("Frame")
+			card.Name = name
+			card.LayoutOrder = order
+			card.Size = UDim2.new(1, 0, 0, height)
+			card.BackgroundColor3 = Color3.fromRGB(17, 28, 46)
+			card.BorderSizePixel = 0
+			card.Parent = parent
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 12)
+			corner.Parent = card
+			local stroke = Instance.new("UIStroke")
+			stroke.Color = Color3.fromRGB(42, 63, 89)
+			stroke.Transparency = 0.2
+			stroke.Thickness = 1
+			stroke.Parent = card
+			return card
+		end
+
+		local function addButtonMotion(buttonObject: TextButton, stroke: UIStroke)
+			local scale = Instance.new("UIScale")
+			scale.Scale = 1
+			scale.Parent = buttonObject
+			local tweenInfo = TweenInfo.new(0.13, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+			local hovered = false
+			local function animate(targetScale: number, transparency: number, thickness: number)
+				TweenService:Create(scale, tweenInfo, { Scale = targetScale }):Play()
+				TweenService:Create(stroke, tweenInfo, {
+					Transparency = transparency,
+					Thickness = thickness,
+				}):Play()
+			end
+			buttonObject.MouseEnter:Connect(function()
+				hovered = true
+				animate(1.025, 0.14, 1.4)
+			end)
+			buttonObject.MouseLeave:Connect(function()
+				hovered = false
+				animate(1, 0.38, 1)
+			end)
+			buttonObject.MouseButton1Down:Connect(function()
+				animate(0.985, 0.08, 1.6)
+			end)
+			buttonObject.MouseButton1Up:Connect(function()
+				if hovered then
+					animate(1.025, 0.14, 1.4)
+				else
+					animate(1, 0.38, 1)
+				end
+			end)
+		end
+
+		local header = Instance.new("Frame")
+		header.Name = "Header"
+		header.LayoutOrder = 1
+		header.Size = UDim2.new(1, 0, 0, 52)
+		header.BackgroundTransparency = 1
+		header.Parent = content
+
+		local markBadge = Instance.new("Frame")
+		markBadge.Name = "MarkBadge"
+		markBadge.Size = UDim2.fromOffset(48, 48)
+		markBadge.Position = UDim2.fromOffset(0, 2)
+		markBadge.BackgroundColor3 = Color3.fromRGB(13, 25, 43)
+		markBadge.BorderSizePixel = 0
+		markBadge.Parent = header
+		local markCorner = Instance.new("UICorner")
+		markCorner.CornerRadius = UDim.new(0, 13)
+		markCorner.Parent = markBadge
+		local markStroke = Instance.new("UIStroke")
+		markStroke.Color = Color3.fromRGB(74, 141, 178)
+		markStroke.Transparency = 0.3
+		markStroke.Parent = markBadge
+		local markGradient = Instance.new("UIGradient")
+		markGradient.Color = ColorSequence.new(Color3.fromRGB(22, 47, 73), Color3.fromRGB(11, 22, 39))
+		markGradient.Rotation = 125
+		markGradient.Parent = markBadge
+
+		local markFallback = addLabel(markBadge, "FallbackMark", "A", UDim2.fromScale(1, 1),
+			UDim2.fromScale(0, 0), Enum.Font.GothamBlack, 23, Color3.fromRGB(125, 231, 238),
+			Enum.TextXAlignment.Center)
+		local markImage = Instance.new("ImageLabel")
+		markImage.Name = "GeneratedBridgeMark"
+		markImage.Size = UDim2.fromScale(1, 1)
+		markImage.BackgroundTransparency = 1
+		markImage.ScaleType = Enum.ScaleType.Fit
+		markImage.Parent = markBadge
+		local hasGeneratedMark = mountStudioDashboardMark(markImage)
+		markFallback.Visible = not hasGeneratedMark
+		if not hasGeneratedMark then
+			log("generated Studio mark unavailable; using the built-in badge")
+		end
+
+		local titleBlock = Instance.new("Frame")
+		titleBlock.Name = "TitleBlock"
+		titleBlock.Size = UDim2.new(1, -148, 1, 0)
+		titleBlock.Position = UDim2.fromOffset(59, 0)
+		titleBlock.BackgroundTransparency = 1
+		titleBlock.Parent = header
+		addLabel(titleBlock, "Title", "ARENA BRIDGE", UDim2.new(1, 0, 0, 22),
+			UDim2.fromOffset(0, 4), Enum.Font.GothamBold, 14, Color3.fromRGB(230, 243, 255))
+		addLabel(titleBlock, "Subtitle", "STUDIO CONTROL PLANE · v" .. PLUGIN_VERSION,
+			UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 27), Enum.Font.GothamMedium, 9,
+			Color3.fromRGB(133, 159, 185))
+
+		local statusPill = Instance.new("TextLabel")
+		statusPill.Name = "ConnectionPill"
+		statusPill.Size = UDim2.fromOffset(82, 24)
+		statusPill.Position = UDim2.new(1, -82, 0, 10)
+		statusPill.BackgroundColor3 = Color3.fromRGB(19, 51, 54)
+		statusPill.BorderSizePixel = 0
+		statusPill.Font = Enum.Font.GothamBold
+		statusPill.TextSize = 10
+		statusPill.TextColor3 = Color3.fromRGB(122, 242, 195)
+		statusPill.Text = "● ONLINE"
+		statusPill.Parent = header
+		local statusCorner = Instance.new("UICorner")
+		statusCorner.CornerRadius = UDim.new(0, 8)
+		statusCorner.Parent = statusPill
+
+		local connectionCard = addCard(content, "ConnectionCard", 2, 91)
+		addLabel(connectionCard, "SectionTitle", "CONNECTION", UDim2.new(1, -26, 0, 15),
+			UDim2.fromOffset(13, 9), Enum.Font.GothamBold, 9, Color3.fromRGB(120, 160, 192))
+		local connectionState = addLabel(connectionCard, "ConnectionState", "Registering Studio peer…",
+			UDim2.new(1, -26, 0, 18), UDim2.fromOffset(13, 26), Enum.Font.GothamBold, 12,
+			Color3.fromRGB(179, 225, 243))
+		local peerLine = addLabel(connectionCard, "Peer", "PEER  ·  " .. PEER_ID,
+			UDim2.new(1, -26, 0, 16), UDim2.fromOffset(13, 49), Enum.Font.Code, 10,
+			Color3.fromRGB(181, 196, 213))
+		local bridgeLine = addLabel(connectionCard, "Bridge", "BRIDGE  ·  " .. BRIDGE_URL,
+			UDim2.new(1, -26, 0, 15), UDim2.fromOffset(13, 68), Enum.Font.Code, 9,
+			Color3.fromRGB(130, 154, 178))
+		peerLine.TextTruncate = Enum.TextTruncate.AtEnd
+		bridgeLine.TextTruncate = Enum.TextTruncate.AtEnd
+
+		local statsRow = Instance.new("Frame")
+		statsRow.Name = "StatsRow"
+		statsRow.LayoutOrder = 3
+		statsRow.Size = UDim2.new(1, 0, 0, 62)
+		statsRow.BackgroundTransparency = 1
+		statsRow.Parent = content
+
+		local function addMetric(name: string, x: UDim, title: string, value: string, color: Color3): TextLabel
+			local card = Instance.new("Frame")
+			card.Name = name
+			card.Size = UDim2.new(0.5, -5, 1, 0)
+			card.Position = UDim2.new(x.Scale, x.Offset, 0, 0)
+			card.BackgroundColor3 = Color3.fromRGB(17, 28, 46)
+			card.BorderSizePixel = 0
+			card.Parent = statsRow
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 12)
+			corner.Parent = card
+			local stroke = Instance.new("UIStroke")
+			stroke.Color = Color3.fromRGB(42, 63, 89)
+			stroke.Transparency = 0.24
+			stroke.Parent = card
+			addLabel(card, "MetricTitle", title, UDim2.new(1, -20, 0, 14),
+				UDim2.fromOffset(11, 8), Enum.Font.GothamBold, 8, Color3.fromRGB(130, 157, 182))
+			return addLabel(card, "MetricValue", value, UDim2.new(1, -20, 0, 26),
+				UDim2.fromOffset(11, 25), Enum.Font.GothamBold, 20, color)
+		end
+
+		local jobsValue = addMetric("JobsOkCard", UDim.new(0, 0), "JOBS COMPLETED", tostring(jobsProcessed),
+			Color3.fromRGB(103, 231, 190))
+		local errorsValue = addMetric("JobsErrorCard", UDim.new(0.5, 5), "ERRORS", tostring(jobsFailed),
+			Color3.fromRGB(255, 142, 145))
+
+		local activityCard = addCard(content, "ActivityCard", 4, 64)
+		addLabel(activityCard, "ActivityTitle", "LATEST ACTIVITY", UDim2.new(1, -26, 0, 14),
+			UDim2.fromOffset(13, 8), Enum.Font.GothamBold, 9, Color3.fromRGB(120, 160, 192))
+		local activityValue = addLabel(activityCard, "ActivityValue", lastJobType,
+			UDim2.new(1, -26, 0, 18), UDim2.fromOffset(13, 24), Enum.Font.GothamBold, 12,
+			Color3.fromRGB(226, 237, 249))
+		local activityMeta = addLabel(activityCard, "ActivityMeta", "Playtest · IDLE",
+			UDim2.new(1, -26, 0, 14), UDim2.fromOffset(13, 44), Enum.Font.GothamMedium, 9,
+			Color3.fromRGB(139, 163, 187))
+
+		local toggleBtn = Instance.new("TextButton")
+		toggleBtn.Name = "ToggleBridge"
+		toggleBtn.LayoutOrder = 5
+		toggleBtn.Size = UDim2.new(1, 0, 0, 40)
+		toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 100, 190)
+		toggleBtn.BorderSizePixel = 0
+		toggleBtn.Font = Enum.Font.GothamBold
+		toggleBtn.TextSize = 11
+		toggleBtn.TextColor3 = Color3.fromRGB(245, 250, 255)
+		toggleBtn.Text = "CONNECT BRIDGE"
+		toggleBtn.Parent = content
+		local toggleCorner = Instance.new("UICorner")
+		toggleCorner.CornerRadius = UDim.new(0, 10)
+		toggleCorner.Parent = toggleBtn
+		local toggleStroke = Instance.new("UIStroke")
+		toggleStroke.Color = Color3.fromRGB(99, 170, 237)
+		toggleStroke.Transparency = 0.42
+		toggleStroke.Parent = toggleBtn
+		addButtonMotion(toggleBtn, toggleStroke)
+		local toggleGradient = Instance.new("UIGradient")
+		toggleGradient.Color = ColorSequence.new(Color3.fromRGB(50, 132, 226), Color3.fromRGB(28, 82, 158))
+		toggleGradient.Rotation = 90
+		toggleGradient.Parent = toggleBtn
+
+		local actionsRow = Instance.new("Frame")
+		actionsRow.Name = "ActionsRow"
+		actionsRow.LayoutOrder = 6
+		actionsRow.Size = UDim2.new(1, 0, 0, 36)
+		actionsRow.BackgroundTransparency = 1
+		actionsRow.Parent = content
+
+		local function makeAction(name: string, text: string, position: UDim2, color: Color3, strokeColor: Color3): TextButton
+			local buttonObject = Instance.new("TextButton")
+			buttonObject.Name = name
+			buttonObject.Size = UDim2.new(0.5, -5, 1, 0)
+			buttonObject.Position = position
+			buttonObject.BackgroundColor3 = color
+			buttonObject.BorderSizePixel = 0
+			buttonObject.Font = Enum.Font.GothamBold
+			buttonObject.TextSize = 9
+			buttonObject.TextColor3 = Color3.fromRGB(235, 242, 250)
+			buttonObject.Text = text
+			buttonObject.Parent = actionsRow
+			local corner = Instance.new("UICorner")
+			corner.CornerRadius = UDim.new(0, 9)
+			corner.Parent = buttonObject
+			local stroke = Instance.new("UIStroke")
+			stroke.Color = strokeColor
+			stroke.Transparency = 0.38
+			stroke.Parent = buttonObject
+			local gradient = Instance.new("UIGradient")
+			gradient.Color = ColorSequence.new(
+				color:Lerp(Color3.fromRGB(255, 255, 255), 0.08),
+				color:Lerp(Color3.fromRGB(0, 0, 0), 0.16)
+			)
+			gradient.Rotation = 90
+			gradient.Parent = buttonObject
+			addButtonMotion(buttonObject, stroke)
+			return buttonObject
+		end
+
+		local stopPlayBtn = makeAction("ForceStopPlaytest", "STOP PLAYTEST",
+			UDim2.new(0, 0, 0, 0), Color3.fromRGB(91, 37, 47), Color3.fromRGB(215, 89, 102))
+		local cleanBtn = makeAction("CleanTempRunners", "CLEAN TEMP RUNNERS",
+			UDim2.new(0.5, 5, 0, 0), Color3.fromRGB(24, 38, 57), Color3.fromRGB(71, 103, 139))
+
+		content.CanvasSize = UDim2.new(0, 0, 0, 438)
 
 		refreshDashboardUI = function()
-			local stText = if running then "ONLINE" else "PAUSED"
-			local ptText = if activePlaytestRunning or RunService:IsRunning() then "ACTIVE (RUNNING)" else "IDLE"
-			statusLabel.Text = table.concat({
-				"  State:     " .. stText .. " (" .. string.upper(DM_MODE) .. ")",
-				"  Peer ID:   " .. PEER_ID,
-				"  Bridge:    " .. BRIDGE_URL,
-				"  Jobs OK:   " .. tostring(jobsProcessed) .. "  |  Err: " .. tostring(jobsFailed),
-				"  Last Job:  " .. lastJobType .. " (" .. tostring(lastJobDurationMs) .. "ms)",
-				"  Playtest:  " .. ptText,
-			}, "\n")
-			toggleBtn.Text = if running then "Pause Bridge Polling" else "Connect Bridge Polling"
-			toggleBtn.BackgroundColor3 = if running then Color3.fromRGB(16, 185, 129) else Color3.fromRGB(37, 99, 235)
+			local playtestRunning = activePlaytestRunning or RunService:IsRunning()
+			local playtestText = if playtestRunning then "ACTIVE" else "IDLE"
+			statusPill.Text = if running then "● ONLINE" else "● PAUSED"
+			statusPill.BackgroundColor3 = if running then Color3.fromRGB(17, 57, 49) else Color3.fromRGB(50, 44, 29)
+			statusPill.TextColor3 = if running then Color3.fromRGB(122, 242, 195) else Color3.fromRGB(255, 211, 126)
+			connectionState.Text = if running then "Bridge polling is active" else "Bridge polling is paused"
+			connectionState.TextColor3 = if running then Color3.fromRGB(122, 224, 207) else Color3.fromRGB(255, 211, 126)
+			peerLine.Text = "PEER  ·  " .. PEER_ID .. "  /  " .. string.upper(DM_MODE)
+			bridgeLine.Text = "BRIDGE  ·  " .. BRIDGE_URL
+			jobsValue.Text = tostring(jobsProcessed)
+			errorsValue.Text = tostring(jobsFailed)
+			activityValue.Text = lastJobType
+			activityMeta.Text = tostring(lastJobDurationMs) .. " ms  ·  Playtest " .. playtestText
+			toggleBtn.Text = if running then "PAUSE BRIDGE POLLING" else "CONNECT BRIDGE"
+			toggleStroke.Color = if running
+				then Color3.fromRGB(90, 218, 184)
+				else Color3.fromRGB(99, 170, 237)
+			toggleGradient.Color = if running
+				then ColorSequence.new(Color3.fromRGB(18, 154, 120), Color3.fromRGB(13, 105, 88))
+				else ColorSequence.new(Color3.fromRGB(50, 132, 226), Color3.fromRGB(28, 82, 158))
 		end
 
 		toggleBtn.MouseButton1Click:Connect(function()
@@ -4360,6 +4737,12 @@ end
 
 plugin.Unloading:Connect(function()
 	running = false
+	if dockWidgetMark then
+		pcall(function()
+			dockWidgetMark:Destroy()
+		end)
+		dockWidgetMark = nil
+	end
 	if clientRpc then
 		pcall(function()
 			clientRpc:Destroy()

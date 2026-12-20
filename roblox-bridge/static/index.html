@@ -5,7 +5,7 @@
 <link rel="stylesheet" href="/static/dashboard.css?v=__BRIDGE_ASSET_HASH__"></head><body>
 
 <header>
-  <h1><span class="logo" aria-hidden="true"></span><span class="brand">Roblox Studio MCP &amp; Bridge</span> <span class="sub">v__BRIDGE_VERSION__</span></h1>
+  <h1><img class="brand-mark" src="/static/studio-plugin-mark.png?v=__BRIDGE_ASSET_HASH__" alt=""><span class="brand">Roblox Studio MCP &amp; Bridge</span> <span class="sub">v__BRIDGE_VERSION__</span></h1>
   <span id="status" class="pill off live">checking&hellip;</span>
   <span id="fleet-badge" class="pill info-pill" style="display:none">0 studios</span>
   <span id="ro-badge" class="pill ro" style="display:none">Read-Only Inspector</span>
@@ -52,7 +52,7 @@
   <button class="tab-btn" data-act="showTab" data-args='["playground"]' data-act-el>5. Live Tool &amp; Luau Runner</button>
   <button class="tab-btn" data-act="showTab" data-args='["tips"]' data-act-el>6. Helpful Tips &amp; Gotchas</button>
   <button class="tab-btn" data-act="showTab" data-args='["ops"]' data-act-el>7. Ops Console &amp; Agent Bus</button>
-  <button class="tab-btn" data-act="showTab" data-args='["plugin"]' data-act-el>8. Studio Plugin &amp; Playtest v6</button>
+  <button class="tab-btn" data-act="showTab" data-args='["plugin"]' data-act-el>8. Studio Plugin &amp; Playtest</button>
   <button class="tab-btn" data-act="showTab" data-args='["workflow"]' data-act-el>9. Workflow Canvas</button>
   <button class="tab-btn" data-act="showTab" data-args='["facility"]' data-act-el>10. Facility</button>
   <button class="tab-btn" data-act="showTab" data-args='["chat"]' data-act-el title="Discord-style agent chat: servers, channels and the live roster">&#128172; 11. Agent Chat</button>
@@ -61,6 +61,15 @@
 <main>
   <!-- ==================== TAB 1: LIVE MONITOR ==================== -->
   <section id="tab-monitor" class="tab-pane active">
+    <div class="console-hero">
+      <div class="console-hero-copy">
+        <div class="hero-kicker"><span class="hero-pulse" aria-hidden="true"></span> LOCAL CONTROL PLANE <span class="hero-separator">/</span> STUDIO FLEET</div>
+        <h2>Build in Studio.<br><span>See the whole system.</span></h2>
+        <p>Peers, jobs, tunnel readiness, and agent work in one live workspace.</p>
+        <div class="hero-chips"><span>LIVE TELEMETRY</span><span>SAFE BY DEFAULT</span><span>ONE BRIDGE</span></div>
+      </div>
+      <div class="hero-glow" aria-hidden="true"></div>
+    </div>
     <div class="grid">
       <div class="card"><div class="k">Studio Peers</div><div class="v" id="c-peers">0 online</div></div>
       <div class="card"><div class="k">MCP Tools</div><div class="v" id="c-tools">—</div></div>
@@ -623,7 +632,7 @@
       <div class="prompt-card">
         <div class="prompt-head">
           <div><h3>Public Tunnel (Supervised)</h3>
-            <div class="sub">Auto-restarts, scrapes the public URL, health-probes <code>/api/health</code>, and reconnects after failures. Works with <code>cloudflared</code> or <code>ngrok</code>.</div>
+            <div class="sub">Auto-restarts with <code>cloudflared</code> or <code>ngrok</code>. A discovered URL stays hidden until public <code>/api/health</code> returns <code>ok: true</code> and this exact bridge version; an explicit <code>--public-url</code> remains unmanaged.</div>
           </div>
           <span class="pill off" id="ops-tunnel-pill">stopped</span>
         </div>

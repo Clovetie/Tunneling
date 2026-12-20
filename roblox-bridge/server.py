@@ -4299,6 +4299,8 @@ STATIC_ASSETS = {
     "chat.html": ("text/html; charset=utf-8", True),
     "chat.css": ("text/css; charset=utf-8", True),
     "chat.js": ("application/javascript; charset=utf-8", True),
+    "arena-dashboard-hero.png": ("image/png", False),
+    "studio-plugin-mark.png": ("image/png", False),
 }
 
 
@@ -4310,18 +4312,18 @@ def _static_mtime() -> tuple:
 
 
 def dashboard_html() -> str:
-    """Compose `static/index.html` with its stylesheet and script.
+    """Compose `static/index.html` with content-addressed local assets.
 
-    The dashboard used to be ~3,000 lines of HTML/CSS/JS embedded in a Python
-    raw string, which made it untestable and forced `'unsafe-inline'` into any
-    script CSP. It now lives in `roblox-bridge/static/` (P4-D1) and Python only
-    substitutes the version stamp.
+    The dashboard lives in `roblox-bridge/static/`; composing its whitelisted
+    references here keeps the strict script CSP and ensures image/CSS fixes land
+    even when a browser has an older cached copy.
     """
     key = _static_mtime()
     if _DASHBOARD_CACHE["key"] == key and _DASHBOARD_CACHE["html"]:
         return _DASHBOARD_CACHE["html"]
-    page = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    page = page.replace("__BRIDGE_VERSION__", VERSION)
+    page = _substitute_asset_links(
+        (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    )
     _DASHBOARD_CACHE["key"] = key
     _DASHBOARD_CACHE["html"] = page
     return page
@@ -4412,13 +4414,18 @@ def static_asset(name: str):
     entry = STATIC_ASSETS.get(name)
     if not entry:
         return None
-    content_type, _substitute = entry
+    content_type, substitute = entry
     path = STATIC_DIR / name
+    if content_type.startswith("image/"):
+        try:
+            return path.read_bytes(), content_type
+        except OSError:
+            return None
     try:
         body = path.read_text(encoding="utf-8")
     except OSError:
         return None
-    if _substitute:
+    if substitute:
         body = _substitute_asset_links(body)
     return body, content_type
 

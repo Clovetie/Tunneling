@@ -10,14 +10,13 @@ tunnel_manager.py — Supervised public tunnel for the Arena Roblox Studio bridg
     when UDP 7844 is blocked by corporate/container/Windows firewalls,
   * scrapes quick-tunnel URLs from stdout AND recognizes named-tunnel edge
     registrations (`cloudflared tunnel run --token ...`),
-  * records every public URL it sees in a persisted, capped `urlHistory`
-    (`POST /api/tunnel {"action":"history"}`) so quick-tunnel rotations are
-    recoverable after a restart,
-  * probes `<publicUrl>/api/health` (verifying HTTP 200 + `{"ok": true}` JSON,
-    not merely `< 500`) — once immediately on connect and then every
-    `health_interval` seconds (`BRIDGE_TUNNEL_HEALTH_INTERVAL`) — keeps a
-    rolling p50/p95/max latency window, and restarts the tunnel after
-    repeated failures,
+  * keeps each scraped hostname as an internal candidate until its public
+    `/api/health` returns HTTP 200, `{"ok": true}`, and this exact bridge version;
+    only verified URLs become `publicUrl`, MCP endpoints, or persisted history,
+  * retries candidate verification and then probes verified URLs every
+    `health_interval` seconds (`BRIDGE_TUNNEL_HEALTH_INTERVAL`), keeps a rolling
+    p50/p95/max latency window, and restarts after repeated failures, while
+    leaving an explicitly configured external `--public-url` unmanaged,
   * scrubs the named-tunnel token from supervisor logs before they land in
     the in-memory `logTail` shown by the dashboard,
   * never leaks dead quick-tunnel URLs from prior sessions as active `publicUrl`,
@@ -157,6 +156,8 @@ def validate_named_token(token: str):
 
 PROBE_ON_CONNECT_ENV = "BRIDGE_TUNNEL_PROBE_ON_CONNECT"
 HEALTH_INTERVAL_ENV = "BRIDGE_TUNNEL_HEALTH_INTERVAL"
+CANDIDATE_PROBE_INTERVAL = 5.0
+VERIFIED_URL_SCHEMA = "public-health-v1"
 LATENCY_WINDOW = 50
 URL_HISTORY_LIMIT = 10
 
@@ -225,6 +226,13 @@ class TunnelManager:
         self.requested = False
         self.state = "stopped"
         self.public_url = self.user_public_url
+        # Managed provider output is not a public endpoint yet. Candidates stay
+        # private until their public health route returns this bridge's exact version.
+        self.candidate_url = None
+        self._candidate_proc = None
+        self._active_proc = None
+        self._candidate_generation = 0
+        self._last_candidate_probe = 0.0
         self.last_known_url = None
         self.last_error = None
         self.started_at = None
@@ -239,6 +247,7 @@ class TunnelManager:
         self.health = {
             "lastProbe": None,
             "ok": None,
+            "detail": None,
             "latencyMs": None,
             "failures": 0,
             "consecutiveFailures": 0,
@@ -261,13 +270,17 @@ class TunnelManager:
     def _load_last_url(self):
         try:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-            saved = (
-                raw.get("publicUrl")
-                or raw.get("lastKnownUrl")
-                or raw.get("lastPublicUrl")
-                or ""
-            ).strip().rstrip("/")
-            if saved:
+            if not isinstance(raw, dict):
+                return
+            # Older releases persisted a scraped hostname as soon as it appeared
+            # in process output. Do not re-expose that unverifiable legacy state.
+            if (
+                raw.get("urlVerification") != VERIFIED_URL_SCHEMA
+                or raw.get("verifiedBridgeVersion") != TUNNEL_VERSION
+            ):
+                return
+            saved = (raw.get("lastKnownUrl") or raw.get("publicUrl") or "").strip().rstrip("/")
+            if saved and ANY_URL_RE.fullmatch(saved):
                 self.last_known_url = saved
             history = raw.get("urlHistory")
             if isinstance(history, list):
@@ -298,9 +311,11 @@ class TunnelManager:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             self.state_path.write_text(
                 json.dumps({
-                    "publicUrl": self.public_url,
+                    "lastKnownUrl": self.public_url,
                     "saved": _now(),
                     "version": TUNNEL_VERSION,
+                    "urlVerification": VERIFIED_URL_SCHEMA,
+                    "verifiedBridgeVersion": TUNNEL_VERSION,
                     "urlHistory": self.url_history,
                 }),
                 encoding="utf-8",
@@ -431,6 +446,10 @@ class TunnelManager:
                 if self.public_url:
                     self.last_known_url = self.public_url
                 self.public_url = None
+                self.candidate_url = None
+                self._candidate_proc = None
+                self._active_proc = None
+                self._candidate_generation += 1
                 self.online_at = None
         return self.status()
 
@@ -516,6 +535,11 @@ class TunnelManager:
                     if self.public_url:
                         self.last_known_url = self.public_url
                     self.public_url = None
+                    self.candidate_url = None
+                    self._candidate_proc = None
+                    self._active_proc = None
+                    self._candidate_generation += 1
+                    self.online_at = None
             if self.stop_event.wait(self._jittered_backoff(backoff)):
                 break
             backoff = min(self.max_backoff, backoff * 2)
@@ -531,8 +555,15 @@ class TunnelManager:
             line = (raw_line or "").rstrip()
             if not line:
                 continue
+            candidate_url = None
             with self.lock:
-                self._append_log_unlocked(line)
+                # A reader can drain buffered output after its child has exited or
+                # after a replacement child has started. Neither that text nor a
+                # hostname in it is allowed to revive a stale tunnel.
+                if self._proc is not proc or proc.poll() is not None or self.stop_event.is_set():
+                    continue
+                log_line = line if self.user_public_url else self._redact_unverified_urls_unlocked(line)
+                self._append_log_unlocked(log_line)
                 self.last_output_at = _now()
                 loc_match = CF_LOCATION_RE.search(line)
                 if loc_match:
@@ -546,25 +577,44 @@ class TunnelManager:
                     self.edge_connections += 1
                     if self.named_token and self.state in ("starting", "reconnecting"):
                         if self.named_public_url:
-                            # Same adoption path as scraped URLs: persists the
-                            # capped urlHistory and kicks the on-connect probe.
-                            # The lock is an RLock, so this is re-entrant.
-                            self._set_url(self.named_public_url)
+                            candidate_url = self.named_public_url
                         else:
                             self.state = "online"
                             self.online_at = self.online_at or _now()
                             self.last_error = None
-            match = None
-            if self.flavor == "ngrok":
-                match = NGROK_URL_RE.search(line) or CLOUDFLARE_URL_RE.search(line)
-            else:
-                match = CLOUDFLARE_URL_RE.search(line) or NGROK_URL_RE.search(line)
-            if match:
-                self._set_url(match.group(0))
+                if self.flavor == "ngrok":
+                    match = NGROK_URL_RE.search(line) or CLOUDFLARE_URL_RE.search(line)
+                else:
+                    match = CLOUDFLARE_URL_RE.search(line) or NGROK_URL_RE.search(line)
+                if match:
+                    candidate_url = match.group(0)
+            if candidate_url:
+                self._set_url(candidate_url, source_proc=proc)
         try:
             stream.close()
         except OSError:
             pass
+
+    def _redact_unverified_urls_unlocked(self, line: str) -> str:
+        """Keep raw provider hostnames out of `logTail` until they pass health."""
+        unverified_hosts = []
+
+        def redact(match):
+            url = match.group(0).rstrip("/")
+            if url == self.public_url:
+                return url
+            host = url.split("://", 1)[-1].split("/", 1)[0]
+            if host:
+                unverified_hosts.append(host)
+            return "[unverified tunnel URL]"
+
+        redacted = ANY_URL_RE.sub(redact, line)
+        for host in unverified_hosts:
+            bare_host = host.split(":", 1)[0]
+            if bare_host:
+                redacted = re.sub(re.escape(bare_host), "[unverified tunnel host]",
+                                  redacted, flags=re.I)
+        return redacted
 
     def _append_log_unlocked(self, line: str):
         tok = self.named_token
@@ -599,22 +649,29 @@ class TunnelManager:
         return min(self.max_backoff, backoff * (0.75 + random.random() * 0.5))
 
     def _set_url_unlocked(self, url: str) -> bool:
+        """Promote a candidate after an exact, successful public health check."""
         url = url.rstrip("/")
-        if self.public_url == url and self.state == "online":
+        if self.candidate_url != url:
             return False
-        changed = self.public_url is not None and self.public_url != url
+        previous = self.last_known_url
         self.public_url = url
+        self.candidate_url = None
+        self._active_proc = self._candidate_proc
+        self._candidate_proc = None
+        self._candidate_generation += 1
         self.last_known_url = url
         self.url_changed_at = _now()
         self._record_url_unlocked(url)
         self.state = "online"
         self.online_at = _now()
         self.last_error = None
-        self.health["ok"] = None
+        self.health["ok"] = True
+        self.health["detail"] = f"HTTP 200 (v{TUNNEL_VERSION})"
+        self.health["bridgeVersion"] = TUNNEL_VERSION
+        self.health["versionMatch"] = True
         self.health["failures"] = 0
         self.health["consecutiveFailures"] = 0
-        self.health["versionMatch"] = None
-        if changed:
+        if previous and previous != url:
             self.url_changes += 1
         return True
 
@@ -629,21 +686,71 @@ class TunnelManager:
         if len(self.url_history) > URL_HISTORY_LIMIT:
             self.url_history = self.url_history[-URL_HISTORY_LIMIT:]
 
-    def _set_url(self, url: str):
+    def _set_candidate_unlocked(self, url: str, source_proc=None) -> bool:
+        """Remember a scraped hostname privately; never expose or persist it here."""
+        url = str(url or "").strip().rstrip("/")
+        if self.user_public_url or not url or self.stop_event.is_set():
+            return False
+        if source_proc is not None and (self._proc is not source_proc or source_proc.poll() is not None):
+            return False
+        if self.public_url == url and self._active_proc is source_proc and self.state == "online":
+            return False
+        if self.candidate_url == url and self._candidate_proc is source_proc:
+            return False
+        if self.public_url:
+            self.last_known_url = self.public_url
+        self.public_url = None
+        self._active_proc = None
+        self.online_at = None
+        self.candidate_url = url
+        self._candidate_proc = source_proc
+        self._candidate_generation += 1
+        self._last_candidate_probe = 0.0
+        self.state = "starting"
+        self.last_error = (
+            f"Tunnel URL detected; withholding it until public /api/health confirms bridge v{TUNNEL_VERSION}."
+        )
+        self.health["ok"] = None
+        self.health["detail"] = "Awaiting public bridge version verification"
+        self.health["bridgeVersion"] = None
+        self.health["versionMatch"] = None
+        self.health["failures"] = 0
+        self.health["consecutiveFailures"] = 0
+        return True
+
+    def _set_url(self, url: str, source_proc=None):
+        """Treat a discovered managed URL as a candidate and start verification."""
         with self.lock:
-            updated = self._set_url_unlocked(url)
+            updated = self._set_candidate_unlocked(url, source_proc=source_proc)
         if updated:
-            self._persist_url()
-            if self.probe_on_connect:
-                threading.Thread(target=self._probe_once, name="tunnel-probe-on-connect", daemon=True).start()
+            # Readiness verification is mandatory even when the optional
+            # probe-on-connect setting is disabled for post-verification checks.
+            threading.Thread(target=self._probe_once, name="tunnel-readiness-probe", daemon=True).start()
+        return updated
 
     def _maybe_probe(self):
         now = _now()
-        if now - self._last_health < self.health_interval:
-            return
-        if not self.public_url:
-            self._last_health = now
-            with self.lock:
+        schedule_probe = False
+        proc_to_terminate = None
+        with self.lock:
+            if self.user_public_url:
+                # Keep the explicitly configured, externally managed URL path as-is.
+                if now - self._last_health < self.health_interval:
+                    return
+                self._last_health = now
+                schedule_probe = True
+            elif self.candidate_url:
+                if now - self._last_candidate_probe < CANDIDATE_PROBE_INTERVAL:
+                    return
+                self._last_candidate_probe = now
+                schedule_probe = True
+            elif self.public_url:
+                if now - self._last_health < self.health_interval:
+                    return
+                self._last_health = now
+                schedule_probe = True
+            else:
+                self._last_health = now
                 if self.state == "online" and self.named_token:
                     return
                 if (
@@ -659,25 +766,35 @@ class TunnelManager:
                     self._append_log_unlocked(
                         "[supervisor] QUIC UDP stalled for >15s; restarting with --protocol http2"
                     )
-                    proc = self._proc
-                else:
-                    proc = None
-                    if self.last_output_at and now - self.last_output_at > 45 and self.state == "starting":
-                        self.last_error = "Tunnel process started but has not published a URL yet."
-            if proc and proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-            return
-        self._last_health = now
-        threading.Thread(target=self._probe_once, name="tunnel-health", daemon=True).start()
+                    proc_to_terminate = self._proc
+                elif self.last_output_at and now - self.last_output_at > 45 and self.state == "starting":
+                    self.last_error = "Tunnel process started but has not published a URL yet."
+        if proc_to_terminate and proc_to_terminate.poll() is None:
+            try:
+                proc_to_terminate.terminate()
+            except OSError:
+                pass
+        if schedule_probe:
+            threading.Thread(target=self._probe_once, name="tunnel-health", daemon=True).start()
 
     def _probe_once(self) -> dict:
         self._last_health = _now()
-        target = self.public_url
-        if not target:
-            return {"ok": None, "detail": "no publicUrl to probe"}
+        with self.lock:
+            external = bool(self.user_public_url)
+            is_candidate = bool(not external and self.candidate_url)
+            target = self.candidate_url if is_candidate else self.public_url
+            candidate_generation = self._candidate_generation
+            source_proc = self._candidate_proc if is_candidate else self._active_proc
+            if is_candidate:
+                self._last_candidate_probe = _now()
+            if not target:
+                return {"ok": None, "detail": "no publicUrl to probe"}
+            if not external and (
+                self.stop_event.is_set()
+                or (source_proc is not None and
+                    (self._proc is not source_proc or source_proc.poll() is not None))
+            ):
+                return dict(self.health)
         url = f"{target}/api/health"
         started = time.monotonic()
         ok = False
@@ -693,17 +810,42 @@ class TunnelManager:
             )
             with urllib.request.urlopen(req, timeout=10) as resp:
                 raw = resp.read().decode("utf-8", "replace")
+                response_url = url
+                if not external:
+                    geturl = getattr(resp, "geturl", None)
+                    if callable(geturl):
+                        response_url = geturl() or url
                 if resp.status == 200:
-                    try:
-                        payload = json.loads(raw)
-                        ok = isinstance(payload, dict) and payload.get("ok") is True
-                        bridge_version = payload.get("version") if isinstance(payload, dict) else None
-                        detail = f"HTTP 200 (v{bridge_version})" if ok and bridge_version else (
-                            "HTTP 200" if ok else "HTTP 200 (unexpected non-bridge payload)"
-                        )
-                    except ValueError:
+                    if not external and response_url.rstrip("/") != url.rstrip("/"):
                         ok = False
-                        detail = "HTTP 200 (invalid JSON from tunnel origin)"
+                        detail = "HTTP 200 (redirected health route rejected)"
+                    else:
+                        try:
+                            payload = json.loads(raw)
+                            bridge_ok = isinstance(payload, dict) and payload.get("ok") is True
+                            bridge_version = payload.get("version") if isinstance(payload, dict) else None
+                            if external:
+                                # Compatibility: `--public-url` remains a report-only,
+                                # externally managed endpoint with its existing health rules.
+                                ok = bridge_ok
+                                detail = f"HTTP 200 (v{bridge_version})" if ok and bridge_version else (
+                                    "HTTP 200" if ok else "HTTP 200 (unexpected non-bridge payload)"
+                                )
+                            elif not bridge_ok:
+                                ok = False
+                                detail = "HTTP 200 (unexpected non-bridge payload)"
+                            elif not isinstance(bridge_version, str):
+                                ok = False
+                                detail = "HTTP 200 (bridge version missing or invalid)"
+                            elif bridge_version != TUNNEL_VERSION:
+                                ok = False
+                                detail = "HTTP 200 (bridge version mismatch)"
+                            else:
+                                ok = True
+                                detail = f"HTTP 200 (v{bridge_version})"
+                        except ValueError:
+                            ok = False
+                            detail = "HTTP 200 (invalid JSON from tunnel origin)"
                 else:
                     ok = False
                     detail = f"HTTP {resp.status}"
@@ -712,33 +854,95 @@ class TunnelManager:
             detail = f"HTTP {exc.code}"
         except Exception as exc:  # noqa: BLE001 - network errors are all non-fatal
             detail = str(exc)[:200]
+            if not external:
+                # Exception messages can include the requested URL or hostname.
+                # Keep even diagnostics private while a managed endpoint is unverified.
+                host = target.split("://", 1)[-1].split("/", 1)[0]
+                detail = detail.replace(target, "[unverified tunnel URL]")
+                if host:
+                    bare_host = host.split(":", 1)[0]
+                    detail = detail.replace(host, "[unverified tunnel host]")
+                    if bare_host and bare_host != host:
+                        detail = detail.replace(bare_host, "[unverified tunnel host]")
+                detail = ANY_URL_RE.sub("[unverified tunnel URL]", detail)
         latency = round((time.monotonic() - started) * 1000, 1)
         restart = False
+        activated = False
         with self.lock:
+            if not external and (
+                self.stop_event.is_set()
+                or candidate_generation != self._candidate_generation
+                or (is_candidate and self.candidate_url != target)
+                or (not is_candidate and self.public_url != target)
+                or (source_proc is not None and
+                    (self._proc is not source_proc or source_proc.poll() is not None))
+            ):
+                # The process or URL changed while the request was in flight.
+                # Its result cannot make a stale hostname live again.
+                return dict(self.health)
             self.health["lastProbe"] = _now()
             self.health["latencyMs"] = latency
             self.health["ok"] = ok
             self.health["detail"] = detail
-            self.health["bridgeVersion"] = bridge_version
+            self.health["bridgeVersion"] = (
+                bridge_version if external else
+                (TUNNEL_VERSION if bridge_version == TUNNEL_VERSION else None)
+            )
             self.health["probes"] = int(self.health.get("probes") or 0) + 1
-            self.health["versionMatch"] = (bridge_version == TUNNEL_VERSION) if bridge_version else None
+            self.health["versionMatch"] = (
+                bridge_version == TUNNEL_VERSION if bridge_version else None
+            ) if external else (bridge_version == TUNNEL_VERSION)
             self._record_latency_unlocked(latency)
             if ok:
                 self.health["lastOkAt"] = _now()
                 self.health["failures"] = 0
                 self.health["consecutiveFailures"] = 0
-                if self.state == "degraded":
-                    self.state = "online"
+                if is_candidate:
+                    activated = self._set_url_unlocked(target)
+                else:
+                    if not external:
+                        self.last_error = None
+                    if self.state == "degraded":
+                        self.state = "online"
             else:
                 self.health["failures"] = int(self.health.get("failures") or 0) + 1
                 self.health["consecutiveFailures"] = int(self.health.get("consecutiveFailures") or 0) + 1
-                if self.health["consecutiveFailures"] >= 2 and self.state == "online":
+                if is_candidate:
+                    self.state = "starting"
+                    self.last_error = (
+                        "Tunnel URL withheld: public /api/health did not confirm bridge "
+                        f"v{TUNNEL_VERSION} ({detail or 'unknown network error'})."
+                    )
+                elif not external and self.public_url == target:
+                    # Withdraw a once-verified endpoint as soon as its current health
+                    # check fails, then require it to pass readiness verification again.
+                    self.last_known_url = target
+                    self.public_url = None
+                    self.candidate_url = target
+                    self._candidate_proc = source_proc
+                    self._active_proc = None
+                    self._candidate_generation += 1
+                    self._last_candidate_probe = 0.0
+                    self.state = "starting"
+                    self.online_at = None
+                    self.last_error = (
+                        "Previously verified tunnel URL withdrawn: public /api/health "
+                        f"check failed ({detail or 'unknown network error'})."
+                    )
+                elif external and self.health["consecutiveFailures"] >= 2 and self.state == "online":
                     self.state = "degraded"
-                if self.health["consecutiveFailures"] >= self.health_failures_before_restart and not self.user_public_url:
+                if self.health["consecutiveFailures"] >= self.health_failures_before_restart and not external:
                     restart = True
             if restart:
-                self._append_log_unlocked("[supervisor] public URL failed repeated health probes; restarting tunnel")
+                message = (
+                    "[supervisor] tunnel candidate failed repeated public health probes; restarting without advertising it"
+                    if is_candidate else
+                    "[supervisor] public URL failed repeated health probes; restarting tunnel"
+                )
+                self._append_log_unlocked(message)
             snapshot = dict(self.health)
+        if activated:
+            self._persist_url()
         if restart:
             proc = self._proc
             if proc and proc.poll() is None:
@@ -819,6 +1023,7 @@ class TunnelManager:
                 "localUrl": self.local_url,
                 "lanUrls": lan,
                 "publicUrl": active_url,
+                "urlVerificationPending": bool(not self.user_public_url and self.candidate_url),
                 "lastKnownUrl": self.last_known_url,
                 "urlHistory": [dict(entry) for entry in self.url_history],
                 "mcpEndpoint": f"{active_url}/mcp" if active_url else None,
