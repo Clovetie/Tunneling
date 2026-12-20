@@ -73,12 +73,12 @@ tunnel/LAN page is refused and asks for the token instead.
 | Behaviour | Detail |
 |---|---|
 | Auto-detect | `cloudflared`, then `ngrok` on `PATH` (install hints surface in the UI/API if absent) |
-| URL discovery | Scrapes `trycloudflare.com` / `ngrok` URLs from child output; remembers the last one |
-| URL history | Persisted, capped `urlHistory` in `bridge_state/tunnel.json` (last 10 URLs with first/last seen + adoption count); `GET /api/tunnel` and `POST /api/tunnel {"action":"history"}` expose it, and the Operations section lists the last 3 |
+| URL discovery | Scrapes `trycloudflare.com` / `ngrok` output into a private candidate. It is not returned in `publicUrl`, MCP endpoints, URL history, or log tails until its public health route verifies |
+| URL history | Only verified URLs are persisted in the capped `urlHistory` in `bridge_state/tunnel.json` (last 10 with first/last seen + adoption count); `/api/tunnel` and the Operations section expose verified history. Legacy history without a verification marker is ignored |
 | Auto-restart | Exponential backoff 1 → 2 → 4 … 30 s with ±25% decorrelation when the child exits |
-| Health probes | Every 20 s (`BRIDGE_TUNNEL_HEALTH_INTERVAL`, seconds, 2–600) calls `<publicUrl>/api/health`; 2 failures → `degraded`, 4 → restart. One probe also fires immediately on connect (disable with `BRIDGE_TUNNEL_PROBE_ON_CONNECT=0` or `probe_on_connect=False`) |
-| Latency window | Rolling last-50 probe latencies in `health.latency` (`samples`, `minMs`, `avgMs`, `p50Ms`, `p95Ms`, `maxMs`, nearest-rank); `health.probes` counts probes and `health.versionMatch` flags a bridge whose `/api/health` version disagrees with the tunnel manager |
-| Token hygiene | The named-tunnel token is scrubbed to `[redacted-token]` from supervisor output before it reaches the in-memory `logTail` shown in the dashboard; it is never written to disk by the manager |
+| Health probes | A managed candidate must respond directly (redirects are rejected) with HTTP 200 JSON containing `ok: true` and the exact `TUNNEL_VERSION` before it is advertised or persisted. Failed candidates retry every 5 s; a later failed health/version check withdraws a verified URL and requires re-verification. After promotion, probes run every 20 s (`BRIDGE_TUNNEL_HEALTH_INTERVAL`, seconds, 2–600); repeated failures restart the child. `BRIDGE_TUNNEL_PROBE_ON_CONNECT=0` cannot bypass the mandatory readiness gate |
+| Latency window | Rolling last-50 probe latencies in `health.latency` (`samples`, `minMs`, `avgMs`, `p50Ms`, `p95Ms`, `maxMs`, nearest-rank); `health.probes` counts probes and `health.versionMatch` reports exact-version agreement |
+| Token hygiene | Named-tunnel tokens are scrubbed to `[redacted-token]`; unverified URLs and bare hostnames become `[unverified tunnel URL]` / `[unverified tunnel host]` before process output reaches the in-memory `logTail` |
 | Reconnect accounting | `restarts`, `urlChanges`, `onlineSeconds`, `lastError`, `logTail` in `/api/tunnel` |
 | LAN sharing | `lanUrls` for phones/tablets on the same Wi-Fi (no tunnel needed) |
 | Named tunnel | `--tunnel-token` runs `cloudflared tunnel run --token …` for a stable hostname |
@@ -89,10 +89,12 @@ configured (state `blocked`, `lastError` explains how to create one), so an
 accidental `server.py --tunnel` can never publish an unauthenticated control
 surface.
 
-State machine: `stopped → starting → online → degraded → reconnecting → …`.
-`unavailable` means no binary was found; `error` means the process failed to launch.
-A user-managed tunnel (`BRIDGE_PUBLIC_URL`) is reported as `online` and never
-supervised.
+Managed state flow: `stopped → starting` (URL kept private while it is verified)
+`→ online → reconnecting → …`. A failed post-promotion check withdraws the URL and
+returns it to verification; `unavailable` means no binary was found, and `error`
+means the process failed to launch. An explicitly configured external
+`--public-url` / `BRIDGE_PUBLIC_URL` remains report-only: it is still reported as
+`online` immediately and is not managed or readiness-gated by this change.
 
 ### 1.1 Named tunnel with a stable hostname
 
@@ -120,7 +122,8 @@ hostname. Cloudflare owns the ingress config; the bridge only runs the connector
 5. **Verify:**
    ```bash
    curl -s localhost:8077/api/tunnel | python3 -m json.tool | grep -E 'state|publicUrl|namedTokenValid|name'
-   # state=online, publicUrl=https://mcp.example.com, namedTokenValid=true
+   # After public /api/health confirms v7.0.0: state=online,
+   # publicUrl=https://mcp.example.com, namedTokenValid=true
    python3 jobs/live_acceptance.py --url https://mcp.example.com --token "$BRIDGE_TOKEN"
    ```
 
@@ -548,7 +551,7 @@ Override with `--state-dir` or `BRIDGE_STATE_DIR`.
 ## 9. Tests
 
 ```bash
-python3 -B roblox-bridge/test_bridge_mcp.py          # 373 tests, ~368 s
+python3 -B roblox-bridge/test_bridge_mcp.py          # 380 tests, ~368 s
 bash roblox-bridge/tools/check_globals.sh roblox-bridge   # undefined Luau globals
 python3 -B tools/verify_licences.py                  # kit asset licence manifest
 python3 roblox-bridge/image_pipeline.py --check      # committed asset manifest

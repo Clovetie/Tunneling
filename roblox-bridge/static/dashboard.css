@@ -975,3 +975,120 @@ button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-vis
 @media(prefers-reduced-motion:reduce){
   .facility-abnormality-art.is-breached{animation:none!important}
 }
+
+/* Arena Bridge visual identity and product-wide control polish. */
+h1 .brand-mark{width:30px;height:30px;border-radius:9px;flex:0 0 30px;object-fit:cover;
+        border:1px solid rgba(130,190,255,.28);box-shadow:0 0 20px rgba(92,200,255,.2)}
+
+ .console-hero{position:relative;isolation:isolate;overflow:hidden;min-height:192px;margin-bottom:16px;
+        display:flex;align-items:center;border:1px solid rgba(100,167,219,.22);border-radius:18px;
+        background-color:#080d18;
+        background-image:linear-gradient(90deg,rgba(7,11,18,.98) 0%,rgba(7,11,18,.91) 34%,rgba(7,11,18,.48) 58%,rgba(7,11,18,.08) 100%),
+          url("/static/arena-dashboard-hero.png?v=__BRIDGE_ASSET_HASH__");
+        background-position:center right;background-size:cover;
+        box-shadow:0 22px 52px -32px rgba(14,165,233,.4),inset 0 1px 0 rgba(255,255,255,.055)}
+ .console-hero::after{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+        background:radial-gradient(ellipse at 88% 52%,rgba(92,200,255,.12),transparent 34%),
+          linear-gradient(180deg,transparent 70%,rgba(6,10,17,.25))}
+ .console-hero-copy{position:relative;z-index:1;max-width:600px;padding:22px 26px}
+ .console-hero .hero-glow{position:absolute;z-index:0;right:6%;top:50%;width:clamp(120px,18vw,205px);aspect-ratio:1;
+        transform:translateY(-50%);border:1px solid rgba(143,227,255,.2);border-radius:50%;
+        background:radial-gradient(circle at 42% 38%,rgba(92,200,255,.15),rgba(167,139,250,.07) 42%,transparent 70%);
+        box-shadow:0 0 52px rgba(92,200,255,.13),inset 0 0 34px rgba(167,139,250,.12);pointer-events:none}
+ .console-hero .hero-glow::before,.console-hero .hero-glow::after{content:"";position:absolute;inset:12%;
+        border:1px solid rgba(164,205,236,.13);border-radius:50%;transform:rotate(-28deg) scaleX(1.48)}
+ .console-hero .hero-glow::after{inset:25%;transform:rotate(35deg) scaleX(1.34);border-color:rgba(167,139,250,.16)}
+ .hero-kicker{display:flex;align-items:center;gap:8px;color:#a8c5db;font:750 10px/1.2 ui-sans-serif,system-ui,sans-serif;
+        letter-spacing:1.15px;text-transform:uppercase}
+ .hero-pulse{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 12px rgba(69,224,160,.9)}
+ .hero-separator{color:rgba(143,160,180,.55)}
+ .console-hero h2{font-size:25px;line-height:1.16;letter-spacing:-.45px;margin:13px 0 7px;color:#f3f8ff}
+ .console-hero h2 span{background:linear-gradient(90deg,#8fe3ff,#b9a5ff 78%);-webkit-background-clip:text;background-clip:text;color:transparent}
+ .console-hero p{margin:0;color:#afbdce;font-size:12.5px;max-width:50ch}
+ .hero-chips{display:flex;gap:7px;flex-wrap:wrap;margin-top:14px}
+ .hero-chips span{font-size:9px;font-weight:750;letter-spacing:.72px;color:#c9d8e6;padding:4px 8px;border-radius:999px;
+        background:rgba(8,16,27,.52);border:1px solid rgba(147,197,229,.18);backdrop-filter:blur(6px)}
+
+/* Product-wide control polish: consistent tactile states across every tab. */
+:root{--control-edge:rgba(143,178,213,.27);--control-hi:rgba(255,255,255,.09);--focus-ring:rgba(92,200,255,.72)}
+button,.btn{appearance:none;position:relative;font-family:inherit;font-weight:700;letter-spacing:.012em;min-height:36px;
+  border:1px solid var(--control-edge);border-radius:10px;
+  background:linear-gradient(180deg,rgba(49,67,89,.98),rgba(24,36,51,.99));
+  box-shadow:0 3px 10px rgba(0,0,0,.18),inset 0 1px 0 rgba(255,255,255,.08);
+  transition:transform .15s cubic-bezier(.2,.7,.3,1),border-color .17s,background .17s,box-shadow .17s,color .17s;
+  -webkit-tap-highlight-color:transparent}
+button:not(.tab-btn):not(.facility-room):not(.facility-jump):not(.pin)::before{content:"";position:absolute;top:0;left:11px;right:11px;height:1px;
+  background:linear-gradient(90deg,transparent,rgba(255,255,255,.2),transparent);pointer-events:none}
+button:not(.tab-btn):not(.facility-room):not(.facility-jump):not(.pin):hover:not(:disabled),.btn:hover{transform:translateY(-1px);border-color:rgba(119,196,237,.62);
+  background:linear-gradient(180deg,rgba(62,86,113,.98),rgba(30,47,67,.99));
+  box-shadow:0 8px 18px -12px rgba(92,200,255,.75),inset 0 1px 0 rgba(255,255,255,.12)}
+button:not(.tab-btn):not(.facility-room):not(.facility-jump):not(.pin):active:not(:disabled),.btn:active{transform:translateY(1px) scale(.985);box-shadow:inset 0 2px 5px rgba(0,0,0,.28)}
+button:focus-visible,.btn:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{
+  outline:2px solid var(--focus-ring);outline-offset:2px;box-shadow:0 0 0 4px rgba(92,200,255,.13)}
+button:disabled,.btn[aria-disabled="true"]{opacity:.48;cursor:not-allowed;filter:saturate(.55);transform:none;box-shadow:none}
+button.primary,.btn.primary{color:#fff;border-color:rgba(133,192,255,.72);
+  background:linear-gradient(135deg,#39b9ee 0%,#377bf0 58%,#695fe4 100%);
+  box-shadow:0 5px 16px -9px rgba(58,143,255,.95),inset 0 1px 0 rgba(255,255,255,.24)}
+button.primary:hover:not(:disabled),.btn.primary:hover{border-color:rgba(190,224,255,.9);
+  background:linear-gradient(135deg,#57cafa 0%,#4a8aff 58%,#8176f2 100%);
+  box-shadow:0 9px 23px -11px rgba(78,163,255,1),inset 0 1px 0 rgba(255,255,255,.32)}
+button.danger,.btn.danger{color:#ffd6d3;border-color:rgba(255,122,128,.48);
+  background:linear-gradient(180deg,rgba(111,42,51,.94),rgba(58,24,31,.98));
+  box-shadow:0 4px 12px -9px rgba(255,91,104,.75),inset 0 1px 0 rgba(255,255,255,.1)}
+button.danger:hover:not(:disabled),.btn.danger:hover{color:#fff0ee;border-color:rgba(255,150,153,.8);
+  background:linear-gradient(180deg,rgba(142,49,58,.98),rgba(78,27,36,.99))}
+button.ghost,.btn.ghost{background:rgba(12,20,30,.32);border-color:rgba(143,178,213,.2);box-shadow:none}
+button.ghost:hover:not(:disabled),.btn.ghost:hover{background:rgba(92,200,255,.09);border-color:rgba(92,200,255,.5);box-shadow:0 5px 15px -12px rgba(92,200,255,.9)}
+button.sm,.btn.sm{min-height:29px;padding:5px 10px;border-radius:8px;font-size:11.5px}
+.studio-card .pin{min-height:27px;padding:3px 8px}
+button[aria-pressed="true"],button.is-active{color:#dff7ff;border-color:rgba(92,200,255,.7);background:rgba(32,93,120,.46);
+  box-shadow:0 0 0 1px rgba(92,200,255,.15),inset 0 1px 0 rgba(255,255,255,.1)}
+nav{gap:7px;border-bottom-color:rgba(92,200,255,.18);box-shadow:0 8px 24px -20px rgba(92,200,255,.65)}
+nav .tab-btn{min-height:35px;padding:7px 13px;border:1px solid transparent;border-radius:10px;font-weight:700;
+  background:transparent;box-shadow:none;transform:none}
+nav .tab-btn::before{display:none}
+nav .tab-btn:hover:not(.active){color:#e8f6ff;background:rgba(255,255,255,.045);border-color:rgba(143,178,213,.16);transform:translateY(-1px)}
+nav .tab-btn.active{color:#f3fbff;border-color:rgba(92,200,255,.46);
+  background:linear-gradient(180deg,rgba(92,200,255,.18),rgba(92,200,255,.055));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.09),0 5px 16px -13px rgba(92,200,255,.9)}
+input,select,textarea{border-color:rgba(143,178,213,.24);border-radius:10px;
+  background:linear-gradient(180deg,rgba(13,21,31,.96),rgba(8,14,22,.98));
+  box-shadow:inset 0 1px 3px rgba(0,0,0,.2)}
+input:hover,select:hover,textarea:hover{border-color:rgba(92,200,255,.46);box-shadow:0 0 0 2px rgba(92,200,255,.055)}
+input::placeholder,textarea::placeholder{color:#708196;opacity:1}
+input[type="checkbox"],input[type="radio"]{width:auto;accent-color:#55c8ff;cursor:pointer;box-shadow:none}
+input[type="checkbox"]:focus-visible,input[type="radio"]:focus-visible{outline-offset:3px}
+table{border-color:rgba(100,133,165,.27);box-shadow:0 10px 28px -24px rgba(0,0,0,.85)}
+thead th{background:linear-gradient(180deg,rgba(20,31,45,.98),rgba(12,20,30,.98));color:#a9bfd5}
+tbody tr:hover td{background:rgba(92,200,255,.045)}
+.toolbar,.wf-toolbar{border-color:rgba(102,139,175,.26);box-shadow:0 10px 28px -24px rgba(0,0,0,.8),inset 0 1px 0 rgba(255,255,255,.025)}
+.toolbar>strong{color:#d9eaf7;letter-spacing:.02em}
+.card,.prompt-card{box-shadow:0 8px 24px -23px rgba(0,0,0,.9),inset 0 1px 0 rgba(255,255,255,.025)}
+.card:hover,.prompt-card:hover{box-shadow:0 15px 32px -23px rgba(0,0,0,.95),0 0 0 1px rgba(92,200,255,.08)}
+.empty{border:1px dashed rgba(126,160,194,.27);border-radius:12px;background:rgba(255,255,255,.018)}
+code,kbd{color:#bfeaff}
+kbd{display:inline-block;padding:1px 6px;border-radius:5px;border:1px solid var(--border2);background:rgba(255,255,255,.05);
+  box-shadow:0 2px 0 rgba(0,0,0,.25);font:600 10.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.toast{border:1px solid rgba(180,218,255,.35);background:linear-gradient(135deg,#209fdf,#316be2 62%,#6359d7);
+  box-shadow:0 16px 34px -18px rgba(49,111,235,.95),inset 0 1px 0 rgba(255,255,255,.2)}
+@media(max-width:720px){
+  .toolbar{gap:7px;padding:10px}
+  .toolbar>strong{width:100%;margin:0 0 2px!important}
+  .toolbar button{flex:1 1 auto}
+  .wf-toolbar button{min-height:34px}
+  .console-hero{min-height:205px;background-position:61% center}
+  .console-hero-copy{max-width:100%;padding:21px 20px}
+  .console-hero h2{font-size:22px}
+}
+@media(max-width:430px){
+  button.sm,.btn.sm{min-height:32px;padding:6px 9px}
+  .studio-card .pin{min-height:32px}
+  nav .tab-btn{min-height:34px;padding:7px 10px}
+  .console-hero{min-height:216px;background-position:64% center}
+  .console-hero-copy{padding:20px 16px}
+  .hero-chips{gap:5px}
+  .hero-chips span{font-size:8px;letter-spacing:.45px;padding:4px 6px}
+}
+@media(prefers-reduced-motion:reduce){
+  button,.btn,nav .tab-btn,.card,.prompt-card{transition:none!important}
+}

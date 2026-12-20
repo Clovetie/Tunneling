@@ -77,7 +77,7 @@ Everything runs offline with Python 3.10+ stdlib only. `make` wraps the same com
 CI runs (`make help` lists them, `make ci` runs all of them in order):
 
 ```bash
-make test        # full CI regression: 373 bridge tests plus focused sub-suites
+make test        # full CI regression: 380 bridge tests plus focused sub-suites
 make test-fast   # same modules, skipping nested self-test runs (~152 s observed)
 make test-unit   # offline classes only: no port is bound, 63 tests in ~2 s
 make lint        # ruff + the blind-except ratchet (tools/check_lint.sh)
