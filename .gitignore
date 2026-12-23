@@ -8,6 +8,9 @@ roblox-bridge/snapshots/*.tmp
 roblox-bridge/tools/luau-compile.exe
 roblox-bridge/tools/luau-analyze.exe
 roblox-bridge/bridge_state/
+roblox-bridge/dist/
+.arena-update.json
+.arena-managed-files
 
 # Generated release artifacts (rebuild with roblox-bridge/tools/build_release.py)
 release-artifacts/

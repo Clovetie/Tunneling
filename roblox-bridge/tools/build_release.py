@@ -24,6 +24,10 @@ ROOT_FILES = (
     "THIRD_PARTY_LICENSES.md",
     "pyproject.toml",
     ".mcp.json.example",
+    "Start Arena Bridge.cmd",
+    "Update Arena Bridge.cmd",
+    "roblox-bridge/arena_launcher.py",
+    "roblox-bridge/test_launcher.py",
 )
 BRIDGE_TOOLS = (
     "roblox-bridge/tools/build_release.py",
@@ -62,7 +66,9 @@ def selected_files():
         if FORBIDDEN_ARCHIVE_NAME.search(path):
             continue
         parts = Path(path).parts
-        if path in ROOT_FILES:
+        if path in ROOT_FILES and path.startswith("roblox-bridge/"):
+            chosen.add(path)
+        elif path in ROOT_FILES:
             chosen.add(path)
         elif path.startswith(("roblox-kit/", ".claude/skills/")):
             chosen.add(path)

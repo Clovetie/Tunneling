@@ -1,6 +1,6 @@
 # v5 Ops Platform — tunnels, multi-agent coordination, telemetry, scoped auth
 
-_Applies to bridge `7.0.0`._
+_Applies to bridge `7.5.0`._
 
 Everything in this document ships in `roblox-bridge/` and is **stdlib-only**
 (no pip installs). It layers on top of the v4 MCP + plugin bridge; nothing in the
@@ -51,6 +51,8 @@ BRIDGE_PUBLIC_URL=https://mcp.example.com python setup.py   # you run the tunnel
 ```bash
 python server.py --tunnel --tunnel-flavor cloudflared --tunnel-protocol auto --port 8077
 ```
+
+For a double-click menu that covers local startup, quick/named/ngrok tunnels, MCP configuration, diagnostics, and verified updates, use the repository-root `Start Arena Bridge.cmd` and see [LAUNCHER.md](LAUNCHER.md).
 
 What the supervisor does:
 
@@ -134,7 +136,7 @@ hostname. Cloudflare owns the ingress config; the bridge only runs the connector
 5. **Verify:**
    ```bash
    curl -s localhost:8077/api/tunnel | python3 -m json.tool | grep -E 'state|publicUrl|namedTokenValid|name'
-   # After public /api/health confirms v7.0.0: state=online,
+   # After public /api/health confirms v7.5.0: state=online,
    # publicUrl=https://mcp.example.com, namedTokenValid=true
    python3 jobs/live_acceptance.py --url https://mcp.example.com --token "$BRIDGE_TOKEN"
    ```

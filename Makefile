@@ -8,13 +8,14 @@ BRIDGE := roblox-bridge
 
 .DEFAULT_GOAL := help
 
-.PHONY: help test test-fast test-unit sandbox-test sandbox web-test external-tools-test prompt-test chat-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness browser-guard-test secrets release-zip v7-plan chat-harness ci
+.PHONY: help test test-fast test-unit launcher-test sandbox-test sandbox web-test external-tools-test prompt-test chat-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness browser-guard-test secrets release-zip v7-plan chat-harness ci
 
 help:	## print these targets
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
 
 test:	## full regression suite plus sandbox/relay, web, curated browser/YouTube, and prompt tests (what CI runs)
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py
+	cd $(BRIDGE) && $(PYTHON) -B test_launcher.py
 	cd $(BRIDGE) && $(PYTHON) -B test_chat_servers.py
 	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
 	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
@@ -27,6 +28,7 @@ test:	## full regression suite plus sandbox/relay, web, curated browser/YouTube,
 
 test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --fast
+	cd $(BRIDGE) && $(PYTHON) -B test_launcher.py
 	cd $(BRIDGE) && $(PYTHON) -B test_chat_servers.py
 	cd $(BRIDGE) && $(PYTHON) -B test_sandbox_relay.py
 	cd $(BRIDGE) && $(PYTHON) -B test_webtools.py
@@ -39,6 +41,9 @@ test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 
 test-unit:	## offline classes only: no port is bound, 63 tests in ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --unit
+
+launcher-test:	## double-click launcher, staged updates, verification, rollback, and smoke tests
+	cd $(BRIDGE) && $(PYTHON) -B test_launcher.py
 
 chat-test:	## Discord-style chat servers/channels: seeding, posting, polling, persistence, ~0.2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_chat_servers.py
