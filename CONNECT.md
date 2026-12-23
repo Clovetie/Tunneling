@@ -1,5 +1,17 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
+> **v7.5 note (2026-12-23):** the bridge is now `7.5.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: the repository-root `Start Arena Bridge.cmd` provides a double-click
+> menu for local, quick/named Cloudflare, and ngrok tunnels, Studio plugin installation,
+> MCP configuration, diagnostics, and updates. `Update Arena Bridge.cmd` supports verified
+> Git and GitHub ZIP updates with staged bridge smoke tests, rollback, preserved local
+> credentials/state, and optional six-hour Task Scheduler updates. Supervised tunnels now
+> refresh requested HTTP MCP configurations with their verified public URL, and named
+> tokens stay out of child process arguments.
+> Current surface: **129 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
 > **v7 note (2026-12-05):** the bridge is now `7.0.0`, and so is the `ArenaBridge.lua`
 > Studio plugin. Server-DM execution is hardened and **live-verified**: the V7 release
 > gate (`jobs/live_acceptance.py --v7-gate`, checklist B1–B7) passed 8/8 twice against

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 mcp_core.py — Zero-dependency Model Context Protocol (MCP) engine & Roblox Studio
-tool suite for Arena <-> Roblox Studio (v7.0.0).
+tool suite for Arena <-> Roblox Studio (v7.5.0).
 
 Supports:
   - Dual-era MCP: 2026-07-28 (stateless, server/discover, resultType, MRTR,
@@ -59,7 +59,7 @@ from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
 )
 
 MCP_SERVER_NAME = "arena-roblox-studio-mcp"
-MCP_SERVER_VERSION = "7.0.0"
+MCP_SERVER_VERSION = "7.5.0"
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2026-07-28",   # stateless era: server/discover, per-request _meta, resultType
     "2025-11-25",   # final legacy era: tasks, elicitation, structured output
@@ -3539,9 +3539,9 @@ TOOL_SPECS = [
     {
         "name": "manage_plugin_and_playtest",
         "description": (
-            "Inspect Studio plugin version compatibility (`v7.0.0` vs older `v6.5.0`/`v6.1.0`/`v6.0.0`/`v4.1.0` peers), query live "
+            "Inspect Studio plugin version compatibility (`v7.5.0` vs older `v6.5.0`/`v6.1.0`/`v6.0.0`/`v4.1.0` peers), query live "
             "in-Studio `ArenaBridge` plugin telemetry (`plugin_info`: jobs processed, DockWidget dashboard status, "
-            "capabilities), install/update `ArenaBridge.lua` v7.0.0 into local Studio Plugins, or run "
+            "capabilities), install/update `ArenaBridge.lua` v7.5.0 into local Studio Plugins, or run "
             "`force_stop_playtest` / `evict_stale_peers` to cleanly close stuck playtests and purge ghost runtime peers."
         ),
         "inputSchema": {
@@ -11541,7 +11541,7 @@ def synthesize_sound_effect_helper(client: BridgeClient, args: dict, peer_id: st
 
 PLUGIN_VERSION_MATRIX = [
     {
-        "version": "7.0.0",
+        "version": "7.5.0",
         "status": "current",
         "highlights": [
             "Server-DM hardening shipped and live-verified: the peer that just completed a job is immediately routable (post-probe no_peer gap eliminated; B4 repeatability 5/5 with zero races in the release gate)",
@@ -11608,7 +11608,7 @@ def _parse_ver_tuple(ver_str: str) -> tuple:
 def manage_plugin_and_playtest_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
     action = str(args.get("action") or "status").strip().lower()
     plugin_file = Path(__file__).resolve().parent / "ArenaBridge.lua"
-    bundled_ver = "7.0.0"
+    bundled_ver = "7.5.0"
     if plugin_file.is_file():
         m = re.search(r'local PLUGIN_VERSION = "([0-9.]+)"', plugin_file.read_text(encoding="utf-8"))
         if m:

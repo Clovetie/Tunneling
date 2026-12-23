@@ -2,6 +2,10 @@
 
 This archive contains the bridge, Studio plugin source, bundled skills, local kit assets and licenses. It is a Python source distribution, **not** a signed native installer or a preconfigured Studio plugin. No token, existing MCP configuration, snapshots, or runtime state is included.
 
+## Double-click quick start
+
+On Windows, double-click **`Start Arena Bridge.cmd`** after extracting the entire archive. The guided menu starts a local bridge, Cloudflare or ngrok tunnel, installs the Studio plugin, writes MCP configuration, runs diagnostics, and checks for updates. Use **`Update Arena Bridge.cmd`** for a one-click update. Python 3.10+ is still required. See [LAUNCHER.md](LAUNCHER.md) for update verification, preserved state, rollback, and automatic-update settings.
+
 ## Install and start
 
 1. Extract the entire archive to a writable folder. Keep `roblox-bridge`, `roblox-kit`, and `.claude/skills` together. You need Python 3.10+ and Roblox Studio on a supported Windows or macOS machine. The bundled `luau-compile`/`luau-analyze` binaries are Linux builds; obtain appropriate native tools separately on other platforms if needed. On Unix, use an extractor that preserves executable permissions, or explicitly enable the supplied tools after verifying them.

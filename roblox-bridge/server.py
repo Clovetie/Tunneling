@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-server.py — Multi-Peer HTTP Bridge + Native Streamable HTTP MCP Server (v7.0.0)
+server.py — Multi-Peer HTTP Bridge + Native Streamable HTTP MCP Server (v7.5.0)
 
 Runs locally on your PC (127.0.0.1:8077 by default) with ZERO pip dependencies.
 Simultaneously serves:
@@ -76,7 +76,7 @@ from telemetry import Telemetry
 from tunnel_manager import TunnelManager
 import webtools
 
-VERSION = "7.0.0"
+VERSION = "7.5.0"
 #: What to actually do about a tunnel that is not publishing, keyed by the
 #: machine-readable reason the manager reports. A state name ("blocked",
 #: "unavailable") tells the operator nothing they can act on; this does.
