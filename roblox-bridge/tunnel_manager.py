@@ -56,6 +56,11 @@ CF_QUIC_ERROR_RE = re.compile(
     r"(?:failed to dial to edge with quic|quic:\s*timeout|unable to establish connection with cloudflare edge)",
     re.I,
 )
+CF_RATE_LIMIT_RE = re.compile(
+    r"(?:provisioning failed with status\s+429\b|\b429\s+Too Many Requests\b|"
+    r"\b(?:rate[ -]?limited|too many requests)\b)",
+    re.I,
+)
 HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d+)?$", re.I)
 
 VALID_PROTOCOLS = ("auto", "http2", "quic")
@@ -160,6 +165,13 @@ CANDIDATE_PROBE_INTERVAL = 5.0
 VERIFIED_URL_SCHEMA = "public-health-v1"
 LATENCY_WINDOW = 50
 URL_HISTORY_LIMIT = 10
+RATE_LIMIT_INITIAL_BACKOFF = 30.0
+RATE_LIMIT_MAX_BACKOFF = 300.0
+RATE_LIMIT_MESSAGE = (
+    "Cloudflare rate-limited quick-tunnel provisioning (HTTP 429). "
+    "The supervisor will retry automatically with escalating cooldowns; "
+    "avoid repeated restarts. For a stable endpoint, configure a named tunnel."
+)
 
 
 def _env_health_interval(default: float = 20.0) -> float:
@@ -235,6 +247,10 @@ class TunnelManager:
         self._last_candidate_probe = 0.0
         self.last_known_url = None
         self.last_error = None
+        self.last_error_code = None
+        self._rate_limited = False
+        self._next_retry_at = None
+        self._cooldown_until = None
         self.started_at = None
         self.online_at = None
         self.restarts = 0
@@ -387,6 +403,11 @@ class TunnelManager:
                 self.state = "online"
                 self.public_url = self.user_public_url
                 self.online_at = self.online_at or _now()
+                self.last_error = None
+                self.last_error_code = None
+                self._rate_limited = False
+                self._next_retry_at = None
+                self._cooldown_until = None
                 return self.status()
             if self._thread and self._thread.is_alive():
                 return self.status()
@@ -409,12 +430,19 @@ class TunnelManager:
                 )
                 return self.status()
             self.stop_event.clear()
-            self.last_error = None
+            now = _now()
+            cooldown_until = self._cooldown_until if self._cooldown_until and self._cooldown_until > now else None
+            if not cooldown_until:
+                self._cooldown_until = None
+            self.last_error = RATE_LIMIT_MESSAGE if cooldown_until else None
+            self.last_error_code = "rate_limited" if cooldown_until else None
+            self._rate_limited = False
+            self._next_retry_at = cooldown_until
             self.edge_connections = 0
             self.edge_locations.clear()
             self._saw_quic_failure = False
-            self.state = "starting"
-            self.started_at = self.started_at or _now()
+            self.state = "reconnecting" if cooldown_until else "starting"
+            self.started_at = self.started_at or now
             self._thread = threading.Thread(target=self._supervise, name="tunnel-supervisor", daemon=True)
             self._thread.start()
             return self.status()
@@ -441,6 +469,9 @@ class TunnelManager:
             self.proc_pid = None
             self.edge_connections = 0
             self.active_protocol = None
+            self._next_retry_at = None
+            if self._cooldown_until and self._cooldown_until <= _now():
+                self._cooldown_until = None
             self.state = "stopped"
             if not self.user_public_url:
                 if self.public_url:
@@ -464,6 +495,30 @@ class TunnelManager:
 
     def _supervise(self):
         backoff = 1.0
+        with self.lock:
+            cooldown_until = self._cooldown_until
+        if cooldown_until and cooldown_until > _now():
+            with self.lock:
+                self.state = "reconnecting"
+                self._next_retry_at = cooldown_until
+                self.last_error_code = "rate_limited"
+                self.last_error = RATE_LIMIT_MESSAGE
+                self._append_log_unlocked(
+                    f"[supervisor] honoring Cloudflare 429 cooldown; next attempt in about "
+                    f"{max(1, round(cooldown_until - _now()))} s"
+                )
+            if self.stop_event.wait(max(0.0, cooldown_until - _now())):
+                with self.lock:
+                    self.state = "stopped"
+                return
+            with self.lock:
+                self._cooldown_until = None
+                self._next_retry_at = None
+                self.last_error = None
+                self.last_error_code = None
+        elif cooldown_until:
+            with self.lock:
+                self._cooldown_until = None
         while not self.stop_event.is_set():
             try:
                 cmd = self._command()
@@ -501,17 +556,34 @@ class TunnelManager:
             with self.lock:
                 self._proc = proc
                 self.proc_pid = proc.pid
+                self._rate_limited = False
+                self.last_error = None
+                self.last_error_code = None
+                self._next_retry_at = None
+                self._cooldown_until = None
             reader = threading.Thread(target=self._read_output, args=(proc,), daemon=True)
             reader.start()
             while not self.stop_event.is_set() and proc.poll() is None:
                 if self.stop_event.wait(timeout=1.0):
                     break
                 self._maybe_probe()
+            # Let the current child's final output reach logTail before clearing
+            # its identity. Exited output is diagnostic only: `_set_candidate`
+            # still rejects it and therefore cannot publish a dead URL.
             reader.join(timeout=2)
             if self.stop_event.is_set():
                 break
             code = proc.poll()
             with self.lock:
+                rate_limited = self._rate_limited
+                if rate_limited:
+                    retry_delay, backoff = self._rate_limit_backoff(backoff)
+                else:
+                    retry_delay = self._jittered_backoff(backoff)
+                    backoff = min(self.max_backoff, backoff * 2)
+                self._next_retry_at = _now() + retry_delay
+                if rate_limited:
+                    self._cooldown_until = self._next_retry_at
                 self._proc = None
                 self.proc_pid = None
                 self.edge_connections = 0
@@ -526,7 +598,10 @@ class TunnelManager:
                     self._append_log_unlocked(
                         "[supervisor] QUIC UDP edge connection failed; falling back to --protocol http2"
                     )
-                self._append_log_unlocked(f"[supervisor] {self.flavor} exited with code {code}; reconnecting…")
+                suffix = f"; retrying in about {round(retry_delay)} s" if rate_limited else ""
+                self._append_log_unlocked(
+                    f"[supervisor] {self.flavor} exited with code {code}; reconnecting{suffix}…"
+                )
                 self.state = "reconnecting"
                 self.restarts += 1
                 self.health["ok"] = False
@@ -540,9 +615,8 @@ class TunnelManager:
                     self._active_proc = None
                     self._candidate_generation += 1
                     self.online_at = None
-            if self.stop_event.wait(self._jittered_backoff(backoff)):
+            if self.stop_event.wait(retry_delay):
                 break
-            backoff = min(self.max_backoff, backoff * 2)
         with self.lock:
             if self.state not in ("stopped",):
                 self.state = "stopped"
@@ -557,14 +631,19 @@ class TunnelManager:
                 continue
             candidate_url = None
             with self.lock:
-                # A reader can drain buffered output after its child has exited or
-                # after a replacement child has started. Neither that text nor a
-                # hostname in it is allowed to revive a stale tunnel.
-                if self._proc is not proc or proc.poll() is not None or self.stop_event.is_set():
+                # A reader for a superseded child must not mutate the replacement.
+                # Output from the current child remains useful after exit (for
+                # example, a final HTTP 429), but its URLs cannot become candidates.
+                if self._proc is not proc or self.stop_event.is_set():
                     continue
+                process_is_live = proc.poll() is None
                 log_line = line if self.user_public_url else self._redact_unverified_urls_unlocked(line)
                 self._append_log_unlocked(log_line)
                 self.last_output_at = _now()
+                if CF_RATE_LIMIT_RE.search(line):
+                    self._rate_limited = True
+                    self.last_error_code = "rate_limited"
+                    self.last_error = RATE_LIMIT_MESSAGE
                 loc_match = CF_LOCATION_RE.search(line)
                 if loc_match:
                     self.edge_locations.add(loc_match.group(1).lower())
@@ -573,7 +652,7 @@ class TunnelManager:
                     self.active_protocol = proto_match.group(1).lower()
                 if CF_QUIC_ERROR_RE.search(line):
                     self._saw_quic_failure = True
-                if CF_CONN_REGISTERED_RE.search(line):
+                if process_is_live and CF_CONN_REGISTERED_RE.search(line):
                     self.edge_connections += 1
                     if self.named_token and self.state in ("starting", "reconnecting"):
                         if self.named_public_url:
@@ -582,11 +661,14 @@ class TunnelManager:
                             self.state = "online"
                             self.online_at = self.online_at or _now()
                             self.last_error = None
+                            self.last_error_code = None
+                            self._next_retry_at = None
+                            self._cooldown_until = None
                 if self.flavor == "ngrok":
                     match = NGROK_URL_RE.search(line) or CLOUDFLARE_URL_RE.search(line)
                 else:
                     match = CLOUDFLARE_URL_RE.search(line) or NGROK_URL_RE.search(line)
-                if match:
+                if match and process_is_live:
                     candidate_url = match.group(0)
             if candidate_url:
                 self._set_url(candidate_url, source_proc=proc)
@@ -644,9 +726,18 @@ class TunnelManager:
         self._latency_samples.append(float(latency_ms))
         self.health["latency"] = self._latency_stats()
 
-    def _jittered_backoff(self, backoff: float) -> float:
+    def _jittered_backoff(self, backoff: float, max_backoff: float = None) -> float:
         # ±25% decorrelation so a fleet of bridges does not reconnect in lockstep.
-        return min(self.max_backoff, backoff * (0.75 + random.random() * 0.5))
+        cap = self.max_backoff if max_backoff is None else max_backoff
+        return min(cap, backoff * (0.75 + random.random() * 0.5))
+
+    def _rate_limit_backoff(self, backoff: float) -> tuple:
+        """Return this retry's delay and the next rate-limit backoff value."""
+        retry_base = min(RATE_LIMIT_MAX_BACKOFF, max(RATE_LIMIT_INITIAL_BACKOFF, backoff))
+        retry_delay = self._jittered_backoff(
+            retry_base, max(self.max_backoff, RATE_LIMIT_MAX_BACKOFF)
+        )
+        return retry_delay, min(RATE_LIMIT_MAX_BACKOFF, retry_base * 2)
 
     def _set_url_unlocked(self, url: str) -> bool:
         """Promote a candidate after an exact, successful public health check."""
@@ -665,6 +756,10 @@ class TunnelManager:
         self.state = "online"
         self.online_at = _now()
         self.last_error = None
+        self.last_error_code = None
+        self._rate_limited = False
+        self._next_retry_at = None
+        self._cooldown_until = None
         self.health["ok"] = True
         self.health["detail"] = f"HTTP 200 (v{TUNNEL_VERSION})"
         self.health["bridgeVersion"] = TUNNEL_VERSION
@@ -1041,6 +1136,12 @@ class TunnelManager:
                 "urlChangedAt": self.url_changed_at,
                 "pid": self.proc_pid,
                 "lastError": self.last_error,
+                "lastErrorCode": self.last_error_code,
+                "nextRetryAt": self._next_retry_at,
+                "retryInSeconds": (
+                    max(0, round(self._next_retry_at - now))
+                    if self._next_retry_at and state in ("starting", "reconnecting") else None
+                ),
                 "health": dict(self.health),
                 "logTail": list(self.log_tail)[-25:],
                 "installHints": INSTALL_HINTS.get(self.flavor or "cloudflared"),

@@ -81,6 +81,13 @@ VERSION = "7.0.0"
 #: machine-readable reason the manager reports. A state name ("blocked",
 #: "unavailable") tells the operator nothing they can act on; this does.
 TUNNEL_REMEDIES = {
+    "rate_limited": (
+        "Cloudflare is throttling quick-tunnel provisioning. Leave the supervisor "
+        "running while it retries with a longer cooldown; repeated restarts can "
+        "extend the throttle. For a stable hostname, configure a named tunnel with "
+        "`--tunnel-token` and `--tunnel-name`, or run another tunnel externally and "
+        "pass its URL with `--public-url`."
+    ),
     "blocked_no_token": (
         "The bridge will not publish an unauthenticated endpoint. Start it with a "
         "credential: `python setup.py --tunnel` (writes bridge.token), or "
@@ -2030,7 +2037,8 @@ class BridgeState:
             # scrape and saying "no public URL yet" forever would be a lie.
             # The manager already knows the hint; surface it as the reason.
             if report.get("named") and not report.get("lastError"):
-                report.setdefault("lastErrorCode", "named_no_url")
+                if not report.get("lastErrorCode"):
+                    report["lastErrorCode"] = "named_no_url"
                 report.setdefault(
                     "lastError",
                     report.get("namedUrlHint") or "Named tunnel is connected; no public URL is known.",
@@ -2038,14 +2046,18 @@ class BridgeState:
                 report.setdefault("remedy", _tunnel_remedy("named_no_url"))
             return report
         if report.get("state") in ("starting", "reconnecting"):
-            return report          # genuinely on its way there
+            code = report.get("lastErrorCode")
+            if code:
+                report.setdefault("remedy", _tunnel_remedy(code))
+            return report          # genuinely on its way there, with any known remedy
         if not self.token:
             reason = "blocked_no_token"
         elif not self.tunnel.requested:
             reason = "not_requested"
         else:
             reason = self.tunnel.start_block_reason() or "not_started"
-        report.setdefault("lastErrorCode", reason)
+        if not report.get("lastErrorCode"):
+            report["lastErrorCode"] = reason
         report.setdefault("lastError", (
             "Refusing to expose the bridge publicly without a token. Run "
             "`python setup.py --tunnel` or pass --token."

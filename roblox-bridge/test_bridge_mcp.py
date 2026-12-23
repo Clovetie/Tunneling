@@ -3270,6 +3270,71 @@ class TestV5OpsPlatform(unittest.TestCase):
         finally:
             tunnel.stop()
 
+    def test_cloudflare_429_is_preserved_and_retried_with_long_backoff(self):
+        from tunnel_manager import RATE_LIMIT_INITIAL_BACKOFF, TunnelManager
+        import setup as bridge_setup
+        import server as bridge_server
+
+        fake = Path(self.tmp) / "fake-rate-limited-cloudflared"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print('INF Requesting new quick Tunnel on trycloudflare.com...', flush=True)\n"
+            "print('quick tunnel provisioning failed with status 429', flush=True)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        tunnel = TunnelManager(port=self.port, binary=str(fake), flavor="cloudflared",
+                               state_dir=self.tmp, probe_on_connect=False)
+        try:
+            with mock.patch("tunnel_manager.random.random", return_value=0.5):
+                tunnel.start()
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    status = tunnel.status()
+                    if status["lastErrorCode"] == "rate_limited" and status["state"] == "reconnecting":
+                        break
+                    time.sleep(0.05)
+                status = tunnel.status()
+                self.assertEqual(status["state"], "reconnecting")
+                self.assertEqual(status["lastErrorCode"], "rate_limited")
+                self.assertIn("HTTP 429", status["lastError"])
+                self.assertIn("quick tunnel provisioning failed with status 429", "\n".join(status["logTail"]),
+                              "the final line of an exited current child must not be discarded")
+                self.assertGreaterEqual(status["retryInSeconds"], RATE_LIMIT_INITIAL_BACKOFF - 1)
+                self.assertLessEqual(status["retryInSeconds"], RATE_LIMIT_INITIAL_BACKOFF + 1)
+                self.assertGreater(status["nextRetryAt"], time.time())
+                message = bridge_setup.tunnel_pending_message(status)
+                self.assertIn("rate-limited", message)
+                self.assertIn("avoid repeated restarts", message)
+                self.assertNotIn("can take a few seconds", message)
+                remedy = bridge_server._tunnel_remedy("rate_limited")
+                self.assertIn("repeated restarts", remedy)
+                self.assertIn("named tunnel", remedy)
+
+                retry_at = status["nextRetryAt"]
+                restarted = tunnel.restart()
+                self.assertEqual(restarted["state"], "reconnecting")
+                self.assertEqual(restarted["lastErrorCode"], "rate_limited")
+                self.assertAlmostEqual(restarted["nextRetryAt"], retry_at, delta=2.0,
+                                       msg="an explicit restart must not bypass the provider cooldown")
+                tunnel.stop()
+        finally:
+            tunnel.stop()
+        self.assertIsNone(tunnel.status()["nextRetryAt"])
+
+    def test_cloudflare_429_backoff_escalates_and_caps(self):
+        from tunnel_manager import RATE_LIMIT_MAX_BACKOFF, TunnelManager
+
+        tunnel = TunnelManager(port=self.port, state_dir=self.tmp)
+        backoff = 1.0
+        with mock.patch("tunnel_manager.random.random", return_value=0.5):
+            for expected in (30.0, 60.0, 120.0, 240.0, 300.0, 300.0):
+                delay, backoff = tunnel._rate_limit_backoff(backoff)
+                self.assertEqual(delay, expected)
+                self.assertLessEqual(delay, RATE_LIMIT_MAX_BACKOFF)
+
     def test_explicit_public_url_keeps_its_unmanaged_reporting_behavior(self):
         from tunnel_manager import TunnelManager
         manager = TunnelManager(port=self.port, public_url=self.base,
@@ -3378,7 +3443,8 @@ class TestV5OpsPlatform(unittest.TestCase):
         process.stdout = io.StringIO(f"INF | {hostname} |\n")
         manager._read_output(process)
         self.assertIsNone(manager.candidate_url)
-        self.assertEqual(manager.status()["logTail"], [])
+        self.assertIn("[unverified tunnel URL]", "\n".join(manager.status()["logTail"]),
+                      "final current-process output is diagnostic even after exit")
 
         process.exited = False
         manager._proc = process

@@ -3209,6 +3209,13 @@ async function copyPolicyJson(){
   await copyText(JSON.stringify(POLICY_REPORT, null, 2));
 }
 
+function tunnelRetryLabel(tunnel){
+  const status = tunnel && typeof tunnel === 'object' ? tunnel : {};
+  if(status.lastErrorCode !== 'rate_limited' || status.retryInSeconds == null) return '';
+  const seconds = Number(status.retryInSeconds);
+  return Number.isFinite(seconds) ? ' · next attempt in ~' + Math.max(0, Math.round(seconds)) + 's' : '';
+}
+
 async function refreshOps(){
   try {
     const ops = await opsJson('/api/ops');
@@ -3233,6 +3240,7 @@ async function refreshOps(){
       (lat.p50Ms != null ? ` · p50 ${lat.p50Ms}ms / p95 ${lat.p95Ms}ms (n=${lat.samples})` : '') +
       (health.versionMatch === false ? ' · bridge version mismatch behind tunnel' : '') +
       (t.urlVerificationPending ? ' · URL withheld while /api/health verifies the exact bridge version' : '') +
+      tunnelRetryLabel(t) +
       (t.lastError ? ' · ' + t.lastError : '') +
       // A state name is not advice. `/api/tunnel` pairs a reason with a remedy,
       // so a tunnel that cannot publish says what to do about it right here.

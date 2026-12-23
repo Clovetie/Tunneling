@@ -56,7 +56,7 @@ What the supervisor does:
 
 **If no URL appears, the terminal now says why.** `GET /api/tunnel` pairs the state
 with `lastErrorCode` (`not_requested`, `no_binary`, `blocked_no_token`,
-`bad_named_token`) and a `remedy` string, and the Ops panel shows the same text. A
+`bad_named_token`, `rate_limited`) and a `remedy` string, and the Ops panel shows the same text. A
 tunnel is also refused outright when the bridge has no credential — publishing an
 unauthenticated endpoint is not a supported configuration — so the fix for
 `blocked_no_token` is to supply one (`--token`, `BRIDGE_TOKEN`, an existing
@@ -75,7 +75,8 @@ tunnel/LAN page is refused and asks for the token instead.
 | Auto-detect | `cloudflared`, then `ngrok` on `PATH` (install hints surface in the UI/API if absent) |
 | URL discovery | Scrapes `trycloudflare.com` / `ngrok` output into a private candidate. It is not returned in `publicUrl`, MCP endpoints, URL history, or log tails until its public health route verifies |
 | URL history | Only verified URLs are persisted in the capped `urlHistory` in `bridge_state/tunnel.json` (last 10 with first/last seen + adoption count); `/api/tunnel` and the Operations section expose verified history. Legacy history without a verification marker is ignored |
-| Auto-restart | Exponential backoff 1 → 2 → 4 … 30 s with ±25% decorrelation when the child exits |
+| Auto-restart | Exponential backoff 1 → 2 → 4 … 30 s with ±25% decorrelation when the child exits. Cloudflare HTTP `429` provisioning failures use a separate 30 → 60 → … 300 s cooldown so retries do not intensify the throttle |
+| Retry diagnostics | `rate_limited` identifies Cloudflare throttling; `nextRetryAt` and `retryInSeconds` expose the current automatic retry time while starting or reconnecting, including after stop/start or manual restart. The Ops panel renders the countdown. Final current-process output is retained after exit, but exited output can never publish a URL |
 | Health probes | A managed candidate must respond directly (redirects are rejected) with HTTP 200 JSON containing `ok: true` and the exact `TUNNEL_VERSION` before it is advertised or persisted. Failed candidates retry every 5 s; a later failed health/version check withdraws a verified URL and requires re-verification. After promotion, probes run every 20 s (`BRIDGE_TUNNEL_HEALTH_INTERVAL`, seconds, 2–600); repeated failures restart the child. `BRIDGE_TUNNEL_PROBE_ON_CONNECT=0` cannot bypass the mandatory readiness gate |
 | Latency window | Rolling last-50 probe latencies in `health.latency` (`samples`, `minMs`, `avgMs`, `p50Ms`, `p95Ms`, `maxMs`, nearest-rank); `health.probes` counts probes and `health.versionMatch` reports exact-version agreement |
 | Token hygiene | Named-tunnel tokens are scrubbed to `[redacted-token]`; unverified URLs and bare hostnames become `[unverified tunnel URL]` / `[unverified tunnel host]` before process output reaches the in-memory `logTail` |
@@ -83,6 +84,17 @@ tunnel/LAN page is refused and asks for the token instead.
 | LAN sharing | `lanUrls` for phones/tablets on the same Wi-Fi (no tunnel needed) |
 | Named tunnel | `--tunnel-token` runs `cloudflared tunnel run --token …` for a stable hostname |
 | Kill switch | Operations section buttons or `POST /api/tunnel {"action":"stop"}` |
+
+If Cloudflare returns `quick tunnel provisioning failed with status 429`, the local
+bridge and binary are working, but Cloudflare is throttling quick-tunnel creation.
+Leave the bridge running and wait for the reported automatic retry; repeatedly
+stopping or restarting it resets the local cooldown and can prolong the problem.
+The manager waits about 30 s before the first retry, then doubles the delay up to
+five minutes (with jitter). The cooldown is retained across stop/start and manual
+restart actions, so those controls cannot bypass the provider-side throttle. The
+Ops panel displays the live countdown. A protocol change cannot bypass this
+provisioning limit. For an ongoing integration, use the named-tunnel flow below for a stable
+hostname, or run another provider externally and report it with `--public-url`.
 
 **Safety guard:** the bridge refuses to start a tunnel when no token is
 configured (state `blocked`, `lastError` explains how to create one), so an
@@ -551,7 +563,7 @@ Override with `--state-dir` or `BRIDGE_STATE_DIR`.
 ## 9. Tests
 
 ```bash
-python3 -B roblox-bridge/test_bridge_mcp.py          # 380 tests, ~368 s
+python3 -B roblox-bridge/test_bridge_mcp.py          # 382 tests, ~368 s
 bash roblox-bridge/tools/check_globals.sh roblox-bridge   # undefined Luau globals
 python3 -B tools/verify_licences.py                  # kit asset licence manifest
 python3 roblox-bridge/image_pipeline.py --check      # committed asset manifest

@@ -192,6 +192,7 @@ function loadDashboard() {
     localHttpMcpConfig: typeof localHttpMcpConfig === 'function' ? localHttpMcpConfig : null,
     tunnelHttpMcpConfig: typeof tunnelHttpMcpConfig === 'function' ? tunnelHttpMcpConfig : null,
     renderTunnelConfig: typeof renderTunnelConfig === 'function' ? renderTunnelConfig : null,
+    tunnelRetryLabel: typeof tunnelRetryLabel === 'function' ? tunnelRetryLabel : null,
     isTypingTarget: typeof isTypingTarget === 'function' ? isTypingTarget : null,
     onDashboardKeydown: typeof onDashboardKeydown === 'function' ? onDashboardKeydown : null,
     onTablistKeydown: typeof onTablistKeydown === 'function' ? onTablistKeydown : null,
@@ -758,6 +759,18 @@ check('U2: the tunnel card refuses to fall back to this page origin', () => {
     cfg.mcpServers['roblox-studio-tunnel'].url);
   assert(el('cfg-tunnel-state').className.indexOf('on') > 0, el('cfg-tunnel-state').className);
   return 'refuses with no tunnel, emits the live URL when there is one';
+});
+
+check('Cloudflare 429 recovery exposes a live retry countdown', () => {
+  assert(ctx.tunnelRetryLabel({ lastErrorCode: 'rate_limited', retryInSeconds: 28 })
+    === ' · next attempt in ~28s', 'the rate-limit countdown is missing');
+  assert(ctx.tunnelRetryLabel({ lastErrorCode: 'rate_limited', retryInSeconds: -4 })
+    === ' · next attempt in ~0s', 'the countdown must clamp elapsed retries to zero');
+  assert(ctx.tunnelRetryLabel({ state: 'starting', retryInSeconds: 28 }) === '',
+    'an ordinary startup must not look rate-limited');
+  assert(ctx.tunnelRetryLabel({ lastErrorCode: 'rate_limited', retryInSeconds: 'invalid' }) === '',
+    'malformed retry data must not render NaN');
+  return 'countdown rendered, clamped, and scoped to rate_limited';
 });
 
 check('U3: shortcuts never fire while typing or with a modifier held', () => {
