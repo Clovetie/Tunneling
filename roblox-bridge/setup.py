@@ -390,6 +390,14 @@ def tunnel_pending_message(info: dict) -> str:
     """Explain why a managed URL is still hidden without printing the candidate."""
     status = info if isinstance(info, dict) else {}
     state = str(status.get("state") or "starting")
+    if status.get("lastErrorCode") == "rate_limited":
+        retry = status.get("retryInSeconds")
+        cooldown = f" Next attempt in about {int(retry)} s." if isinstance(retry, (int, float)) else ""
+        return (
+            f"Tunnel: {state} — Cloudflare rate-limited quick-tunnel provisioning "
+            f"(HTTP 429). Retrying automatically with escalating cooldowns; avoid "
+            f"repeated restarts.{cooldown}"
+        )
     if status.get("urlVerificationPending"):
         health = status.get("health") if isinstance(status.get("health"), dict) else {}
         version = str(status.get("version") or "current")
@@ -534,6 +542,7 @@ def main():
             announced = None
             unavailable_reported = False
             pending_reported = False
+            rate_limit_reported = False
             url = f"http://127.0.0.1:{args.port}/api/tunnel"
             # A poll that can only ever `continue` is another silent failure: a
             # bridge that refuses this token (or never finished booting) would look
@@ -587,10 +596,17 @@ def main():
                     if info.get("remedy"):
                         say(f"  Fix: {info['remedy']}", YELLOW)
                     say("  The bridge keeps running locally on 127.0.0.1.", DIM)
+                if info.get("lastErrorCode") == "rate_limited" and not rate_limit_reported:
+                    rate_limit_reported = True
+                    say("\n  " + tunnel_pending_message(info), YELLOW)
+                    if info.get("remedy"):
+                        say(f"  Fix: {info['remedy']}", YELLOW)
+                    say("  The bridge keeps running locally on 127.0.0.1; no restart is needed.", DIM)
                 # A supervisor that is neither online nor failed is still worth
                 # reporting: silence here is what made "the cloudflare link does
                 # not show up anymore" impossible to diagnose from the terminal.
-                if not public and state not in ("error", "blocked", "unavailable") and not pending_reported:
+                if (not public and state not in ("error", "blocked", "unavailable")
+                        and info.get("lastErrorCode") != "rate_limited" and not pending_reported):
                     pending_reported = True
                     say("\n  " + tunnel_pending_message(info), YELLOW)
                     say(f"    binary:  {info.get('binary') or 'not found on PATH'}", DIM)
