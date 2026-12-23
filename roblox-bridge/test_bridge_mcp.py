@@ -3324,6 +3324,43 @@ class TestV5OpsPlatform(unittest.TestCase):
             tunnel.stop()
         self.assertIsNone(tunnel.status()["nextRetryAt"])
 
+    def test_cloudflare_startup_stall_restarts_and_falls_back_to_http2(self):
+        from tunnel_manager import TunnelManager
+
+        fake = Path(self.tmp) / "fake-stalled-cloudflared"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import time\n"
+            "print('INF Requesting new quick Tunnel on trycloudflare.com...', flush=True)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        with mock.patch.dict(os.environ, {
+            "BRIDGE_TUNNEL_STARTUP_TIMEOUT": "0.3",
+            "BRIDGE_TUNNEL_STARTUP_URL_TIMEOUT": "1.0",
+        }):
+            tunnel = TunnelManager(port=self.port, binary=str(fake), flavor="cloudflared",
+                                   protocol="auto", state_dir=self.tmp, probe_on_connect=False)
+            try:
+                tunnel.start()
+                deadline = time.time() + 5
+                saw_stall = False
+                while time.time() < deadline:
+                    status = tunnel.status()
+                    if status.get("lastErrorCode") == "startup_stalled":
+                        saw_stall = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(saw_stall, tunnel.status())
+                self.assertIn("did not produce a usable URL", tunnel.status()["lastError"])
+                self.assertEqual(tunnel._fallback_protocol, "http2")
+                self.assertIn("--protocol", tunnel._command())
+                self.assertIn("http2", tunnel._command())
+                self.assertTrue(any("startup stalled" in line for line in tunnel.status()["logTail"]))
+            finally:
+                tunnel.stop()
+
     def test_cloudflare_429_backoff_escalates_and_caps(self):
         from tunnel_manager import RATE_LIMIT_MAX_BACKOFF, TunnelManager
 

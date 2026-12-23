@@ -167,11 +167,26 @@ LATENCY_WINDOW = 50
 URL_HISTORY_LIMIT = 10
 RATE_LIMIT_INITIAL_BACKOFF = 30.0
 RATE_LIMIT_MAX_BACKOFF = 300.0
+STARTUP_TIMEOUT_ENV = "BRIDGE_TUNNEL_STARTUP_TIMEOUT"
+STARTUP_URL_TIMEOUT_ENV = "BRIDGE_TUNNEL_STARTUP_URL_TIMEOUT"
+DEFAULT_STARTUP_TIMEOUT = 90.0
+DEFAULT_STARTUP_URL_TIMEOUT = 180.0
 RATE_LIMIT_MESSAGE = (
     "Cloudflare rate-limited quick-tunnel provisioning (HTTP 429). "
     "The supervisor will retry automatically with escalating cooldowns; "
     "avoid repeated restarts. For a stable endpoint, configure a named tunnel."
 )
+
+
+def _env_float(name: str, default: float, low: float, high: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return min(high, max(low, value))
 
 
 def _env_health_interval(default: float = 20.0) -> float:
@@ -217,6 +232,8 @@ class TunnelManager:
         self.named_public_url = normalize_public_hostname(self.name) if self.named_token else None
         self.user_public_url = (public_url or os.environ.get("BRIDGE_PUBLIC_URL") or "").strip().rstrip("/") or None
         self.health_interval = float(health_interval) if health_interval is not None else _env_health_interval()
+        self.startup_timeout = _env_float(STARTUP_TIMEOUT_ENV, DEFAULT_STARTUP_TIMEOUT, 0.1, 600.0)
+        self.startup_url_timeout = _env_float(STARTUP_URL_TIMEOUT_ENV, DEFAULT_STARTUP_URL_TIMEOUT, 1.0, 900.0)
         self.health_failures_before_restart = int(health_failures_before_restart)
         self.max_backoff = float(max_backoff)
         self.probe_on_connect = (
@@ -553,9 +570,11 @@ class TunnelManager:
                     break
                 backoff = min(self.max_backoff, backoff * 2)
                 continue
+            proc_started = _now()
             with self.lock:
                 self._proc = proc
                 self.proc_pid = proc.pid
+                self.last_output_at = proc_started
                 self._rate_limited = False
                 self.last_error = None
                 self.last_error_code = None
@@ -563,10 +582,58 @@ class TunnelManager:
                 self._cooldown_until = None
             reader = threading.Thread(target=self._read_output, args=(proc,), daemon=True)
             reader.start()
+            stalled = False
             while not self.stop_event.is_set() and proc.poll() is None:
                 if self.stop_event.wait(timeout=1.0):
                     break
                 self._maybe_probe()
+                now = _now()
+                with self.lock:
+                    waiting = self.state in ("starting", "reconnecting")
+                    no_endpoint = not self.public_url and not self.candidate_url
+                    last_output = self.last_output_at or proc_started
+                if waiting and no_endpoint:
+                    # cloudflared can sit silently on "Requesting new quick
+                    # Tunnel..." when the edge/provisioning request never
+                    # answers. Waiting forever is worse than one clean retry:
+                    # kill the stalled child, fall back from QUIC to HTTP/2 when
+                    # the operator asked for auto, and let the normal supervisor
+                    # backoff reconnect.
+                    if now - last_output >= self.startup_timeout:
+                        stalled = True
+                        break
+                    if now - proc_started >= self.startup_url_timeout:
+                        stalled = True
+                        break
+            if stalled:
+                with self.lock:
+                    self.last_error_code = "startup_stalled"
+                    self.last_error = (
+                        "Cloudflare quick-tunnel provisioning did not produce a "
+                        "usable URL in time. The supervisor is restarting it; "
+                        "for a stable endpoint, use a named tunnel."
+                    )
+                    self._append_log_unlocked(
+                        "[supervisor] tunnel startup stalled; restarting the child"
+                    )
+                    if (
+                        self.flavor == "cloudflared"
+                        and self.requested_protocol == "auto"
+                        and self._fallback_protocol is None
+                    ):
+                        self._fallback_protocol = "http2"
+                        self._append_log_unlocked(
+                            "[supervisor] startup stalled; falling back to --protocol http2"
+                        )
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                except OSError:
+                    pass
             # Let the current child's final output reach logTail before clearing
             # its identity. Exited output is diagnostic only: `_set_candidate`
             # still rejects it and therefore cannot publish a dead URL.
