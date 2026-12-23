@@ -398,6 +398,12 @@ def tunnel_pending_message(info: dict) -> str:
             f"(HTTP 429). Retrying automatically with escalating cooldowns; avoid "
             f"repeated restarts.{cooldown}"
         )
+    if status.get("lastErrorCode") == "startup_stalled":
+        return (
+            f"Tunnel: {state} — cloudflared did not answer its quick-tunnel "
+            "provisioning request in time. The supervisor is restarting it and "
+            "falling back to HTTP/2. For a stable endpoint, use a named tunnel."
+        )
     if status.get("urlVerificationPending"):
         health = status.get("health") if isinstance(status.get("health"), dict) else {}
         version = str(status.get("version") or "current")

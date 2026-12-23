@@ -88,6 +88,13 @@ TUNNEL_REMEDIES = {
         "`--tunnel-token` and `--tunnel-name`, or run another tunnel externally and "
         "pass its URL with `--public-url`."
     ),
+    "startup_stalled": (
+        "cloudflared did not answer its quick-tunnel provisioning request. The "
+        "supervisor restarts it and falls back from QUIC to HTTP/2. If it stalls "
+        "again, test `cloudflared tunnel --url http://127.0.0.1:<port> "
+        "--protocol http2` directly, allow outbound UDP 7844/TCP 443, or use a "
+        "named tunnel with `--tunnel-token` and `--tunnel-name`."
+    ),
     "blocked_no_token": (
         "The bridge will not publish an unauthenticated endpoint. Start it with a "
         "credential: `python setup.py --tunnel` (writes bridge.token), or "

@@ -87,6 +87,22 @@ tunnel/LAN page is refused and asks for the token instead.
 | Named tunnel | `--tunnel-token` runs `cloudflared tunnel run --token …` for a stable hostname |
 | Kill switch | Operations section buttons or `POST /api/tunnel {"action":"stop"}` |
 
+If `cloudflared` sits silently on `Requesting new quick Tunnel on
+trycloudflare.com...`, the edge/provisioning request may never answer. The
+supervisor treats that as a stall: after `BRIDGE_TUNNEL_STARTUP_TIMEOUT` seconds
+without new child output (default 90) or `BRIDGE_TUNNEL_STARTUP_URL_TIMEOUT`
+seconds without a usable URL (default 180), it terminates the child, retries with
+normal backoff, and falls back from QUIC to `--protocol http2` when the requested
+protocol was `auto`. `/api/tunnel` reports `lastErrorCode: startup_stalled`.
+Test the transport directly with:
+
+```bash
+cloudflared tunnel --url http://127.0.0.1:8077 --protocol http2 --no-autoupdate
+```
+
+If HTTP/2 works but auto does not, outbound UDP 7844 is likely blocked. For an
+ongoing integration, use the named-tunnel flow below for a stable hostname.
+
 If Cloudflare returns `quick tunnel provisioning failed with status 429`, the local
 bridge and binary are working, but Cloudflare is throttling quick-tunnel creation.
 Leave the bridge running and wait for the reported automatic retry; repeatedly
@@ -565,7 +581,7 @@ Override with `--state-dir` or `BRIDGE_STATE_DIR`.
 ## 9. Tests
 
 ```bash
-python3 -B roblox-bridge/test_bridge_mcp.py          # 382 tests, ~368 s
+python3 -B roblox-bridge/test_bridge_mcp.py          # 383 tests, ~368 s
 bash roblox-bridge/tools/check_globals.sh roblox-bridge   # undefined Luau globals
 python3 -B tools/verify_licences.py                  # kit asset licence manifest
 python3 roblox-bridge/image_pipeline.py --check      # committed asset manifest
