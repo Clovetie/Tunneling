@@ -25,6 +25,7 @@ Supports:
 """
 
 import base64
+import contextlib
 import difflib
 import hashlib
 import ipaddress
@@ -4236,6 +4237,20 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     # invocation installs a container of ModuleScripts into the place - so listing it would
     # hand a read-only token a write.
 ))
+#: Tools advertised first when `--defer-tools` is on (Chrrxs pattern): the
+#: built-in-equivalent core plus discovery and ops. Everything else stays
+#: callable by name but is only listed after `search_tools` reveals it, which
+#: keeps `tools/list` small for clients with tight context windows. Deferral
+#: is a listing choice, never an authorization boundary.
+DEFERRED_CORE_TOOLS = frozenset((
+    "get_studio_state", "diagnose_connection", "list_studios", "ping_studio",
+    "survey_place", "inspect_instance", "search_game_tree", "get_properties",
+    "script_read", "write_script", "multi_edit", "execute_luau",
+    "start_stop_play", "get_console_output", "capture_viewport", "luau_check",
+    "set_properties", "search_tools", "search_skills", "bridge_ops",
+    "studio_fleet", "agent_bus", "operator_chat", "undo_redo",
+))
+
 
 
 # ---------------------------------------------------------------------------
@@ -4776,6 +4791,78 @@ def validate_action_arguments(name: str, args: dict) -> str:
 # ---------------------------------------------------------------------------
 # Tool Execution Engine
 # ---------------------------------------------------------------------------
+
+#: Property names the bridge suggests when a set fails (EL4CTEO pattern).
+#: Deliberately a suggestion vocabulary, not a whitelist: obscure but valid
+#: properties on a given class are never rejected here.
+KNOWN_PROPERTY_NAMES = (
+    "Active", "Anchored", "AnchorPoint", "AnimationId", "Archivable",
+    "AssemblyAngularVelocity", "AssemblyLinearVelocity", "AutoLocalize",
+    "BackgroundColor3", "BackgroundTransparency", "BorderColor3",
+    "BorderSizePixel", "BrickColor", "Brightness", "CanCollide", "CanQuery",
+    "CanTouch", "CFrame", "ClipsDescendants", "ClockTime", "Color", "Color3",
+    "CollisionGroup", "CustomPhysicalProperties", "Disabled", "DoubleSided",
+    "EmitterSize", "Enabled", "Face", "Font", "FontFace", "LayoutOrder",
+    "LineHeight", "Locked", "Looped", "Massless", "Material", "MaterialVariant",
+    "MaxZoomDistance", "MeshId", "Name", "Orientation", "Parent", "PivotOffset",
+    "Playing", "PlaybackSpeed", "Position", "Range", "Reflectance", "RichText",
+    "RollOffMaxDistance", "RollOffMinDistance", "RollOffMode", "Rotation",
+    "ScaleType", "Shadows", "Shape", "Size", "SliceCenter", "SliceScale",
+    "SoundId", "Source", "Text", "TextColor3", "TextScaled", "TextSize",
+    "TextStrokeColor3", "TextStrokeTransparency", "Texture", "TextureID",
+    "TextureLength", "TextureOffset", "TimePosition", "Transparency", "Value",
+    "Velocity", "VertexColor", "Visible", "Volume", "ZIndex",
+)
+
+
+def _with_property_suggestions(result):
+    """Annotate set-property failures with likely corrections.
+
+    Walks the plugin result for `failed` / `propertyFailures` maps and adds a
+    top-level `propertySuggestions` entry ({badName: [bestNames]}) plus a
+    warning, so "Anchorred" comes back as a fix instead of a bare error.
+    """
+    if not isinstance(result, dict):
+        return result
+    failed_names = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key in ("failed", "propertyFailures"):
+                failures = node.get(key)
+                if isinstance(failures, dict):
+                    for name in failures:
+                        if isinstance(name, str) and name not in failed_names:
+                            failed_names.append(name)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(result)
+    lower_map = {name.lower(): name for name in KNOWN_PROPERTY_NAMES}
+    suggestions = {}
+    for name in failed_names:
+        found = []
+        cased = lower_map.get(name.lower())
+        if cased and cased != name:
+            found.append(cased)
+        for candidate in difflib.get_close_matches(name, KNOWN_PROPERTY_NAMES, n=3, cutoff=0.78):
+            if candidate not in found:
+                found.append(candidate)
+        if found:
+            suggestions[name] = found[:3]
+    if not suggestions:
+        return result
+    result = dict(result)
+    result["propertySuggestions"] = suggestions
+    hint = ("Did you mean "
+            + ", ".join(f"{bad} -> {good[0]}" for bad, good in suggestions.items()) + "?")
+    warnings = result.get("warnings")
+    result["warnings"] = [*warnings, hint] if isinstance(warnings, list) else [hint]
+    return result
+
 
 def _unwrap_job(job: dict) -> dict:
     status = job.get("status")
@@ -5931,22 +6018,22 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         }, wait=60.0, dm=dm if dm != "auto" else "edit", peer_id=peer_id))
 
     if name == "set_properties":
-        return _unwrap_job(client.submit_job("set_properties", {
+        return _with_property_suggestions(_unwrap_job(client.submit_job("set_properties", {
             "path": args["path"],
             "properties": args["properties"],
-        }, wait=30.0, dm=dm, peer_id=peer_id))
+        }, wait=30.0, dm=dm, peer_id=peer_id)))
 
     if name == "mass_set_properties":
-        return _unwrap_job(client.submit_job("mass_set_properties", {
+        return _with_property_suggestions(_unwrap_job(client.submit_job("mass_set_properties", {
             "paths": args["paths"],
             "properties": args.get("properties"),
             "relative": args.get("relative"),
-        }, wait=45.0, dm=dm, peer_id=peer_id))
+        }, wait=45.0, dm=dm, peer_id=peer_id)))
 
     if name == "clone_instance":
-        return _unwrap_job(client.submit_job("clone_instance", {
+        return _with_property_suggestions(_unwrap_job(client.submit_job("clone_instance", {
             k: args[k] for k in ("path", "parent", "newName", "count", "offset", "properties") if k in args
-        }, wait=45.0, dm=dm, peer_id=peer_id))
+        }, wait=45.0, dm=dm, peer_id=peer_id)))
 
     if name == "reparent_or_rename":
         return _unwrap_job(client.submit_job("reparent_instance", {
@@ -14097,7 +14184,8 @@ class MCPDispatcher:
     """
 
     def __init__(self, client: BridgeClient, gate=None, auto_task_ms: float = None,
-                 legacy_wait_seconds: float = None, compact=None, notifier=None):
+                 legacy_wait_seconds: float = None, compact=None, notifier=None,
+                 defer_tools=None):
         self.client = client
         # Task-augmented tool calls (the 2026-07-28 tasks extension, and the
         # 2025-11-25 in-core experiment) map onto a background execution of the
@@ -14121,6 +14209,13 @@ class MCPDispatcher:
         if compact is None:
             compact = os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
         self.compact = bool(compact)
+        # --defer-tools (Chrrxs pattern): advertise only the core tool set
+        # until `search_tools` reveals specialized tools for this process.
+        if defer_tools is None:
+            defer_tools = os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on")
+        self.defer_tools = bool(defer_tools)
+        self._deferred_revealed = set()
+        self._defer_lock = threading.Lock()
         self.notifier = notifier
         self.subscriptions = {}
         self._sub_lock = threading.Lock()
@@ -14129,17 +14224,47 @@ class MCPDispatcher:
     # -- visibility ----------------------------------------------------------
 
     def visible_tools(self) -> list:
-        if not self.client.read_only:
-            return TOOL_SPECS
-        # In Inspector mode advertise read-only tools and mixed tools with safe
-        # actions, preserving their original (conservative) annotations.
-        allowed = []
-        for t in TOOL_SPECS:
-            if t["annotations"].get("readOnlyHint") or t["name"] in INSPECTOR_MIXED_TOOLS:
-                copy_t = dict(t)
-                copy_t["annotations"] = dict(t["annotations"])
-                allowed.append(copy_t)
-        return allowed
+        if self.client.read_only:
+            # In Inspector mode advertise read-only tools and mixed tools with safe
+            # actions, preserving their original (conservative) annotations.
+            tools = []
+            for t in TOOL_SPECS:
+                if t["annotations"].get("readOnlyHint") or t["name"] in INSPECTOR_MIXED_TOOLS:
+                    copy_t = dict(t)
+                    copy_t["annotations"] = dict(t["annotations"])
+                    tools.append(copy_t)
+        else:
+            tools = list(TOOL_SPECS)
+        if self.defer_tools:
+            with self._defer_lock:
+                revealed = set(self._deferred_revealed)
+            keep = DEFERRED_CORE_TOOLS | revealed
+            tools = [t for t in tools if t["name"] in keep]
+        return tools
+
+    def _reveal_deferred_tools(self, tname, data):
+        """After a `search_tools` call, list the tools it found.
+
+        Newly revealed names join this dispatcher's advertised set and a
+        `notifications/tools/list_changed` goes out (direct sink plus any
+        subscription that opted in), so a client re-reads `tools/list` and
+        gains the full schemas. Reveal is per-process and never persisted.
+        """
+        if not getattr(self, "defer_tools", False) or tname != "search_tools" or not isinstance(data, dict):
+            return
+        names = [row["name"] for row in data.get("results") or []
+                 if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"] in TOOL_MAP]
+        with self._defer_lock:
+            fresh = [n for n in names
+                     if n not in DEFERRED_CORE_TOOLS and n not in self._deferred_revealed]
+            self._deferred_revealed.update(names)
+        data["deferredReveal"] = {"revealed": fresh, "visibleToolCount": len(self.visible_tools())}
+        if fresh:
+            self._notify_subscribers("notifications/tools/list_changed", {})
+            if self.notifier:
+                with contextlib.suppress(Exception):  # a dead stream must not fail the call
+                    self.notifier({"jsonrpc": "2.0", "method": "notifications/tools/list_changed",
+                                   "params": {}})
 
     # -- entry points --------------------------------------------------------
 
@@ -14343,7 +14468,9 @@ class MCPDispatcher:
     def capabilities(self, modern: bool = False) -> dict:
         if not modern:
             return {
-                "tools": {"listChanged": False},
+                # The advertised set really does change when deferred tools
+                # get revealed by search_tools, so say so in both eras.
+                "tools": {"listChanged": bool(getattr(self, "defer_tools", False))},
                 "resources": {"subscribe": False, "listChanged": False},
                 "prompts": {"listChanged": False},
                 "completions": {},
@@ -14398,6 +14525,13 @@ class MCPDispatcher:
                 f"--require-confirm={self.gate.mode} is active: a gated call answers with "
                 "`resultType: \"input_required\"` and a signed `requestState`; re-issue the same call "
                 "with `inputResponses` (or have the operator approve it) to run it."
+            )
+        if getattr(self, "defer_tools", False):
+            lines.append(
+                "Deferred tool loading is active (--defer-tools): tools/list shows the core "
+                "tools plus any tools `search_tools` has revealed in this session; hidden tools "
+                "stay callable by name. Call `search_tools` to load a specialized tool, then "
+                "re-list to read its schema."
             )
         return " ".join(lines)
 
@@ -15399,6 +15533,7 @@ class MCPDispatcher:
             if isinstance(data, dict):
                 data.setdefault("ok", True)
                 data.setdefault("warnings", [])
+            self._reveal_deferred_tools(tname, data)
             img_b64 = data.pop("_mcp_image_png_b64", None) if isinstance(data, dict) else None
             live_chat_banner = None
             if isinstance(data, dict) and tname not in ("operator_chat", "agent_bus") and self.client is not None:

@@ -68,6 +68,7 @@ def build_runtime_client(
     confirm_wait_seconds: float = None,
     auto_task_ms: float = None,
     compact: bool = None,
+    defer_tools: bool = None,
 ):
     resolved_token = load_token_default(token)
 
@@ -115,6 +116,8 @@ def build_runtime_client(
             extra["auto_task_ms"] = auto_task_ms
         if compact is not None:
             extra["compact"] = compact
+        if defer_tools is not None:
+            extra["defer_tools"] = defer_tools
         httpd, state = create_http_server(
             host="127.0.0.1",
             port=port,
@@ -280,6 +283,9 @@ def main():
     ap.add_argument("--compact", action="store_true",
                     default=os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on"),
                     help="Compact tool-result text (shorter trees/source/results; structuredContent stays complete)")
+    ap.add_argument("--defer-tools", action="store_true",
+                    default=os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Advertise only core tools until search_tools reveals specialized ones (hidden tools stay callable by name)")
     ap.add_argument("--embed-ops", action="store_true",
                     help="Also forward --require-confirm & friends to an embedded server.py (for REST/dashboard use)")
     args = ap.parse_args()
@@ -298,6 +304,7 @@ def main():
         confirm_wait_seconds=args.confirm_wait if args.embed_ops else None,
         auto_task_ms=args.auto_task_ms if args.embed_ops else None,
         compact=args.compact,
+        defer_tools=args.defer_tools,
     )
     # The gate is per-connection: `requestState` is signed with the shared token
     # and pending approvals are answered on the connection that raised them.
@@ -315,12 +322,15 @@ def main():
         auto_task_ms=args.auto_task_ms,
         legacy_wait_seconds=args.confirm_wait,
         compact=args.compact,
+        defer_tools=args.defer_tools,
     )
     _log(f"confirmation gate: {dispatcher.gate.mode}"
          + (f" (ttl {int(args.confirm_ttl)}s, allowance {int(args.confirm_allowance)}s)"
             if dispatcher.gate.enabled else ""))
     if args.compact:
         _log("compact tool results: on (text rendering only; structuredContent is complete)")
+    if args.defer_tools:
+        _log("deferred tools: on (tools/list shows core tools plus search_tools reveals)")
     try:
         serve_stdio(dispatcher)
     finally:

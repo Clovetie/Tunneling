@@ -2042,6 +2042,7 @@ handlers["clone_instance"] = function(p)
 	end
 
 	local created = {}
+	local propertyFailures: { [string]: string } = {}
 	for i = 1, count do
 		local copy = source:Clone()
 		if not copy then
@@ -2065,11 +2066,18 @@ handlers["clone_instance"] = function(p)
 				end
 			end)
 		end
-		applyProps(copy, p.properties)
+		local _, failedProps = applyProps(copy, p.properties)
+		for propName, propErr in pairs(failedProps or {}) do
+			propertyFailures[propName] = propErr
+		end
 		copy.Parent = parent
 		table.insert(created, fullName(copy))
 	end
-	return { created = created, count = #created }
+	return {
+		created = created,
+		count = #created,
+		propertyFailures = next(propertyFailures) and propertyFailures or nil,
+	}
 end
 
 handlers["scatter_props"] = function(p)

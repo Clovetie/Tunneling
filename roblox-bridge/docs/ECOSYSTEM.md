@@ -48,12 +48,30 @@ Last checked: 2026-12-24.
   items are capped, JSON is emitted without indentation. `structuredContent`
   always carries the complete result, and image blocks are never touched.
   Compact output is a rendering choice, not a data change.
-- **Tool discovery without a Studio connection.** `search_tools` searches the
-  catalog offline, and Inspector filtering applies to it. This is the local
-  equivalent of deferred tool loading: clients with small context windows can
-  find the right tool first and read schemas on demand via `tools/list`
-  pagination. Protocol-level deferral (`notifications/tools/list_changed`
-  driven loading) is not implemented.
+- **Tool discovery without a Studio connection, plus deferred loading.**
+  `search_tools` searches the catalog offline (Inspector filtering applies),
+  and `--defer-tools` (`mcp_server.py`, `server.py`, or `BRIDGE_DEFER_TOOLS=1`;
+  Chrrxs pattern) makes it protocol-level: `tools/list` starts with the core
+  tool set, a `search_tools` call reveals the specialized tools it found for
+  that process, and a `notifications/tools/list_changed` tells clients to
+  re-list for full schemas. Hidden tools stay callable by name; deferral is a
+  listing choice, not authorization. Clients that ignore list-changed should
+  run without the flag.
+- **Property-name suggestions (partial).** `set_properties`,
+  `mass_set_properties`, and `clone_instance` failures now carry a
+  `propertySuggestions` map ("Anchorred" -> "Anchored") computed in Python
+  from a curated vocabulary. EL4CTEO validates against the engine per class;
+  this bridge cannot enumerate a live instance's properties, so suggestions
+  cover common misspellings and case errors only. The plugin's `clone_instance`
+  now also returns `propertyFailures` instead of discarding them.
+- **Tunnel doctor.** `GET /api/tunnel` and `GET /api/ops` carry a `doctor`
+  checklist (credential configured, tunnel binary present, named-token shape,
+  public `/api/health` verification, CORS allowlist, confirmation-gate
+  posture, public bind) with pass/warn/fail per item and a `publicReady`
+  summary. The Operations panel shows the worst finding, offers an explicit
+  Probe action, and lets the operator pick the Cloudflare edge protocol
+  (auto/http2/quic) for start/restart. Checks are secret-free by construction:
+  counts and booleans only.
 - **Editor-safe script writes.** Script sync goes through
   `ScriptEditorService` with CRLF normalization instead of raw `.Source`
   assignment, and `multi_edit` validates its edits before any write, which
@@ -86,10 +104,10 @@ Last checked: 2026-12-24.
 - **Per-game permission groups in the plugin UI.** Permission groups here are
   bridge-level (token scopes, confirmation modes, Inspector mode), not
   per-place grants typed into a Studio panel.
-- **Property-name suggestions.** EL4CTEO validates property names against the
-  engine and suggests corrections. Here, malformed instance operations are
-  rejected in Python preflight, but an unknown property name surfaces as a
-  plugin error rather than a suggestion.
+- **Engine-checked property names.** EL4CTEO validates property names against
+  the live instance class. This bridge only suggests corrections from a
+  curated vocabulary (see the partial adoption above); a name that is valid on
+  another class still fails in the plugin without a class-aware hint.
 
 ## Verification limits
 

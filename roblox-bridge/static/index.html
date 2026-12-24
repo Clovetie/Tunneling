@@ -682,6 +682,14 @@
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button class="primary sm" data-act="tunnelAction" data-args='["start"]'>Start Tunnel</button>
           <button class="sm" data-act="tunnelAction" data-args='["restart"]'>Restart</button>
+          <button class="sm" data-act="tunnelAction" data-args='["probe"]'>Probe</button>
+          <label class="sub">Protocol
+            <select id="ops-tunnel-protocol" aria-label="Tunnel edge protocol">
+              <option value="auto">Auto</option>
+              <option value="http2">HTTP/2</option>
+              <option value="quic">QUIC</option>
+            </select>
+          </label>
           <button class="sm danger" data-act="tunnelAction" data-args='["stop"]'>Stop</button>
           <button class="sm" data-act="copyTunnelUrl" aria-label="Copy the public tunnel URL">Copy URL</button>
           <button class="sm" data-act="copyMcpConfig" data-args='["stdio"]' aria-label="Copy the stdio MCP config for Claude Code or Cursor">Copy config: stdio</button>

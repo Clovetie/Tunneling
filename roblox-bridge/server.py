@@ -315,6 +315,7 @@ class BridgeState:
         token: str = "",
         read_only: bool = False,
         compact: bool = None,
+        defer_tools: bool = None,
         guard_place_id: int = None,
         state_dir: str = None,
         auto_tunnel: bool = False,
@@ -339,6 +340,9 @@ class BridgeState:
         if compact is None:
             compact = os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
         self.compact = bool(compact)
+        if defer_tools is None:
+            defer_tools = os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on")
+        self.defer_tools = bool(defer_tools)
         self.guard_place_id = int(guard_place_id) if guard_place_id else None
         self.started = _now()
         self.state_dir = Path(state_dir) if state_dir else (HERE / "bridge_state")
@@ -418,6 +422,7 @@ class BridgeState:
             auto_task_ms=auto_task_ms,
             legacy_wait_seconds=confirm_wait_seconds,
             compact=self.compact,
+            defer_tools=self.defer_tools,
         )
 
         # --- v5 ops platform -------------------------------------------------
@@ -2030,6 +2035,104 @@ class BridgeState:
             for key in [k for k, v in self._boot_tickets.items() if v["exp"] <= cutoff]:
                 self._boot_tickets.pop(key, None)
 
+    def _tunnel_doctor(self, report: dict) -> dict:
+        """Attach a plain-language exposure checklist to a tunnel report.
+
+        `TunnelManager.status()` says what the supervisor process is doing;
+        this adds what an operator actually needs before handing the public
+        URL to a remote agent: is a credential in force, is the binary and
+        named-token shape sane, did public `/api/health` verify this exact
+        bridge, and is a human gate between the tunnel and write tools.
+        Secret-free by construction: booleans and counts only, never a token.
+        """
+        checks = []
+
+        def check(cid, label, status, detail):
+            checks.append({"id": cid, "label": label, "status": status, "detail": detail})
+
+        health = report.get("health") or {}
+        public_url = report.get("publicUrl")
+        if self.token:
+            check("credential", "Bridge credential", "pass",
+                  "A bridge token is configured, so the tunnel can publish and /mcp stays authenticated.")
+        else:
+            check("credential", "Bridge credential", "fail",
+                  "No bridge token is configured. Run `python setup.py --tunnel` or start server.py with --token.")
+        if report.get("managed"):
+            if report.get("binaryAvailable"):
+                check("binary", "Tunnel binary", "pass",
+                      f"{report.get('flavor') or 'Tunnel'} binary found on PATH.")
+            elif report.get("requested"):
+                check("binary", "Tunnel binary", "fail",
+                      "No cloudflared or ngrok binary found on PATH.")
+            else:
+                check("binary", "Tunnel binary", "warn",
+                      "No tunnel requested yet. Start one from Operations or with --tunnel.")
+        else:
+            check("binary", "Tunnel binary", "info",
+                  "External tunnel URL configured with --public-url; the bridge reports it but does not supervise it.")
+        if report.get("named"):
+            if report.get("namedTokenValid"):
+                check("namedToken", "Named tunnel token", "pass",
+                      "Cloudflare named-tunnel token shape is valid.")
+            else:
+                check("namedToken", "Named tunnel token", "fail",
+                      "Cloudflare named-tunnel token is missing or malformed; copy the token value from Zero Trust.")
+        if public_url:
+            if health.get("ok"):
+                check("publicHealth", "Public health", "pass",
+                      "Public /api/health returns ok for this exact bridge version.")
+            elif health.get("ok") is False:
+                check("publicHealth", "Public health", "fail",
+                      "Public /api/health is failing: " + str(health.get("detail") or "unknown error"))
+            else:
+                check("publicHealth", "Public health", "warn",
+                      "Public URL is set but its health has not been verified yet.")
+        elif report.get("urlVerificationPending"):
+            check("publicHealth", "Public health", "warn",
+                  "A tunnel URL was detected but stays withheld until public /api/health verifies this exact bridge version.")
+        elif report.get("state") in ("online", "degraded") and report.get("named"):
+            check("publicHealth", "Public health", "warn",
+                  report.get("namedUrlHint") or "Named tunnel is connected; no public hostname is known to the bridge.")
+        elif report.get("state") in ("starting", "reconnecting"):
+            check("publicHealth", "Public health", "warn",
+                  "Tunnel is still starting; no verified public URL yet.")
+        else:
+            check("publicHealth", "Public health", "info", "No verified public URL yet.")
+        if "*" in self.allowed_origins:
+            check("cors", "CORS allowlist", "fail",
+                  "BRIDGE_ALLOWED_ORIGINS contains '*', so any web origin can drive the bridge. Remove it.")
+        else:
+            check("cors", "CORS allowlist", "pass",
+                  "CORS allowlist is explicit (bridge host, tunnel URL, or listed origins).")
+        gate_mode = str(getattr(self, "confirm_mode", "off") or "off")
+        if self.read_only:
+            check("posture", "Exposure posture", "info",
+                  "Read-Only Inspector mode is on, so the tunnel can only serve read tools.")
+        elif gate_mode == "off":
+            check("posture", "Exposure posture", "warn",
+                  "Confirmation gate is off: a tunnel token holder can call write tools without a human answer. "
+                  "Restart with --require-confirm=destructive before handing out a public URL.")
+        else:
+            check("posture", "Exposure posture", "pass",
+                  f"Confirmation gate mode is {gate_mode}, so gated tools need a human answer.")
+        bind_host = getattr(self, "bind_host", None)
+        if bind_host and _bind_is_public(bind_host):
+            check("bind", "Bind address", "warn",
+                  f"Also bound on {bind_host}: the bridge is reachable on the LAN as well as through the tunnel. "
+                  "Prefer 127.0.0.1 plus the tunnel.")
+        failing = [c for c in checks if c["status"] == "fail"]
+        warnings = [c for c in checks if c["status"] == "warn"]
+        worst = (failing or warnings or [None])[0]
+        report["doctor"] = {
+            "publicReady": bool(public_url and health.get("ok") and not failing),
+            "failing": len(failing),
+            "warnings": len(warnings),
+            "worstDetail": worst["detail"] if worst else None,
+            "checks": checks,
+        }
+        return report
+
     def tunnel_report(self) -> dict:
         """`/api/tunnel` with the *reason* when nothing is publishing.
 
@@ -2042,7 +2145,7 @@ class BridgeState:
         """
         report = self.tunnel.status()
         if report.get("publicUrl"):
-            return report          # publishing
+            return self._tunnel_doctor(report)          # publishing
         if report.get("state") in ("online", "degraded"):
             # A *named* tunnel connects to the edge without telling us its
             # hostname (the route lives in Cloudflare), so there is no URL to
@@ -2056,12 +2159,12 @@ class BridgeState:
                     report.get("namedUrlHint") or "Named tunnel is connected; no public URL is known.",
                 )
                 report.setdefault("remedy", _tunnel_remedy("named_no_url"))
-            return report
+            return self._tunnel_doctor(report)
         if report.get("state") in ("starting", "reconnecting"):
             code = report.get("lastErrorCode")
             if code:
                 report.setdefault("remedy", _tunnel_remedy(code))
-            return report          # genuinely on its way there, with any known remedy
+            return self._tunnel_doctor(report)          # genuinely on its way there, with any known remedy
         if not self.token:
             reason = "blocked_no_token"
         elif not self.tunnel.requested:
@@ -2077,7 +2180,7 @@ class BridgeState:
             else self.tunnel.start_block_message(reason)
         ))
         report.setdefault("remedy", _tunnel_remedy(reason))
-        return report
+        return self._tunnel_doctor(report)
 
     # -- tunnel control ------------------------------------------------------
 
@@ -2106,7 +2209,7 @@ class BridgeState:
             })
             self.telemetry.events.emit("tunnel.blocked", {"reason": "no_token"}, level="warn")
             self.telemetry.audit.append("tunnel.blocked", actor="system", detail={"reason": "no_token"}, outcome="denied")
-            return status
+            return self._tunnel_doctor(status)
         self.tunnel.handle(payload)
         # One report for every caller: the same function the GET route serves, so a
         # start that did nothing cannot look different from a status poll.
@@ -2394,7 +2497,7 @@ class BridgeState:
             "version": VERSION,
             "uptimeSeconds": round(_now() - self.started, 1),
             "health": health,
-            "tunnel": self.tunnel.status(),
+            "tunnel": self.tunnel_report(),
             "metrics": {
                 "counters": {f"{c['name']}{json.dumps(c['labels'], sort_keys=True) if c['labels'] else ''}": c["value"] for c in metrics["counters"][:80]},
                 "histograms": metrics["histograms"][:20],
@@ -4724,6 +4827,7 @@ def create_http_server(
     token: str = None,
     read_only: bool = False,
     compact: bool = None,
+    defer_tools: bool = None,
     guard_place_id: int = None,
     state_dir: str = None,
     auto_tunnel: bool = False,
@@ -4773,6 +4877,7 @@ def create_http_server(
         token=resolved_token,
         read_only=read_only,
         compact=compact,
+        defer_tools=defer_tools,
         guard_place_id=guard_place_id,
         state_dir=state_dir,
         auto_tunnel=False,  # started after the socket is bound, so the port is known
@@ -4931,6 +5036,9 @@ def main():
     ap.add_argument("--compact", action="store_true",
                     default=os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on"),
                     help="Compact tool-result text (shorter trees/source/results; structuredContent stays complete)")
+    ap.add_argument("--defer-tools", action="store_true",
+                    default=os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Advertise only the core tools until search_tools reveals specialized ones (hidden tools stay callable by name)")
     ap.add_argument("--state-dir", default=os.environ.get("BRIDGE_STATE_DIR"),
                     help="Directory for bus/token/audit/tunnel state (default: roblox-bridge/bridge_state)")
     ap.add_argument("--web", choices=["off", "read", "write"], default=None,
@@ -4983,6 +5091,7 @@ def main():
         confirm_wait_seconds=args.confirm_wait,
         auto_task_ms=args.auto_task_ms,
         compact=args.compact,
+        defer_tools=args.defer_tools,
         # v7.0.2 made authentication opt-in, but `not bool(args.auth)` alone meant
         # that a credential the caller *explicitly supplied* was thrown away:
         # `--token X` (and `setup.py --tunnel`, which always passes one) still
@@ -4999,6 +5108,7 @@ def main():
     )
     ro_str = " [READ-ONLY INSPECTOR]" if state.read_only else ""
     compact_str = " [COMPACT]" if getattr(state, "compact", False) else ""
+    defer_str = " [DEFER-TOOLS]" if getattr(state, "defer_tools", False) else ""
     bound_port = srv.server_address[1]
     if not state.token:
         # v6.1.0 (P0-S5): open mode is an explicit choice now, so it is recorded
@@ -5015,7 +5125,7 @@ def main():
         except Exception:  # noqa: BLE001 - telemetry must never stop startup
             pass
     print(
-        f"[bridge] v{VERSION}{ro_str}{compact_str} listening on {args.host}:{bound_port} "
+        f"[bridge] v{VERSION}{ro_str}{compact_str}{defer_str} listening on {args.host}:{bound_port} "
         f"(token {'set' if state.token else 'DISABLED (open admin)'}, "
         f"Control Center http://127.0.0.1:{bound_port}/, "
         f"MCP http://127.0.0.1:{bound_port}/mcp, ops http://127.0.0.1:{bound_port}/#ops)",

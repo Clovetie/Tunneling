@@ -3244,7 +3244,8 @@ async function refreshOps(){
       (t.lastError ? ' · ' + t.lastError : '') +
       // A state name is not advice. `/api/tunnel` pairs a reason with a remedy,
       // so a tunnel that cannot publish says what to do about it right here.
-      (t.remedy && !t.publicUrl ? ' · Fix: ' + t.remedy : '');
+      (t.remedy && !t.publicUrl ? ' · Fix: ' + t.remedy : '') +
+      (t.doctor && t.doctor.worstDetail ? ' · Tunnel doctor: ' + t.doctor.worstDetail : '');
     document.getElementById('ops-tunnel-lan').textContent = (t.lanUrls || []).length ? 'LAN: ' + t.lanUrls.join('  ·  ') : '';
     const histEl = document.getElementById('ops-tunnel-history');
     if(histEl){
@@ -3283,7 +3284,13 @@ async function refreshOps(){
 }
 async function tunnelAction(action){
   try {
-    const r = await fetch('/api/tunnel', {method:'POST', headers:authHeaders(), body:JSON.stringify({action})});
+    const body = {action};
+    if(action === 'start' || action === 'restart'){
+      const sel = document.getElementById('ops-tunnel-protocol');
+      const protocol = sel ? String(sel.value || '').toLowerCase() : '';
+      if(protocol === 'http2' || protocol === 'quic') body.protocol = protocol;
+    }
+    const r = await fetch('/api/tunnel', {method:'POST', headers:authHeaders(), body:JSON.stringify(body)});
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
     toast('Tunnel ' + action + ' → ' + (data.state || 'ok'));
