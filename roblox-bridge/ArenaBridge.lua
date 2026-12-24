@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	ArenaBridge v7.5.0 — Roblox Studio local MCP & bridge plugin
+	ArenaBridge v8.0.0 — Roblox Studio local MCP & bridge plugin
 	Connects your open Studio place (Edit, Server, and Client DataModels) to the
 	bridge & Model Context Protocol (MCP) server running on your machine.
 
@@ -46,7 +46,7 @@ local BRIDGE_URL = "http://127.0.0.1:8077"  -- the bridge on YOUR machine
 local BRIDGE_TOKEN = "arena-demo-7f3a"      -- must match the server's --token
 local POLL_INTERVAL = 0.5                   -- idle pause between long-polls
 local AUTO_CONNECT = true                   -- connect on load if bridge is up
-local PLUGIN_VERSION = "7.5.0"
+local PLUGIN_VERSION = "8.0.0"
 local CLIENT_RPC_NAME = "__ArenaBridgeClientRPC"
 ------------------------------------------------------------------------------
 
@@ -118,7 +118,7 @@ if DM_MODE == "edit" then
 	toolbar = plugin:CreateToolbar("Arena")
 	button = toolbar:CreateButton(
 		"ArenaBridge",
-		"Connect this place to your Arena / MCP agent (v7.5.0)",
+		"Connect this place to your Arena / MCP agent (v8.0.0)",
 		"",
 		"Arena MCP"
 	)
@@ -2523,39 +2523,69 @@ end
 handlers["save_place"] = function(p)
 	-- Probe-first save (built-in MCP parity): only call a save API when this
 	-- Studio build actually exposes one to plugins; never guess silently.
+	-- Status mirrors the built-in tool: Saved / NotNeeded / NeedsUserAction /
+	-- Busy / Failed. An optional note is passed to the save call first; builds
+	-- that reject the argument fall back to the plain call.
 	local probed: { string } = {}
-	local function attempt(label: string, fn: () -> any): (boolean, any)
-		local okCall, result = pcall(fn)
+	local note = ""
+	if type(p) == "table" and type(p.note) == "string" then
+		note = string.sub(p.note, 1, 200)
+	end
+	local function attempt(label: string, this: any, withNote: boolean): (boolean, any)
+		local okCall, result
+		if withNote then
+			okCall, result = pcall(function()
+				return this:SavePlace(note)
+			end)
+		else
+			okCall, result = pcall(function()
+				return this:SavePlace()
+			end)
+		end
 		table.insert(probed, label .. (okCall and ":ok" or ":error"))
 		return okCall, result
 	end
 	if DM_MODE ~= "edit" then
 		return {
 			ok = false,
+			status = "Failed",
 			reason = "edit_only",
 			dm = DM_MODE,
 			probed = probed,
 			detail = "save_place needs the Edit DataModel; run it against the edit peer.",
 		}
 	end
-	if type((game :: any).SavePlace) == "function" then
-		local okCall = attempt("DataModel.SavePlace", function()
-			return (game :: any):SavePlace()
-		end)
-		if okCall then
-			return { ok = true, saved = true, via = "DataModel.SavePlace", probed = probed }
+	local targets = {
+		{ label = "DataModel.SavePlace", this = game },
+		{ label = "Plugin.SavePlace", this = plugin },
+	}
+	for _, target in targets do
+		if type((target.this :: any).SavePlace) == "function" then
+			local okCall, result
+			if note ~= "" then
+				okCall, result = attempt(target.label .. "(note)", target.this, true)
+				if not okCall then
+					okCall, result = attempt(target.label, target.this, false)
+				end
+			else
+				okCall, result = attempt(target.label, target.this, false)
 			end
-	end
-	if type((plugin :: any).SavePlace) == "function" then
-		local okCall = attempt("Plugin.SavePlace", function()
-			return (plugin :: any):SavePlace()
-		end)
-		if okCall then
-			return { ok = true, saved = true, via = "Plugin.SavePlace", probed = probed }
+			if okCall then
+				local saved = result ~= false
+				return {
+					ok = true,
+					status = saved and "Saved" or "NotNeeded",
+					saved = saved,
+					via = target.label,
+					note = note ~= "" and note or nil,
+					probed = probed,
+				}
 			end
+		end
 	end
 	return {
 		ok = false,
+		status = "NeedsUserAction",
 		reason = "save_place_unsupported",
 		dm = DM_MODE,
 		probed = probed,

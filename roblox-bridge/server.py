@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlparse, urlsplit
+import urllib.request
 import uuid
 
 from confirm_gate import (  # noqa: E402
@@ -435,6 +436,13 @@ class BridgeState:
         # --- v5 ops platform -------------------------------------------------
         self.telemetry = Telemetry(self.state_dir)
         self.bus = AgentBus(self.state_dir / "bus.json")
+        # v8.0.0: outbound webhooks (task/tunnel events -> operator systems).
+        self._webhooks = self._load_webhooks()
+        self._webhook_lock = threading.Lock()
+        self._webhook_queue = []
+        self._webhook_thread = threading.Thread(
+            target=self._webhook_worker, daemon=True, name="arena-webhooks")
+        self._webhook_thread.start()
         self.tokens = TokenStore(self.state_dir / "tokens.json", primary_token=self.token)
         # v6.1.0 (P0-S2): one-shot, short-lived tickets so `EventSource` (which
         # cannot set an Authorization header) can stream without the owner token
@@ -1770,6 +1778,138 @@ class BridgeState:
 
     # -- agent-chat event bridge ---------------------------------------------
 
+    WEBHOOK_EVENTS = ("task_created", "task_claimed", "task_completed",
+                      "tunnel_online", "webhook_test")
+
+    # -- outbound webhooks (v8.0.0) -------------------------------------------
+    # Operator systems (chat ops, CI, dashboards) subscribe to bridge events.
+    # Deliveries run on one daemon thread with short retries; secrets are
+    # stored only in the state file and never returned by the list route.
+    def _webhooks_file(self):
+        return self.state_dir / "webhooks.json"
+
+    def _load_webhooks(self):
+        try:
+            data = json.loads(self._webhooks_file().read_text(encoding="utf-8"))
+            return [h for h in data if isinstance(h, dict)] if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_webhooks(self):
+        path = self._webhooks_file()
+        tmp = path.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(self._webhooks, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    def webhooks_list(self) -> list:
+        with self._webhook_lock:
+            return [{"id": h.get("id"), "url": h.get("url"),
+                     "events": list(h.get("events") or []),
+                     "enabled": bool(h.get("enabled", True)),
+                     "createdAt": h.get("createdAt"),
+                     "secretSet": bool(h.get("secret"))} for h in self._webhooks]
+
+    def webhook_add(self, url, events, secret="") -> dict:
+        import uuid as _uuid
+        from urllib.parse import urlparse as _urlparse
+        url = str(url or "").strip()
+        parsed = _urlparse(url)
+        loopback = (parsed.hostname or "") in ("127.0.0.1", "localhost", "::1")
+        if parsed.scheme == "http":
+            if not loopback:
+                raise ValueError("Webhook URLs must use https (http is allowed only for loopback)")
+        elif parsed.scheme != "https":
+            raise ValueError("Webhook URL must start with https://")
+        clean = [e for e in (events or []) if e in self.WEBHOOK_EVENTS]
+        if not clean:
+            raise ValueError(f"events must include at least one of: {', '.join(self.WEBHOOK_EVENTS)}")
+        hook = {"id": _uuid.uuid4().hex[:12], "url": url, "events": clean,
+                "secret": str(secret or ""), "enabled": True, "createdAt": time.time()}
+        with self._webhook_lock:
+            self._webhooks.append(hook)
+            self._save_webhooks()
+        return {"id": hook["id"], "url": url, "events": clean,
+                "secretSet": bool(hook["secret"])}
+
+    def webhook_remove(self, webhook_id) -> bool:
+        with self._webhook_lock:
+            before = len(self._webhooks)
+            self._webhooks = [h for h in self._webhooks if h.get("id") != webhook_id]
+            if len(self._webhooks) == before:
+                return False
+            self._save_webhooks()
+            return True
+
+    def fire_webhook(self, event, payload) -> int:
+        with self._webhook_lock:
+            targets = [dict(h) for h in self._webhooks
+                       if h.get("enabled", True) and event in (h.get("events") or [])]
+            for hook in targets:
+                self._webhook_queue.append({"hook": hook, "event": event, "payload": payload})
+        return len(targets)
+
+    def fire_webhook_test(self, webhook_id="") -> int:
+        with self._webhook_lock:
+            targets = [dict(h) for h in self._webhooks
+                       if not webhook_id or h.get("id") == webhook_id]
+            for hook in targets:
+                self._webhook_queue.append({"hook": hook, "event": "webhook_test",
+                                            "payload": {"webhookId": hook.get("id")}})
+        return len(targets)
+
+    def maybe_fire_bus_webhook(self, body, result) -> int:
+        if not isinstance(body, dict) or not isinstance(result, dict):
+            return 0
+        mapping = {"task_create": "task_created", "task_claim": "task_claimed",
+                   "task_complete": "task_completed"}
+        event = mapping.get(str(body.get("action") or "").strip().lower())
+        if not event:
+            return 0
+        request = {k: body.get(k) for k in ("taskId", "id", "title", "agentId")
+                   if body.get(k) is not None}
+        return self.fire_webhook(event, {"request": request, "result": result})
+
+    def _webhook_worker(self):
+        while True:
+            with self._webhook_lock:
+                entry = self._webhook_queue.pop(0) if self._webhook_queue else None
+            if entry is None:
+                time.sleep(0.25)
+                continue
+            try:
+                self._deliver_webhook(entry)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                continue  # a malformed hook or payload must not kill the worker
+
+    def _deliver_webhook(self, entry) -> bool:
+        import hmac as _hmac
+        hook, event = entry["hook"], entry["event"]
+        body = json.dumps({"event": event, "ts": time.time(),
+                           "bridgeVersion": VERSION,
+                           "data": entry["payload"]}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "X-Arena-Event": event}
+        if hook.get("secret"):
+            headers["X-Arena-Signature"] = "sha256=" + _hmac.new(
+                str(hook["secret"]).encode("utf-8"), body, hashlib.sha256).hexdigest()
+        for delay in (0, 2, 8):
+            if delay:
+                time.sleep(delay)
+            try:
+                req = urllib.request.Request(hook["url"], data=body, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=10):
+                    pass
+            except (OSError, ValueError):
+                continue
+            self.telemetry.metrics.inc("bridge_webhook_deliveries_total", 1,
+                                        {"event": event, "result": "ok"})
+            return True
+        self.telemetry.metrics.inc("bridge_webhook_deliveries_total", 1,
+                                    {"event": event, "result": "failed"})
+        return False
+
     def emit_agent_chat_event(self, payload: dict, result):
         """Forward persisted bus chat changes to the SSE/telemetry event stream.
 
@@ -1954,6 +2094,7 @@ class BridgeState:
         if op == "bus":
             result = self.bus.handle(body)
             self.emit_agent_chat_event(body, result)
+            self.maybe_fire_bus_webhook(body, result)
             return result
         if op == "workflow":
             return self.workflow_action(body)
@@ -2234,7 +2375,12 @@ class BridgeState:
         self.tunnel.handle(payload)
         # One report for every caller: the same function the GET route serves, so a
         # start that did nothing cannot look different from a status poll.
-        return self.tunnel_report()
+        report = self.tunnel_report()
+        if action in ("start", "restart") and report.get("publicUrl"):
+            self.fire_webhook("tunnel_online", {
+                "publicUrl": report["publicUrl"], "state": report.get("state"),
+                "flavor": report.get("flavor")})
+        return report
 
     # -- ops reporting -------------------------------------------------------
 
@@ -2520,6 +2666,7 @@ class BridgeState:
             "uptimeSeconds": round(_now() - self.started, 1),
             "health": health,
             "tunnel": self.tunnel_report(),
+            "webhooks": {"count": len(self._webhooks), "events": list(self.WEBHOOK_EVENTS)},
             "mcpTools": self.mcp_dispatcher.tool_list_estimate(),
             "metrics": {
                 "counters": {f"{c['name']}{json.dumps(c['labels'], sort_keys=True) if c['labels'] else ''}": c["value"] for c in metrics["counters"][:80]},
@@ -2902,11 +3049,23 @@ def make_http_handler(state: BridgeState):
             public_discovery: bool = False,
         ):
             if isinstance(body, (dict, list)):
-                body = json.dumps(body)
+                body = json.dumps(body, separators=(",", ":"))
             data = body.encode("utf-8") if isinstance(body, str) else body
+            # v8.0.0 perf: gzip large text/JSON responses (dashboard assets and
+            # the ~200KB tools/list payload shrink ~75-85% over tunnels).
+            # Clients that do not send Accept-Encoding: gzip see identical bytes.
+            gzipped = False
+            accept_encoding = self.headers.get("Accept-Encoding", "") or ""
+            if (len(data) >= 4096 and "gzip" in accept_encoding
+                    and (ctype.startswith("text/") or "json" in ctype or "javascript" in ctype)):
+                data = gzip.compress(data, 6)
+                gzipped = True
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            if gzipped:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Access-Control-Allow-Origin", self._cors_origin(public_discovery=public_discovery))
             self.send_header(
@@ -3597,6 +3756,12 @@ def make_http_handler(state: BridgeState):
                     return
                 return self._send(200, state.policy_report())
 
+            if path == "/api/webhooks":
+                if not self._require(qs, "read"):
+                    return
+                return self._send(200, {"webhooks": state.webhooks_list(),
+                                          "events": list(state.WEBHOOK_EVENTS)})
+
             if path == "/api/metrics":
                 if not self._require(qs, "read"):
                     return
@@ -4163,6 +4328,29 @@ def make_http_handler(state: BridgeState):
                     return self._send(400, {"error": str(exc)})
 
             # --- v5/v6 collaboration, direct live chat & web UI import --------
+            if path == "/api/webhooks":
+                if not self._require(qs, "write"):
+                    return
+                act = str(body.get("action") or "add").strip().lower()
+                try:
+                    if act == "add":
+                        hook = state.webhook_add(body.get("url"), body.get("events") or [],
+                                                 body.get("secret") or "")
+                        return self._send(200, {"ok": True, "webhook": hook})
+                    if act == "remove":
+                        removed = state.webhook_remove(str(body.get("id") or ""))
+                        if removed:
+                            return self._send(200, {"ok": True, "removed": body.get("id")})
+                        return self._send(404, {"error": "unknown webhook id"})
+                    if act == "test":
+                        queued = state.fire_webhook_test(str(body.get("id") or ""))
+                        if body.get("id") and not queued:
+                            return self._send(404, {"error": "unknown webhook id"})
+                        return self._send(200, {"ok": True, "queued": queued})
+                    return self._send(400, {"error": f"unknown webhooks action: {act}"})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+
             if path == "/api/chat":
                 act = str(body.get("action") or "send").strip().lower()
                 is_ro = act in ("history", "list") or (act == "poll" and body.get("markDelivered") is False)

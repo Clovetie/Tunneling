@@ -4,6 +4,21 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.0.0 (2026-12-24)
+
+### Added
+- **Outbound webhooks** — operator systems can subscribe to bridge events (`task_created`, `task_claimed`, `task_completed`, `tunnel_online`) via `bridge_ops` actions (`webhooks`, `webhook_add`, `webhook_remove`, `webhook_test`) or `/api/webhooks`. Deliveries are POSTed JSON on a background thread with bounded retries (0s/2s/8s) and an optional HMAC-SHA256 `X-Arena-Signature` header; secrets live only in `bridge_state/webhooks.json` (0600-style atomic writes) and are never returned by the list route. URLs must be https (http allowed only on loopback). Delivery is sequential per bridge: a slow endpoint delays later ones by at most the retry budget.
+- **`record_playtest_frames` motion capture** — bounded frame sequences (1–24 frames, optional interval) rendered offline from the Edit tree or the live Client tree during a playtest, with per-frame timestamps and SHA-256 hashes, saved PNGs + `manifest.json` under the bridge state dir, and optional first/last-frame images. This is the honest offline-render equivalent of the built-in MCP `video_capture`: the plugin has no video encoder, frames are software renders (not native pixels), and long captures take the existing MCP Tasks handle path.
+- **`save_place` notes and statuses** — the tool now accepts a version-history `note` (passed to the plugin save call first, with a plain-call fallback) and returns official-style statuses (`Saved`, `NotNeeded`, `NeedsUserAction`, `Busy`, `Failed`) alongside the existing probe trail.
+- **Control Center command palette and view preferences** — Ctrl/Cmd+K opens a fuzzy palette (jump to any section, refresh ops/policy/fleet/metrics, copy configs, toggle view prefs), plus density (comfortable/compact) and accent (blue/teal/amber) controls persisted in `localStorage`. Palette rows are built with `textContent` only.
+- **`bridge_ops` feedback** — files a short report into operator chat (built-in `submit_feedback` parity), visible in the dashboard chat and audit trail.
+
+### Performance
+- **Gzip + compact JSON responses** — large HTTP responses (dashboard assets, the ~200KB `tools/list`) are gzip-encoded when the client sends `Accept-Encoding: gzip` and JSON is written with compact separators. Measured: dashboard JS/CSS/HTML 573KB → ~146KB on the wire; `tools/list` JSON shrinks ~5% from separators alone and ~85% gzipped. Clients without gzip support see identical bytes.
+
+### Changed
+- **The release is `8.0.0` everywhere** — bridge, plugin, mock, launcher, workflow and facility stamps. Python stamps now import from the single `_version.py` (tranche 3); `tools/emit_facts.py` and `arena_launcher.py` read it first, with the launcher keeping a legacy-literal fallback for older staged trees. Plugin and bridge must match major-minor-patch per the version matrix.
+
 ## 7.5.0 (2026-12-23)
 
 ### Added

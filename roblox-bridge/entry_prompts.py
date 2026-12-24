@@ -203,7 +203,9 @@ WHERE EVERYTHING IS — capability map, one entry call each
 - UI: `import_ui_from_web`, `export_ui_to_web`, `audit_ui_layout`,
   `screenshot_gui`, `capture_viewport`.
 - 3D/QA: `render_offline`, `export_geometry`, `audit_3d_scene`, `perf_audit`,
-  `build_biome`, `build_skybox`, `scatter_props`, `edit_terrain`.
+  `build_biome`, `build_skybox`, `scatter_props`, `edit_terrain`,
+  `record_playtest_frames` (bounded frame sequence + manifest for motion/
+  timing checks; the offline-render equivalent of the built-in video capture).
 - Runtime sample comparison: `compare_runtime_samples` compares caller-collected
   client/server metric distributions; it does not capture data and is separate from
   the structural scene-risk estimate in `perf_audit`.

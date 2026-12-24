@@ -8,4 +8,4 @@ agreement test (`test_every_self_stamped_module_agrees_on_the_version`)
 guards those surfaces against drift.
 """
 
-VERSION = "7.5.0"
+VERSION = "8.0.0"

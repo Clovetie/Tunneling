@@ -127,6 +127,19 @@ Implemented from the roadmap below (operator authorized all bundles):
 - Deferred with intent: wholesale CSS deduplication (74 repeated selectors) and migrating `dashboard.js`'s 36 `innerHTML` sinks. Both are high-risk without a browser harness; the type floor, budget gate, and accessibility pack landed instead, and the sinks stay behind the existing escaping helpers. Monolith splits (`execute_tool`, `make_http_handler`) remain out of scope for the same reason.
 - Verification: `test_research_upgrades.py` 31 tests (toolsets, presets, save_place, outcome-unknown, URL stability, single-source version); full `make test-fast`, `lint` (BLE 62/62), `luau`, `harness` (39/39), `deslop`, and `docs-check` green; live demo verified 130 advertised tools, `save_place` round-trip, and the doctor's `urlStability` item.
 
+## v8.0.0 tranche: webhooks, motion capture, palette, protocol alignment (2026-12-24)
+
+Researched against the Dec 2026 ecosystem (built-in MCP `video_capture`/`save_place` notes + headless Studio EA; MCP 2026-07-28 Tasks extension SEP-2663 / MRTR SEP-2322) and shipped as the 8.0.0 major release. The bridge already spoke the Tasks extension and MRTR gate (v7), so v8 invests elsewhere:
+
+- **Outbound webhooks.** `task_created/task_claimed/task_completed/tunnel_online` events POSTed HMAC-signed to operator URLs, managed via `bridge_ops` (`webhooks`, `webhook_add/remove/test`) and `/api/webhooks` (read/write scoped; secrets never leave the state file). Delivery on one daemon thread, retries 0s/2s/8s. Covered by `TestWebhooksV8` + the security route sweep.
+- **`record_playtest_frames`** (131st tool): bounded frame-sequence capture with SHA-256 manifest — the offline-render equivalent of built-in `video_capture`. Honest limits: software renders, not native pixels; no plugin video encoder exists. Dynamic long-running estimate feeds the Tasks path.
+- **`save_place` notes/statuses**: optional version-history note passed through probe variants; official status vocabulary alongside the probe trail.
+- **`bridge_ops` feedback**: built-in `submit_feedback` parity into operator chat.
+- **Perf**: gzip + compact-separator JSON in the single `_send` choke point. Measured: dashboard assets 573KB → ~146KB gzipped; tools/list −4.8% separators, ~−85% gzipped. tools/list serialization measured ~1.5ms, so a risky payload cache was deliberately skipped.
+- **Visuals**: Ctrl/Cmd+K command palette (sections + ops, fuzzy ranked, textContent-built), density + accent view preferences persisted locally; harness 40/40 with a dedicated palette check.
+- **Release mechanics:** 8.0.0 across `_version.py`, Lua, mock, facility, launcher/workflow stamps, docs current-claims, CONNECT v8 note, CHANGELOG. Historical dated notes retained. `docs/FACTS.md` regenerated (131 tools).
+- Deferred: `open_place`/`close_place` (no plugin API exists; headless Studio only), CSS dedup + dashboard innerHTML migration (unchanged from tranche 3 rationale), MCP Apps host-rendered UI (the Control Center is the UI).
+
 ## Next candidates (research pass, 2026-12-24)
 
 Ordered by evidence from the repo audit and the current MCP/Roblox ecosystem.

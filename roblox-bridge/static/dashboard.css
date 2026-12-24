@@ -968,3 +968,24 @@ kbd{display:inline-block;padding:1px 6px;border-radius:5px;border:1px solid var(
   .card, .prompt-card, button, .btn, .tab-btn, input, select, textarea {border: 1px solid ButtonText}
   .pill {border: 1px solid CanvasText}
 }
+
+/* v8.0.0: command palette, density, accent themes. Flat tokens only. */
+.palette{position:fixed;top:12vh;left:50%;transform:translateX(-50%);width:min(560px,92vw);background:var(--panel);border:1px solid var(--border2);border-radius:12px;box-shadow:var(--shadow);z-index:80;padding:10px}
+.palette input{width:100%;padding:10px 12px;font-size:14px;background:var(--bg2);color:var(--txt);border:1px solid var(--border);border-radius:8px}
+#palette-list{list-style:none;margin:8px 0 0;padding:0;max-height:46vh;overflow:auto}
+#palette-list li{padding:8px 10px;border-radius:8px;cursor:pointer;display:flex;justify-content:space-between;gap:10px;color:var(--muted)}
+#palette-list li.active{background:rgba(106,166,255,.13);color:var(--txt)}
+#palette-list li .hint{font-size:11px}
+.palette-hint{margin-top:8px}
+.accent-swatches{display:inline-flex;gap:6px;align-items:center}
+.swatch{width:18px;height:18px;border-radius:50%;border:2px solid var(--border2);background:var(--sw,#6aa6ff);cursor:pointer;padding:0;min-height:0}
+.swatch:nth-child(1){--sw:#6aa6ff}
+.swatch:nth-child(2){--sw:#3fbfae}
+.swatch:nth-child(3){--sw:#d29922}
+body[data-accent="teal"]{--accent:#3fbfae;--accent2:#7fc8bd}
+body[data-accent="amber"]{--accent:#d29922;--accent2:#c8a86a}
+body[data-density="compact"]{font-size:12.5px}
+body[data-density="compact"] .card{padding:10px 12px}
+body[data-density="compact"] .tab-btn{padding:5px 10px}
+body[data-density="compact"] main{padding-top:14px}
+@media (forced-colors:active){.palette{border:1px solid CanvasText}.swatch{border:1px solid ButtonText}}

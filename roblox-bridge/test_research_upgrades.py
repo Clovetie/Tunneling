@@ -210,7 +210,7 @@ class TestTunnelDoctor(unittest.TestCase):
         state = self._state()
         state.tunnel.public_url = "https://example.trycloudflare.com"
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v7.5.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.0.0)"})
         doctor = state.tunnel_report()["doctor"]
         self.assertTrue(doctor["publicReady"])
         health = next(c for c in doctor["checks"] if c["id"] == "publicHealth")
@@ -224,7 +224,7 @@ class TestTunnelDoctor(unittest.TestCase):
     def test_quick_tunnel_url_stability_warns_about_rotation(self):
         state = self._state()
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v7.5.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.0.0)"})
         state.tunnel.public_url = "https://example-quick.trycloudflare.com"
         checks = {c["id"]: c for c in state.tunnel_report()["doctor"]["checks"]}
         self.assertIn("urlStability", checks)
@@ -361,6 +361,184 @@ class TestVersionSingleSource(unittest.TestCase):
         self.assertEqual(mcp_core.MCP_SERVER_VERSION, expected)
         import server as server_mod
         self.assertEqual(server_mod.VERSION, expected)
+
+
+class TestSavePlaceV8(unittest.TestCase):
+    """v8: save_place notes + official-style statuses."""
+    spec = None
+
+    def test_spec_accepts_note(self):
+        spec = next(t for t in mcp_core.TOOL_SPECS if t["name"] == "save_place")
+        self.assertIn("note", spec["inputSchema"]["properties"])
+
+    def test_status_normalization_saved_and_unsupported(self):
+        class SavedClient(StubClient):
+            def submit_job(self, kind, payload, **kw):
+                return {"status": "done", "result": {"ok": True, "saved": True,
+                                                    "via": "test", "note": payload.get("note")}}
+        out = mcp_core.execute_tool(SavedClient(), "save_place", {"note": "v8 hello"})
+        self.assertEqual(out["status"], "Saved")
+
+        class UnsupportedClient(StubClient):
+            def submit_job(self, kind, payload, **kw):
+                return {"status": "done", "result": {"ok": False,
+                                                    "reason": "save_place_unsupported"}}
+        out = mcp_core.execute_tool(UnsupportedClient(), "save_place", {})
+        self.assertEqual(out["status"], "NeedsUserAction")
+
+    def test_mock_echoes_note_and_status(self):
+        import mock_studio
+        result = mock_studio.MockWorld().execute(
+            {"type": "save_place", "payload": {"note": "checkpoint 1"}})
+        self.assertEqual(result["status"], "Saved")
+        self.assertEqual(result["note"], "checkpoint 1")
+
+
+class TestRecordPlaytestFrames(unittest.TestCase):
+    """v8: bounded frame-sequence motion capture."""
+
+    def test_spec_is_read_only_with_bounds(self):
+        spec = next(t for t in mcp_core.TOOL_SPECS if t["name"] == "record_playtest_frames")
+        self.assertTrue(spec["annotations"]["readOnlyHint"])
+        self.assertEqual(spec["inputSchema"]["properties"]["frames"]["maximum"], 24)
+
+    def test_helper_captures_manifested_frames(self):
+        import mock_studio
+        world = mock_studio.MockWorld()
+
+        class Client(StubClient):
+            state_dir = tempfile.mkdtemp(prefix="arena-frames-")
+
+            def submit_job(self, kind, payload, **kw):
+                return {"status": "done", "result": world.execute(
+                    {"type": kind, "payload": payload})}
+
+        self.addCleanup(lambda: shutil.rmtree(Client.state_dir, ignore_errors=True))
+        out = mcp_core.record_playtest_frames_helper(
+            Client(), {"frames": 2, "intervalMs": 0, "width": 320, "height": 180})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["frameCount"], 2)
+        for entry in out["frames"]:
+            self.assertEqual(len(entry["sha256"]), 64)
+        self.assertTrue(out.get("savedDir"))
+        self.assertEqual(out["dm"], "edit")
+
+
+class TestWebhooksV8(unittest.TestCase):
+    """v8: outbound webhooks (registry, validation, HMAC delivery, bus fire)."""
+
+    def _state(self):
+        import server as bridge_server
+        tmp = tempfile.mkdtemp(prefix="arena-hooks-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        return bridge_server.BridgeState(token="hook-test-token", state_dir=tmp)
+
+    def test_add_list_remove_and_secret_masking(self):
+        state = self._state()
+        hook = state.webhook_add("https://hooks.example.test/x", ["task_completed"],
+                                 secret="s3cr3t-value")
+        listed = state.webhooks_list()
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn("s3cr3t-value", json.dumps(listed))
+        self.assertTrue(listed[0]["secretSet"])
+        self.assertTrue(state.webhook_remove(hook["id"]))
+        self.assertFalse(state.webhook_remove(hook["id"]))
+        self.assertEqual(state.webhooks_list(), [])
+
+    def test_url_and_event_validation(self):
+        state = self._state()
+        with self.assertRaises(ValueError):
+            state.webhook_add("http://evil.example.test/x", ["task_completed"])
+        with self.assertRaises(ValueError):
+            state.webhook_add("https://hooks.example.test/x", ["not_an_event"])
+        # Loopback http is allowed for local development receivers.
+        state.webhook_add("http://127.0.0.1:9999/hook", ["webhook_test"])
+        self.assertEqual(len(state.webhooks_list()), 1)
+
+    def test_persistence_roundtrip(self):
+        state = self._state()
+        state.webhook_add("https://hooks.example.test/x", ["tunnel_online"])
+        import server as bridge_server
+        reloaded = bridge_server.BridgeState(token="hook-test-token",
+                                             state_dir=state.state_dir)
+        self.assertEqual(len(reloaded.webhooks_list()), 1)
+
+    def test_delivery_signs_body_and_bus_fire_maps_actions(self):
+        import hashlib
+        import hmac as hmac_mod
+        import time
+        import urllib.request
+        state = self._state()
+        state.webhook_add("https://hooks.example.test/x", ["task_completed"],
+                          secret="signing-key")
+        captured = {}
+
+        class Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            captured["body"] = req.data
+            return Resp()
+
+        with mock.patch.object(urllib.request, "urlopen", fake_urlopen):
+            queued = state.maybe_fire_bus_webhook(
+                {"action": "task_complete", "taskId": "t-7"}, {"ok": True})
+            self.assertEqual(queued, 1)
+            self.assertEqual(state.maybe_fire_bus_webhook({"action": "post"}, {"ok": True}), 0)
+            deadline = time.time() + 5
+            while time.time() < deadline and "body" not in captured:
+                time.sleep(0.05)
+        self.assertIn("body", captured)
+        expected = "sha256=" + hmac_mod.new(b"signing-key", captured["body"],
+                                            hashlib.sha256).hexdigest()
+        self.assertEqual(captured["headers"].get("x-arena-signature"), expected)
+        self.assertEqual(captured["headers"].get("x-arena-event"), "task_completed")
+        payload = json.loads(captured["body"].decode("utf-8"))
+        self.assertEqual(payload["data"]["request"]["taskId"], "t-7")
+
+
+class TestBridgeOpsFeedbackV8(unittest.TestCase):
+    """v8: bridge_ops feedback + webhook proxy actions."""
+
+    def _client(self, captured):
+        client = object.__new__(mcp_core.BridgeClient)
+
+        def fake_http(method, path, body=None, timeout=None):
+            captured.update({"method": method, "path": path, "body": body})
+            return {"ok": True}
+
+        client._http_request = fake_http
+        client.direct_dispatch = None  # force the HTTP path ops_action branches on
+        return client
+
+    def test_feedback_posts_to_operator_chat(self):
+        captured = {}
+        client = self._client(captured)
+        out = client.ops_action({"action": "feedback", "message": "the door sticks"})
+        self.assertTrue(out["ok"])
+        self.assertEqual(captured["path"], "/api/chat")
+        self.assertEqual(captured["body"]["sender"], "bridge-feedback")
+        self.assertIn("the door sticks", captured["body"]["text"])
+
+    def test_feedback_requires_message(self):
+        client = self._client({})
+        with self.assertRaises(ValueError):
+            client.ops_action({"action": "feedback", "message": "  "})
+
+    def test_webhook_actions_proxy(self):
+        captured = {}
+        client = self._client(captured)
+        client.ops_action({"action": "webhook_add", "url": "https://h.example/x",
+                           "events": ["task_created"], "secret": "k"})
+        self.assertEqual(captured["path"], "/api/webhooks")
+        self.assertEqual(captured["body"]["action"], "add")
 
 
 if __name__ == "__main__":

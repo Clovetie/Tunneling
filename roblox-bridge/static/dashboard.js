@@ -223,6 +223,11 @@ function refreshDashboard(){
 }
 
 function onDashboardKeydown(ev){
+  if((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k'){
+    ev.preventDefault();
+    if(PALETTE_OPEN) closePalette(); else openPalette();
+    return;
+  }
   if(ev.defaultPrevented || isTypingTarget(ev.target)) return;
   if(ev.ctrlKey || ev.metaKey || ev.altKey) return;
   const key = ev.key;
@@ -241,6 +246,170 @@ function onDashboardKeydown(ev){
     KEY_CHORD_TIMER = setTimeout(() => { KEY_CHORD = null; }, 1200);
     toast('Press g, then o for Operations or w for the Workflow canvas');
   }
+}
+
+
+/* -- v8.0.0: command palette + view preferences -----------------------------
+   Ctrl/Cmd+K opens a fuzzy command palette (sections + common ops). Density
+   and accent are view preferences persisted in localStorage; they only
+   restyle, never change what the bridge does. Palette rows are built with
+   textContent so tool/tab names can never become markup. */
+let PALETTE_OPEN = false;
+let PALETTE_ITEMS = [];
+let PALETTE_INDEX = 0;
+
+function paletteActions(){
+  const items = [];
+  Array.prototype.slice.call(document.querySelectorAll('[role="tab"]')).forEach(btn => {
+    const controls = btn.getAttribute('aria-controls') || '';
+    const target = controls.replace(/^tab-/, '');
+    const title = String(btn.textContent || '').trim();
+    if(target && title) items.push({title: 'Go to ' + title, hint: 'section',
+      run: () => openTab(target)});
+  });
+  items.push({title: 'Refresh dashboard', hint: 'ops', run: () => refreshDashboard()});
+  items.push({title: 'Refresh operations panel', hint: 'ops', run: () => refreshOps()});
+  items.push({title: 'Refresh policy panel', hint: 'policy', run: () => refreshPolicy()});
+  items.push({title: 'Refresh fleet strip', hint: 'fleet', run: () => refreshFleet()});
+  items.push({title: 'Refresh metrics', hint: 'metrics', run: () => refreshMetrics()});
+  items.push({title: 'Focus dashboard search', hint: 'find', run: () => focusDashboardSearch()});
+  items.push({title: 'Toggle compact density', hint: 'view', run: () => toggleDensity()});
+  items.push({title: 'Cycle accent theme', hint: 'view', run: () => cycleAccent()});
+  const cfg = document.getElementById('cfg-json');
+  if(cfg) items.push({title: 'Copy .mcp.json config', hint: 'setup',
+    run: () => copyText(cfg.textContent)});
+  return items;
+}
+
+function paletteScore(item, query){
+  const hay = (item.title + ' ' + (item.hint || '')).toLowerCase();
+  const q = String(query || '').trim().toLowerCase();
+  if(!q) return 1;
+  if(hay.indexOf(q) === 0) return 4;
+  if(hay.indexOf(q) >= 0) return 3;
+  let i = 0;
+  for(let j = 0; j < hay.length && i < q.length; j++){ if(hay[j] === q[i]) i++; }
+  return i === q.length ? 1 : 0;
+}
+
+function filterPalette(items, query){
+  return items
+    .map((item, idx) => ({item, idx, score: paletteScore(item, query)}))
+    .filter(row => row.score > 0)
+    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
+    .map(row => row.item);
+}
+
+function paletteEls(){
+  return {
+    box: document.getElementById('palette'),
+    input: document.getElementById('palette-input'),
+    list: document.getElementById('palette-list'),
+  };
+}
+
+function renderPalette(){
+  const els = paletteEls();
+  if(!els.list) return;
+  while(els.list.firstChild) els.list.removeChild(els.list.firstChild);
+  PALETTE_ITEMS.slice(0, 12).forEach((item, i) => {
+    const li = document.createElement('li');
+    li.setAttribute('role', 'option');
+    if(i === PALETTE_INDEX) li.className = 'active';
+    const label = document.createElement('span');
+    label.textContent = item.title;
+    const hint = document.createElement('span');
+    hint.className = 'hint';
+    hint.textContent = item.hint || '';
+    li.appendChild(label);
+    li.appendChild(hint);
+    li.addEventListener('click', () => { closePalette(); item.run(); });
+    els.list.appendChild(li);
+  });
+}
+
+function openPalette(){
+  const els = paletteEls();
+  if(!els.box || !els.input) return;
+  PALETTE_OPEN = true;
+  PALETTE_ITEMS = filterPalette(paletteActions(), '');
+  PALETTE_INDEX = 0;
+  els.box.hidden = false;
+  els.input.value = '';
+  renderPalette();
+  els.input.focus();
+}
+
+function closePalette(){
+  const els = paletteEls();
+  PALETTE_OPEN = false;
+  if(els.box) els.box.hidden = true;
+}
+
+function onPaletteKeydown(ev){
+  if(ev.key === 'Escape'){ ev.preventDefault(); closePalette(); return; }
+  if(ev.key === 'ArrowDown' || ev.key === 'ArrowUp'){
+    ev.preventDefault();
+    const max = Math.min(PALETTE_ITEMS.length, 12) - 1;
+    if(max < 0) return;
+    PALETTE_INDEX = ev.key === 'ArrowDown'
+      ? Math.min(max, PALETTE_INDEX + 1) : Math.max(0, PALETTE_INDEX - 1);
+    renderPalette();
+    return;
+  }
+  if(ev.key === 'Enter'){
+    ev.preventDefault();
+    const item = PALETTE_ITEMS[PALETTE_INDEX];
+    closePalette();
+    if(item) item.run();
+  }
+}
+
+function initPalette(){
+  const els = paletteEls();
+  if(!els.input || els.input.dataset.paletteBound) return;
+  els.input.dataset.paletteBound = '1';
+  els.input.addEventListener('keydown', onPaletteKeydown);
+  els.input.addEventListener('input', () => {
+    PALETTE_ITEMS = filterPalette(paletteActions(), els.input.value);
+    PALETTE_INDEX = 0;
+    renderPalette();
+  });
+}
+
+const VIEW_ACCENTS = ['blue', 'teal', 'amber'];
+
+function applyViewPrefs(){
+  try {
+    const density = localStorage.getItem('arena_density');
+    if(density === 'compact') document.body.dataset.density = 'compact';
+    const accent = localStorage.getItem('arena_accent');
+    if(VIEW_ACCENTS.indexOf(accent) >= 0 && accent !== 'blue') document.body.dataset.accent = accent;
+  } catch(_){}
+}
+
+function toggleDensity(){
+  const compact = document.body.dataset.density !== 'compact';
+  if(compact) document.body.dataset.density = 'compact';
+  else delete document.body.dataset.density;
+  try { localStorage.setItem('arena_density', compact ? 'compact' : 'comfortable'); } catch(_){}
+  toast(compact ? 'Compact density on' : 'Comfortable density on');
+  return compact;
+}
+
+function setAccent(name){
+  if(VIEW_ACCENTS.indexOf(name) < 0) return false;
+  if(name === 'blue') delete document.body.dataset.accent;
+  else document.body.dataset.accent = name;
+  try { localStorage.setItem('arena_accent', name); } catch(_){}
+  toast('Accent: ' + name);
+  return true;
+}
+
+function cycleAccent(){
+  const current = document.body.dataset.accent || 'blue';
+  const next = VIEW_ACCENTS[(VIEW_ACCENTS.indexOf(current) + 1) % VIEW_ACCENTS.length];
+  return setAccent(next);
 }
 
 let KEYS_BOUND = false;
@@ -2690,6 +2859,8 @@ async function initBoot(){
   } catch(_){}
   bindViewportInteractiveControls();
   bindKeyboardShortcuts();
+  applyViewPrefs();
+  initPalette();
   refreshPolicy();
   renderTips();
   renderPrompts();

@@ -1155,6 +1155,25 @@ class BridgeClient:
             if p.get("protocol"):
                 body["protocol"] = p.get("protocol")
             return self._http_request("POST", "/api/tunnel", body, timeout=90.0)
+        if action == "feedback":
+            text = str(p.get("message") or "").strip()
+            if not text:
+                raise ValueError("feedback requires `message`")
+            return self._http_request("POST", "/api/chat", {
+                "action": "send", "sender": "bridge-feedback", "role": "agent",
+                "text": f"[bridge feedback] {text[:1000]}"}, timeout=20.0)
+        if action == "webhooks":
+            return self._http_request("GET", "/api/webhooks", timeout=20.0)
+        if action == "webhook_add":
+            return self._http_request("POST", "/api/webhooks", {
+                "action": "add", "url": p.get("url"), "events": p.get("events") or [],
+                "secret": p.get("secret") or ""}, timeout=20.0)
+        if action == "webhook_remove":
+            return self._http_request("POST", "/api/webhooks", {
+                "action": "remove", "id": p.get("webhookId") or p.get("id")}, timeout=20.0)
+        if action == "webhook_test":
+            return self._http_request("POST", "/api/webhooks", {
+                "action": "test", "id": p.get("webhookId") or p.get("id")}, timeout=20.0)
         if action == "queue_pause":
             return self._http_request("POST", "/api/queue/pause", {"reason": p.get("reason")}, timeout=20.0)
         if action == "queue_resume":
@@ -2917,13 +2936,35 @@ TOOL_SPECS = [
     },
     {
         "name": "save_place",
-        "description": "Save the open Studio place to disk (the plugin equivalent of Ctrl+S, built-in MCP parity; probe-first). The plugin tries DataModel/plugin save calls only when this Studio build exposes them and otherwise returns save_place_unsupported with what was probed. Edit DataModel only; publishing to Roblox stays a separate gated Open Cloud step.",
+        "description": "Save the open Studio place to disk (the plugin equivalent of Ctrl+S, built-in MCP parity; probe-first). The plugin tries DataModel/plugin save calls only when this Studio build exposes them and otherwise returns save_place_unsupported with what was probed. Returns an official-style status: Saved, NotNeeded, NeedsUserAction, Busy, or Failed. Edit DataModel only; publishing to Roblox stays a separate gated Open Cloud step.",
         "inputSchema": {
             "type": "object",
-            "properties": {"dm": DM_PROP, "peerId": PEER_PROP},
+            "properties": {
+                "note": {"type": "string", "maxLength": 200, "description": "Version-history label passed to the save call when the Studio build accepts one (built-in save_place parity)."},
+                "dm": DM_PROP, "peerId": PEER_PROP,
+            },
             "additionalProperties": False,
         },
         "annotations": _ann("Save Place", read_only=False, destructive=False, idempotent=True),
+    },
+    {
+        "name": "record_playtest_frames",
+        "description": "Capture a bounded frame sequence for motion checks (the offline-render equivalent of the built-in MCP video_capture): repeatedly inspect the tree (Edit, or Client during a playtest), render small frames, and return per-frame timestamps + SHA-256 with an optional saved PNG manifest. Use for stutter, flicker, or timing questions stills cannot answer. Frames are software renders, not native video; `includeImages` attaches only the first/last frame.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "frames": {"type": "integer", "minimum": 1, "maximum": 24, "default": 8, "description": "Frame count (max 24)."},
+                "intervalMs": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 500, "description": "Delay between frames in milliseconds."},
+                "width": {"type": "integer", "minimum": 160, "maximum": 960, "default": 480},
+                "height": {"type": "integer", "minimum": 90, "maximum": 540, "default": 270},
+                "path": {"type": "string", "default": "Workspace"},
+                "saveFrames": {"type": "boolean", "default": True, "description": "Save PNGs + manifest.json under the bridge state dir."},
+                "includeImages": {"type": "boolean", "default": False, "description": "Attach first/last frame PNGs inline (base64). Off by default to save tokens."},
+                "dm": DM_PROP, "peerId": PEER_PROP,
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _ann("Record Playtest Frames", read_only=True, destructive=False, idempotent=True),
     },
     {
         "name": "open_cloud_action",
@@ -3135,7 +3176,10 @@ TOOL_SPECS = [
             "to Studio without dropping them. `confirmations` lists the pending human-approval requests of *this* "
             "MCP connection (the process answering the call). confirm_approve/confirm_deny answer one — but never "
             "the caller's own parked call: a connection cannot unblock itself, so approving your own request comes "
-            "back as `operator_only` with the operator commands to use instead."
+            "back as `operator_only` with the operator commands to use instead. "
+            "`feedback` files a short report into operator chat (built-in submit_feedback parity). "
+            "`webhooks`/`webhook_add`/`webhook_remove`/`webhook_test` manage outbound event hooks "
+            "(task_created/task_claimed/task_completed/tunnel_online) delivered with HMAC signatures."
         ),
         "inputSchema": {
             "type": "object",
@@ -3145,9 +3189,15 @@ TOOL_SPECS = [
                     "enum": ["status", "metrics", "policy", "audit", "audit_verify", "events", "tunnel",
                              "tunnel_probe", "tunnel_history", "tunnel_start", "tunnel_stop", "tunnel_restart", "queue_pause", "queue_resume",
                              "queue_clear", "sweep", "reap",
-                             "confirmations", "confirm_approve", "confirm_deny", "subscriptions"],
+                             "confirmations", "confirm_approve", "confirm_deny", "subscriptions",
+                             "feedback", "webhooks", "webhook_add", "webhook_remove", "webhook_test"],
                     "default": "status",
                 },
+                "message": {"type": "string", "description": "Feedback text for action=feedback (max 1000 chars)."},
+                "url": {"type": "string", "description": "Webhook target URL for action=webhook_add (https, or http loopback)."},
+                "events": {"type": "array", "items": {"type": "string"}, "description": "Webhook events: task_created, task_claimed, task_completed, tunnel_online."},
+                "secret": {"type": "string", "description": "Optional HMAC-SHA256 signing secret for webhooks (sent as X-Arena-Signature)."},
+                "webhookId": {"type": "string", "description": "Webhook id for action=webhook_remove / webhook_test."},
                 "protocol": {
                     "type": "string",
                     "enum": ["auto", "http2", "quic"],
@@ -4302,7 +4352,7 @@ TOOLSETS = {
         "audit_luau_module_graph", "audit_luau_api_compatibility",
         "audit_datastore_safety", "de_slop_audit", "self_test", "run_testez_suite",
         "run_studio_tests", "playtest_capabilities", "mesh_capabilities", "probe",
-        "wait_for", "capture_viewport", "render_offline", "screenshot_gui",
+        "wait_for", "capture_viewport", "record_playtest_frames", "render_offline", "screenshot_gui",
         "virtual_studio", "require_fresh",
     )),
     "media": frozenset((
@@ -4310,7 +4360,7 @@ TOOLSETS = {
         "search_assets", "search_cloud_icons", "import_audio",
         "synthesize_sound_effect", "generate_sfx_soundbank", "generate_mesh",
         "image_to_mesh", "spawn_kit_mesh", "kitbash_mesh_prop", "export_geometry",
-        "render_offline", "screenshot_gui", "capture_viewport", "import_rbxmx",
+        "render_offline", "screenshot_gui", "capture_viewport", "record_playtest_frames", "import_rbxmx",
         "browse_kit", "audit_wav_quality", "audit_png_assets",
         "generate_ui_theme_pack", "browser_screenshot", "youtube_video_frame",
         "mesh_capabilities",
@@ -4662,6 +4712,11 @@ def validate_action_arguments(name: str, args: dict) -> str:
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(float(timeout)) or not 1 <= float(timeout) <= 30):
             return "probeTimeoutSeconds must be a finite number between 1 and 30."
+    if name == "record_playtest_frames":
+        for key, low, high in (("frames", 1, 24), ("intervalMs", 0, 5000), ("width", 160, 960), ("height", 90, 540)):
+            value = args.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high):
+                return f"{key} must be an integer between {low} and {high}."
     if name == "capture_viewport":
         limits = {"yaw": (-3600.0, 3600.0), "pitch": (-180.0, 180.0), "zoom": (0.25, 3.5)}
         for key, (low, high) in limits.items():
@@ -6522,6 +6577,9 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     if name == "install_dropin_system":
         return install_dropin_system_helper(client=client, system_arg=args["system"], peer_id=peer_id)
 
+    if name == "record_playtest_frames":
+        return record_playtest_frames_helper(client=client, args=args, peer_id=peer_id)
+
     if name == "capture_viewport":
         return capture_viewport_helper(client=client, args=args, peer_id=peer_id)
 
@@ -6558,9 +6616,17 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         return import_place_rbxlx_helper(client=client, args=args, peer_id=peer_id)
 
     if name == "save_place":
-        return _unwrap_job(client.submit_job(
-            "save_place", {}, wait=60.0,
+        result = _unwrap_job(client.submit_job(
+            "save_place", {"note": str(args.get("note") or "")[:200]}, wait=60.0,
             dm=args.get("dm") or "edit", peer_id=peer_id))
+        if isinstance(result, dict) and "status" not in result:
+            if result.get("ok"):
+                result["status"] = "Saved"
+            elif result.get("reason") == "save_place_unsupported":
+                result["status"] = "NeedsUserAction"
+            else:
+                result["status"] = "Failed"
+        return result
 
     if name == "open_cloud_action":
         return open_cloud_action_helper(args=args)
@@ -9464,6 +9530,94 @@ def build_offline_3d_showcase_scene(
         {"ClockTime": 14.0},
         "Croftie Starter Village, Farm Plots, Watchtower & Shrine",
     )
+
+
+def record_playtest_frames_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """Frame-sequence motion capture (built-in `video_capture` parity).
+
+    The plugin has no video encoder, so this captures a bounded sequence of
+    offline-rendered frames (Edit tree, or the live Client tree during a
+    playtest) with timestamps and SHA-256 hashes, and saves the PNGs under
+    the bridge state dir with a manifest. Frames are never all returned
+    inline: `includeImages` attaches only the first and last frame.
+    """
+    import base64 as _b64
+    import hashlib as _hashlib
+    from viewport_renderer import render_scene_png
+
+    frames = max(1, min(int(args.get("frames") or 8), 24))
+    interval_ms = max(0, min(int(args.get("intervalMs") or 500), 5000))
+    width = max(160, min(int(args.get("width") or 480), 960))
+    height = max(90, min(int(args.get("height") or 270), 540))
+    dm = args.get("dm") or "edit"
+    target_path = args.get("path") or "Workspace"
+    started = time.monotonic()
+    entries, pngs, failures = [], [], 0
+    for index in range(frames):
+        frame_started = time.monotonic()
+        t_ms = round((frame_started - started) * 1000)
+        try:
+            tree = _unwrap_job(client.submit_job("inspect", {
+                "path": target_path, "depth": 6, "maxChildren": 220,
+                "includeProperties": True, "includeStructured": True,
+                "includeStructuredDescendants": True,
+            }, wait=45.0, dm=dm, peer_id=peer_id))
+            png_bytes, _meta = render_scene_png(
+                workspace_tree=tree, gui_tree=[], lighting_props={},
+                width=width, height=height, camera_preset="perspective",
+                quality="draft", show_labels=False)
+        except (NoPeerError, RuntimeError, ValueError, TypeError, KeyError, OSError, TimeoutError) as exc:  # one bad frame must not lose the sequence
+            failures += 1
+            entries.append({"index": index, "tMs": t_ms,
+                            "error": f"{type(exc).__name__}: {exc}"})
+            png_bytes = None
+        if png_bytes:
+            entries.append({
+                "index": index, "tMs": t_ms,
+                "sha256": _hashlib.sha256(png_bytes).hexdigest(),
+                "bytes": len(png_bytes),
+            })
+            pngs.append(png_bytes)
+        if index + 1 < frames and interval_ms:
+            time.sleep(interval_ms / 1000.0)
+    ok_frames = [e for e in entries if "sha256" in e]
+    result = {
+        "ok": bool(ok_frames),
+        "frames": entries,
+        "frameCount": len(ok_frames),
+        "failures": failures,
+        "durationMs": round((time.monotonic() - started) * 1000),
+        "dm": dm,
+        "path": target_path,
+        "warnings": (["Some frames failed to capture; see per-frame errors."]
+                     if failures else []),
+    }
+    if args.get("saveFrames", True) and pngs:
+        try:
+            state_root = (getattr(client, "state_dir", None)
+                          or os.environ.get("BRIDGE_STATE_DIR")
+                          or str(Path(__file__).resolve().parent / "bridge_state"))
+            run_dir = Path(state_root) / "frames" / time.strftime("run-%Y%m%d-%H%M%S")
+            run_dir.mkdir(parents=True, exist_ok=True)
+            saved = []
+            for entry, png_bytes in zip((e for e in entries if "sha256" in e), pngs, strict=False):
+                fp = run_dir / f"frame-{entry['index']:02d}.png"
+                fp.write_bytes(png_bytes)
+                entry["savedFile"] = str(fp)
+                saved.append(fp.name)
+            (run_dir / "manifest.json").write_text(
+                json.dumps({"tool": "record_playtest_frames", **{k: result[k] for k in
+                              ("ok", "frameCount", "failures", "durationMs", "dm", "path")},
+                            "frames": entries}, indent=2), encoding="utf-8")
+            result["savedDir"] = str(run_dir)
+            result["savedFiles"] = saved
+        except OSError as exc:
+            result["warnings"] = list(result["warnings"]) + [f"Frame save failed: {exc}"]
+    if args.get("includeImages") and pngs:
+        result["firstFrameB64"] = _b64.b64encode(pngs[0]).decode("ascii")
+        if len(pngs) > 1:
+            result["lastFrameB64"] = _b64.b64encode(pngs[-1]).decode("ascii")
+    return result
 
 
 def capture_viewport_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
@@ -15893,6 +16047,8 @@ class MCPDispatcher:
                     return self._ok(msg_id, gated)
 
                 estimated_ms = LONG_RUNNING_TOOL_ESTIMATES_MS.get(tname, 0)
+                if tname == "record_playtest_frames":
+                    estimated_ms = int(targs.get("frames") or 8) * (int(targs.get("intervalMs") or 500) + 4000)
                 if (estimated_ms > SAFE_HTTP_CALL_WINDOW_MS and ctx.get("modern")
                         and not params.get("requestState")):
                     # Some edge proxies terminate ordinary POST responses around

@@ -85,11 +85,36 @@ Last checked: 2026-12-24.
   destructive tools, following the gjlmotea companion principle that guard
   rails belong around writes, not around exploration.
 
+## v8.0.0 alignment (2026-12-24)
+
+- **Protocol.** The bridge speaks both MCP eras: 2026-07-28 (stateless,
+  `server/discover`, per-request `_meta`, `resultType`) and the legacy
+  handshake era. Long-running tools return Tasks-extension handles
+  (`io.modelcontextprotocol/tasks`: `tasks/get|update|cancel`) on the modern
+  era; confirmations use MRTR `input_required` + signed `requestState` as
+  well as the dashboard gate. This matches the spec's direction (SEP-2663,
+  SEP-2322) without dropping older clients.
+- **save_place parity.** Built-in `save_place` (with version-history notes)
+  arrived Nov 2026; ours is probe-first through the plugin with the same
+  status vocabulary (Saved/NotNeeded/NeedsUserAction/Busy/Failed) and an
+  optional note. The built-in's headless-Studio flow (`open_place` /
+  `close_place`, Early Access Dec 2026) has no plugin equivalent: plugins
+  cannot open/close places, so that lifecycle stays with the built-in
+  server and headless Studio processes.
+- **Motion capture.** Built-in `video_capture` records native mp4 during a
+  playtest. The plugin has no video encoder, so `record_playtest_frames`
+  captures a bounded offline-rendered frame sequence (Edit or live Client
+  tree) with timestamps/hashes and a saved manifest. Trust it for
+  stutter/flicker/timing questions; use the built-in for true native video.
+- **Operator webhooks.** Bus task lifecycle and tunnel-online events can be
+  POSTed (HMAC-signed) to operator systems via `bridge_ops` webhook actions,
+  a pattern borrowed from chat-ops integrations around other MCP servers.
+
 ## What this repo deliberately does not do
 
 - **Replace the built-in server.** Roblox's cloud generation tools
   (mesh/material/procedural model generation), inventory-permission asset
-  tools, native screen/video capture, and virtual input tools exist only in
+  tools, native video encoding, and virtual input tools exist only in
   the built-in server. Run both servers side by side and pick per task:
   built-in for native capture, input, and Roblox AI generation; this bridge
   for supervised tunnels, multi-agent chat and workflow, the licensed asset

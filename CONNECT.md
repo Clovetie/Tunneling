@@ -1,5 +1,18 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
+> **v8.0 note (2026-12-24):** the bridge is now `8.0.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: outbound webhooks for bus/tunnel events (HMAC-signed, managed via
+> `bridge_ops` webhook actions and `/api/webhooks`), `record_playtest_frames` motion
+> capture (bounded frame sequence + SHA-256 manifest, the offline-render equivalent of
+> the built-in video capture), `save_place` version-history notes with official-style
+> statuses (Saved/NotNeeded/NeedsUserAction/Busy/Failed), a Ctrl+K command palette with
+> density and accent view preferences in the Control Center, `bridge_ops` feedback
+> reports into operator chat, and gzip + compact-JSON HTTP responses so tunnel-loaded
+> pages and tool lists cost far fewer bytes.
+> Current surface: **131 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
 > **v7.5 note (2026-12-23):** the bridge is now `7.5.0`, and so is the `ArenaBridge.lua`
 > Studio plugin. New: the repository-root `Start Arena Bridge.cmd` provides a double-click
 > menu for local, quick/named Cloudflare, and ngrok tunnels, Studio plugin installation,

@@ -16,6 +16,13 @@
   <span class="sub">Token:</span>
   <input id="tok-input" type="password" placeholder="auto-loaded on localhost" data-act="applyHeaderToken" data-act-on="change" style="width:185px;padding:4px 8px">
   <button class="sm" data-act="toggleToken" aria-label="Show or hide the bridge token field">Show</button>
+  <button class="sm" data-act="openPalette" title="Command palette (Ctrl+K)">Commands</button>
+  <button class="sm" data-act="toggleDensity" title="Toggle compact density" aria-label="Toggle compact density">Density</button>
+  <span class="accent-swatches" role="group" aria-label="Accent theme">
+    <button class="swatch" data-act="setAccent" data-args='["blue"]' aria-label="Blue accent"></button>
+    <button class="swatch" data-act="setAccent" data-args='["teal"]' aria-label="Teal accent"></button>
+    <button class="swatch" data-act="setAccent" data-args='["amber"]' aria-label="Amber accent"></button>
+  </span>
 </header>
 
 <div class="fleet-bar" id="fleet-bar">
@@ -833,7 +840,7 @@
     <div class="prompt-card" style="margin-bottom:14px">
       <div class="prompt-head">
         <div>
-          <h3>Feature quick-launcher <span class="pill info-pill">130 MCP tools</span></h3>
+          <h3>Feature quick-launcher <span class="pill info-pill">131 MCP tools</span></h3>
           <div class="sub">Preview selected UI, mesh, VFX, combat, camera and audio-generation tools here. The full catalog is available in Tool Runner; the new offline localization, Luau, DataStore, PNG, WAV and runtime-sample checks are grouped in Quality Bench.</div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -1557,6 +1564,12 @@ Hello,,hello,Bonjour</textarea>
     </div>
   </section>
 </main>
+
+<div id="palette" class="palette" hidden role="dialog" aria-modal="true" aria-label="Command palette">
+  <input id="palette-input" type="text" placeholder="Type a command or section..." aria-label="Command search" autocomplete="off">
+  <ul id="palette-list" role="listbox" aria-label="Commands"></ul>
+  <div class="sub palette-hint">Arrow keys to move, Enter to run, Esc to close</div>
+</div>
 
 <div id="toast" class="toast">Copied to clipboard</div>
 
