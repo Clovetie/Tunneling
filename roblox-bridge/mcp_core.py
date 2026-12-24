@@ -244,7 +244,7 @@ CONFIRM_GATED_TOOLS = (
     "delete_instance", "reparent_or_rename", "set_properties", "mass_set_properties",
     "build_tree", "build_biome", "build_skybox", "scatter_props", "edit_terrain",
     "multi_edit", "write_script", "batch_write", "find_and_replace_scripts",
-    "insert_asset", "import_image", "import_images_batch", "import_audio",
+    "insert_asset", "import_image", "import_images_batch", "upload_image", "import_audio",
     "import_rbxmx", "import_place_rbxlx", "install_dropin_system", "install_template",
     "install_kit_module", "spawn_prefab", "drift_and_sync", "manage_snapshots",
     "open_cloud_action", "publish_staged_place", "build_rig_animation",
@@ -2274,6 +2274,35 @@ TOOL_SPECS = [
     # 9. DIRECT IMAGE IMPORT, PROCEDURAL ASSETS & STUDIO KIT (6 tools)
     # ------------------------------------------------------------------
     {
+        "name": "upload_image",
+        "description": (
+            "Upload a batch of images from HTTP(S) URLs (1-10) through the same pipeline as `import_image` — the "
+            "built-in server's `upload_image` equivalent. Each URL is fetched under the SSRF-guarded `safe_url` rules, "
+            "installed into the repo asset library (name derived from the URL path, de-duplicated across the batch), "
+            "and optionally published: `publishVia='open_cloud'` uploads permanent `rbxassetid://` assets with an Open "
+            "Cloud API key (the default when `ROBLOX_OPEN_CLOUD_API_KEY` is set on the bridge host), `'studio'` "
+            "publishes live via the Studio plugin, and `'none'` keeps local `rbxasset://` URIs only. Per-URL failures "
+            "are reported per item and never abort the batch; the result carries a results list plus a URL-to-result "
+            "map like the built-in's path-to-ID map."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "urls": {"type": "array", "items": {"type": "string"}, "description": "Image URLs to upload (1-10). Each is fetched independently; one bad URL does not fail the batch."},
+                "publishVia": {"type": "string", "enum": ["none", "open_cloud", "studio"], "description": "Default: open_cloud when ROBLOX_OPEN_CLOUD_API_KEY is set, else none."},
+                "apiKey": {"type": "string", "description": "Open Cloud API key for publishVia='open_cloud' (defaults to ROBLOX_OPEN_CLOUD_API_KEY)."},
+                "creatorId": {"type": "integer", "description": "Creator ID for Open Cloud uploads (defaults to the key's user)."},
+                "creatorType": {"type": "string", "default": "user", "description": "'user' or 'group' for Open Cloud uploads."},
+                "saveSubdir": {"type": "string", "default": "imported", "description": "Subfolder under roblox-kit/assets/images/ when saving to the repo."},
+                "saveToRepo": {"type": "boolean", "default": True, "description": "Save each image into the repo asset library and update Assets.lua."},
+                "syncAssetsModule": {"type": "boolean", "default": False, "description": "Reinstall Assets.lua into a connected Studio after the batch."},
+                "peerId": PEER_PROP,
+            },
+            "required": ["urls"],
+        },
+        "annotations": _ann("Upload Image Batch from URLs", read_only=False, destructive=False, idempotent=True),
+    },
+    {
         "name": "import_image",
         "description": "Import an image directly into Roblox Studio and the repo asset library from a local file path, base64 payload (great over tunnels), HTTPS URL, built-in repo asset, or procedural preset. Supports zero-key local Studio `rbxasset://arena_assets/...` installation, live `EditableImage` RGBA pixel transfer, Studio `CreateAssetAsync` cloud publishing, and headless Open Cloud `rbxassetid://` upload, plus optional 1-step placement onto an ImageLabel, Decal, Texture, BillboardGui, SurfaceGui, or ScreenGui.",
         "inputSchema": {
@@ -2488,6 +2517,41 @@ TOOL_SPECS = [
             "required": ["template"],
         },
         "annotations": _ann("Install Full UI / Gameplay System Template", read_only=False, destructive=False, idempotent=True),
+    },
+    {
+        "name": "search_asset",
+        "description": (
+            "Search the Roblox Creator Store (remote marketplace) via the Open Cloud Creator Store search endpoint "
+            "(`POST apis.roblox.com/toolbox-service/v2/assets:search`), mirroring the built-in server's `search_asset`: "
+            "keyword, asset type (`assetType`, default Model), taxonomy `categoryPath`, creator scope (`userId` xor "
+            "`groupId`), tags/facets, price range, verified-creators filter, and sort category, with pageNumber/"
+            "pageToken paging. Requires an Open Cloud API key with Creator Store read access "
+            "(`ROBLOX_OPEN_CLOUD_API_KEY` or `apiKey`) — the built-in server needs none because StudioMCP brokers "
+            "your Studio sign-in; this bridge cannot. Results are trimmed shapes of the API's asset payloads; feed an "
+            "asset `id` to `insert_asset`. For the offline 4,320-asset kit registry (no key, no network) use "
+            "`search_assets` instead."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Keyword search terms."},
+                "assetType": {"type": "string", "default": "Model", "description": "searchCategoryType to search within (e.g. Model, Audio, MeshPart, Decal, Animation, Plugin, Video). Ignored when categoryPath is given."},
+                "categoryPath": {"type": "string", "description": "Frontend taxonomy path scoping the search (e.g. 'models'); resolves the asset type server-side."},
+                "userId": {"type": "integer", "description": "Creator user ID scope. Mutually exclusive with groupId."},
+                "groupId": {"type": "integer", "description": "Creator group ID scope. Mutually exclusive with userId."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "Tag filters."},
+                "facets": {"type": "array", "items": {"type": "string"}, "description": "Additional facet keywords."},
+                "minPriceCents": {"type": "integer", "description": "Minimum price filter, in the API's price-cent units (>= 0)."},
+                "maxPriceCents": {"type": "integer", "description": "Maximum price filter, in the API's price-cent units (>= 0)."},
+                "verifiedOnly": {"type": "boolean", "default": False, "description": "Only assets by verified creators."},
+                "sortCategory": {"type": "string", "enum": ["Relevance", "Trending", "Top", "AudioDuration", "CreateTime", "UpdatedTime", "Ratings"], "description": "Result sort category."},
+                "pageNumber": {"type": "integer", "description": "0-based page number. Mutually exclusive with pageToken."},
+                "pageToken": {"type": "string", "description": "Opaque next-page token from a previous response. Mutually exclusive with pageNumber."},
+                "maxPageSize": {"type": "integer", "default": 20, "description": "Results per page (clamped 1-100)."},
+                "apiKey": {"type": "string", "description": "Open Cloud API key with Creator Store read access (defaults to ROBLOX_OPEN_CLOUD_API_KEY)."},
+            },
+        },
+        "annotations": _ann("Search Creator Store Assets (Remote)", read_only=True, destructive=False, idempotent=True),
     },
     {
         "name": "search_assets",
@@ -4247,6 +4311,28 @@ TOOL_SPECS = [
     },
     # --- Group W: Web access (executed on the bridge host, never in Studio) ---
     {
+        "name": "http_get",
+        "description": (
+            "Fetch a Roblox documentation page (the built-in server's `http_get` equivalent): only HTTPS URLs on "
+            "`create.roblox.com` or `developer.roblox.com` are accepted, fetched on the bridge host through the same "
+            "SSRF/redirect/size guards as `web_fetch`, and returned as plain text. Pass `query` to get keyword "
+            "excerpts (up to 8 windows around matches) instead of the whole page — the fastest way to pull one API "
+            "fact out of a long reference page. For arbitrary URLs use `web_fetch`; this tool is deliberately "
+            "docs-scoped. Runs on the bridge host; no Studio peer needed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "HTTPS documentation URL on create.roblox.com or developer.roblox.com."},
+                "query": {"type": "string", "description": "Keyword to excerpt around (case-insensitive). Omit to return the page text."},
+                "maxChars": {"type": "integer", "default": 20000, "description": "Character cap for full-text mode (clamped 1000-60000)."},
+                "timeoutSeconds": {"type": "number", "description": "Fetch timeout in seconds."},
+            },
+            "required": ["url"],
+        },
+        "annotations": _ann("Fetch Roblox Documentation Page", read_only=True, destructive=False, idempotent=True),
+    },
+    {
         "name": "web_fetch",
         "description": (
             "Fetch a public http(s) URL from the *bridge host* and return readable text, Markdown, raw HTML "
@@ -4401,7 +4487,7 @@ TOOLSETS = {
         "undo_redo", "edit_terrain", "insert_asset", "find_and_replace_scripts",
         "batch_write", "build_biome", "build_skybox", "scatter_props",
         "browse_kit", "install_kit_module", "spawn_prefab", "install_template",
-        "search_assets", "import_rbxmx", "export_rbxmx", "install_dropin_system",
+        "search_assets", "search_asset", "import_rbxmx", "export_rbxmx", "install_dropin_system",
         "generate_dungeon_layout", "build_gameplay_mechanic",
         "configure_atmosphere_fx", "build_cutscene_sequence", "build_rig_animation",
         "virtual_studio", "publish_staged_place", "generate_ui_theme_pack",
@@ -4422,7 +4508,7 @@ TOOLSETS = {
         "virtual_studio", "require_fresh",
     )),
     "media": frozenset((
-        "import_image", "import_images_batch", "generate_procedural_image",
+        "import_image", "import_images_batch", "upload_image", "search_asset", "generate_procedural_image",
         "search_assets", "search_cloud_icons", "import_audio",
         "synthesize_sound_effect", "generate_sfx_soundbank", "generate_mesh",
         "image_to_mesh", "spawn_kit_mesh", "kitbash_mesh_prop", "export_geometry",
@@ -4440,7 +4526,7 @@ TOOLSETS = {
         "export_place_rbxlx", "undo_redo", "save_place",
     )),
     "web": frozenset((
-        "web_fetch", "web_search", "web_download", "browser_open", "browser_read",
+        "web_fetch", "web_search", "web_download", "http_get", "browser_open", "browser_read",
         "browser_expand", "browser_screenshot", "youtube_search",
         "youtube_video_info", "youtube_get_transcript",
         "youtube_get_timed_transcript", "youtube_video_frame",
@@ -4597,6 +4683,8 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
     if name == "generate_ui_theme_pack" and not args.get("installInStudio"):
         return True
     if name == "import_ui_from_web" and not args.get("installInStudio"):
+        return True
+    if name == "http_get":
         return True
     if name == "web_fetch":
         return (args.get("method") or "GET").upper() in ("GET", "HEAD")
@@ -5711,6 +5799,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         # run_luau job as a fallback, even if a Studio peer is available.
         return run_luau_check(code=args.get("code"), path=args.get("path"))
 
+    if name == "http_get":
+        return http_get_helper(args)
     if name in ("web_fetch", "web_search", "web_download"):
         # Executed here, on the bridge host: the agent's own egress is irrelevant,
         # and webtools owns every SSRF, size, redirect and method decision.
@@ -6560,6 +6650,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
             output_format=args.get("format", "summary"), section=args.get("section"),
             cursor=int(args.get("cursor", 0)), limit=int(args.get("limit", 50)))
 
+    if name == "search_asset":
+        return search_asset_helper(args)
     if name == "search_assets":
         return search_assets_helper(
             query=args.get("query", ""), asset_type=args.get("assetType", "any"),
@@ -6715,6 +6807,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
             peer_id=peer_id,
         )
 
+    if name == "upload_image":
+        return upload_image_helper(client=client, args=args, peer_id=peer_id)
     if name == "import_image":
         return import_image_helper(client=client, args=args, peer_id=peer_id)
 
@@ -10591,6 +10685,277 @@ def open_cloud_action_helper(args: dict) -> dict:
         if action in _WRITE_ACTIONS:
             return _unknown_outcome(exc)
         raise
+
+
+#: Creator Store search endpoint (Open Cloud, documented request/response shapes).
+_CREATOR_STORE_SEARCH_URL = "https://apis.roblox.com/toolbox-service/v2/assets:search"
+
+#: `sortCategory` values documented for Creator Store search.
+_SEARCH_SORT_CATEGORIES = frozenset({
+    "Relevance", "Trending", "Top", "AudioDuration", "CreateTime", "UpdatedTime", "Ratings",
+})
+
+#: Hosts `http_get` may fetch: Roblox's own documentation surfaces only.
+DOCS_HOSTS = frozenset({"create.roblox.com", "developer.roblox.com"})
+
+
+def _trim_search_value(value, depth=0):
+    """Bound an API payload for tool output: cap string length, list size,
+    dict width, and nesting so one verbose asset cannot flood the result."""
+    if depth > 3:
+        return "..."
+    if isinstance(value, str):
+        return value if len(value) <= 240 else value[:237] + "..."
+    if isinstance(value, list):
+        return [_trim_search_value(v, depth + 1) for v in value[:5]]
+    if isinstance(value, dict):
+        return {str(k): _trim_search_value(v, depth + 1)
+                for k, v in list(value.items())[:24]}
+    return value
+
+
+def _search_creator_store_http(payload, api_key, timeout=30.0):
+    """POST one Creator Store search; return the parsed JSON response."""
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["x-api-key"] = api_key
+    req = urllib.request.Request(_CREATOR_STORE_SEARCH_URL, data=body,
+                                 headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:  # noqa: BLE001 - error detail is best-effort
+            detail = ""
+        raise ValueError(
+            f"Creator Store search failed (HTTP {exc.code}): {detail or exc.reason}") from None
+
+
+def _search_positive_int(args, key):
+    raw = args.get(key)
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"search_asset: {key} must be a positive integer") from None
+    if value <= 0 or isinstance(raw, bool):
+        raise ValueError(f"search_asset: {key} must be a positive integer")
+    return value
+
+
+def search_asset_helper(args: dict) -> dict:
+    """Search the Creator Store remotely (Open Cloud API key required)."""
+    api_key = (args.get("apiKey") or os.environ.get("ROBLOX_OPEN_CLOUD_API_KEY") or "").strip()
+    if not api_key:
+        raise ValueError(
+            "search_asset needs an Open Cloud API key with Creator Store read access: set "
+            "ROBLOX_OPEN_CLOUD_API_KEY or pass `apiKey`. The built-in Studio MCP needs none "
+            "because StudioMCP brokers your Studio sign-in; this bridge cannot. For offline "
+            "no-key search use `search_assets` (pinned kit registry).")
+    user_id = _search_positive_int(args, "userId")
+    group_id = _search_positive_int(args, "groupId")
+    if user_id is not None and group_id is not None:
+        raise ValueError("search_asset: pass only one of userId / groupId")
+    page_number = args.get("pageNumber")
+    page_token = args.get("pageToken")
+    if page_number is not None and page_token:
+        raise ValueError("search_asset: pass only one of pageNumber / pageToken")
+    # Price filters are >= 0 per the API contract (0 is a legal bound).
+    min_price = max_price = None
+    for key, raw in (("minPriceCents", args.get("minPriceCents")),
+                     ("maxPriceCents", args.get("maxPriceCents"))):
+        if raw is not None:
+            try:
+                ivalue = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"search_asset: {key} must be an integer >= 0") from None
+            if ivalue < 0 or isinstance(raw, bool):
+                raise ValueError(f"search_asset: {key} must be an integer >= 0")
+            if key == "minPriceCents":
+                min_price = ivalue
+            else:
+                max_price = ivalue
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise ValueError("search_asset: minPriceCents must not exceed maxPriceCents")
+    sort_category = args.get("sortCategory")
+    if sort_category is not None and sort_category not in _SEARCH_SORT_CATEGORIES:
+        raise ValueError(
+            "search_asset: sortCategory must be one of " + ", ".join(sorted(_SEARCH_SORT_CATEGORIES)))
+    try:
+        page_size = int(args.get("maxPageSize") or 20)
+    except (TypeError, ValueError):
+        raise ValueError("search_asset: maxPageSize must be an integer") from None
+    page_size = max(1, min(page_size, 100))
+
+    payload: dict = {"searchView": "Core", "maxPageSize": page_size}
+    category_path = (args.get("categoryPath") or "").strip()
+    if category_path:
+        payload["categoryPath"] = category_path
+    else:
+        payload["searchCategoryType"] = (args.get("assetType") or "Model").strip() or "Model"
+    if (args.get("query") or "").strip():
+        payload["query"] = args["query"].strip()
+    if user_id is not None:
+        payload["userId"] = user_id
+    if group_id is not None:
+        payload["groupId"] = group_id
+    for key in ("tags", "facets"):
+        raw_list = args.get(key)
+        if raw_list:
+            if not isinstance(raw_list, list):
+                raise ValueError(f"search_asset: {key} must be a list of strings")
+            payload[key] = [str(v) for v in raw_list][:20]
+    if min_price is not None:
+        payload["minPriceCents"] = min_price
+    if max_price is not None:
+        payload["maxPriceCents"] = max_price
+    if args.get("verifiedOnly"):
+        payload["includeOnlyVerifiedCreators"] = True
+    if sort_category:
+        payload["sortCategory"] = sort_category
+    if page_number is not None:
+        try:
+            page_number = int(page_number)
+        except (TypeError, ValueError):
+            raise ValueError("search_asset: pageNumber must be an integer >= 0") from None
+        if page_number < 0:
+            raise ValueError("search_asset: pageNumber must be an integer >= 0")
+        payload["pageNumber"] = page_number
+    if page_token:
+        payload["pageToken"] = str(page_token)
+
+    resp = _search_creator_store_http(payload, api_key)
+    assets = [_trim_search_value(item) for item in (resp.get("creatorStoreAssets") or [])]
+    return {
+        "ok": True,
+        "totalResults": resp.get("totalResults"),
+        "nextPageToken": resp.get("nextPageToken"),
+        "queryCorrection": _trim_search_value(resp.get("queryCorrection")),
+        "filteredKeyword": resp.get("filteredKeyword"),
+        "assets": assets,
+        "appliedScope": {
+            "searchCategoryType": payload.get("searchCategoryType"),
+            "categoryPath": payload.get("categoryPath"),
+            "query": payload.get("query"),
+        },
+    }
+
+
+def upload_image_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """Batch-upload images from URLs through the import_image pipeline."""
+    import re as _re
+
+    urls = args.get("urls")
+    if not isinstance(urls, list) or not urls or not all(
+            isinstance(u, str) and u.strip() for u in urls):
+        raise ValueError("upload_image: `urls` must be a non-empty list of image URL strings")
+    if len(urls) > 10:
+        raise ValueError("upload_image: at most 10 URLs per call — batch the rest in a second call")
+    publish_via = (args.get("publishVia") or "").strip().lower() or (
+        "open_cloud" if (os.environ.get("ROBLOX_OPEN_CLOUD_API_KEY") or "").strip() else "none")
+    if publish_via not in ("none", "open_cloud", "studio"):
+        raise ValueError("upload_image: publishVia must be 'none', 'open_cloud', or 'studio'")
+    results = []
+    by_url = {}
+    used_stems: dict = {}
+    for url in urls:
+        entry_url = url.strip()
+        entry: dict = {"url": entry_url}
+        try:
+            stem = _re.sub(r"[^A-Za-z0-9_\-]", "_",
+                           Path(entry_url.split("?", 1)[0]).stem) or "image"
+            seen = used_stems.get(stem, 0)
+            used_stems[stem] = seen + 1
+            sub: dict = {"imageUrl": entry_url, "publishVia": publish_via}
+            if seen:
+                sub["name"] = f"{stem}-{seen + 1}"
+            for key in ("apiKey", "creatorId", "creatorType", "saveSubdir", "syncAssetsModule"):
+                if args.get(key) is not None:
+                    sub[key] = args[key]
+            if args.get("saveToRepo") is not None:
+                sub["saveToRepo"] = args["saveToRepo"]
+            out = import_image_helper(client, sub, peer_id)
+            entry.update({
+                "ok": True,
+                "name": out.get("name"),
+                "uri": out.get("uri"),
+                "width": out.get("width"),
+                "height": out.get("height"),
+            })
+        except Exception as exc:  # noqa: BLE001 - per-item isolation is the point of the batch
+            entry.update({"ok": False, "error": str(exc)[:300]})
+        results.append(entry)
+        by_url[entry_url] = entry
+    uploaded = sum(1 for r in results if r.get("ok"))
+    return {
+        "ok": uploaded > 0,
+        "uploaded": uploaded,
+        "failed": len(results) - uploaded,
+        "publishVia": publish_via,
+        "results": results,
+        "byUrl": by_url,
+    }
+
+
+def http_get_helper(args: dict) -> dict:
+    """Fetch one Roblox documentation page (docs hosts only), optionally
+    returning keyword excerpts instead of the full text."""
+    from urllib.parse import urlparse
+
+    import webtools  # noqa: PLC0415 - same lazy-import pattern as the web tools
+
+    url = (args.get("url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "") not in DOCS_HOSTS:
+        raise ValueError(
+            "http_get: only HTTPS URLs on create.roblox.com or developer.roblox.com are allowed; "
+            "use `web_fetch` for arbitrary URLs")
+    fetched = webtools.fetch(url, webtools.load_policy(), fmt="text", method="GET",
+                             timeout=args.get("timeoutSeconds"))
+    text = fetched.get("text") or ""
+    out = {
+        "ok": True,
+        "url": fetched.get("url"),
+        "finalUrl": fetched.get("finalUrl"),
+        "status": fetched.get("status"),
+        "contentType": fetched.get("contentType"),
+        "title": fetched.get("title"),
+    }
+    keyword = (args.get("query") or args.get("keyword") or "").strip()
+    if keyword:
+        needle = keyword.lower()
+        excerpts = []
+        start = 0
+        lowered = text.lower()
+        while len(excerpts) < 8:
+            idx = lowered.find(needle, start)
+            if idx < 0:
+                break
+            lo = max(0, idx - 240)
+            hi = min(len(text), idx + len(keyword) + 240)
+            excerpts.append(" ".join(text[lo:hi].split()))
+            start = idx + len(keyword)
+        out.update({
+            "keyword": keyword,
+            "matchCount": lowered.count(needle),
+            "excerpts": excerpts,
+            "textChars": len(text),
+        })
+    else:
+        try:
+            cap = int(args.get("maxChars") or 20000)
+        except (TypeError, ValueError):
+            raise ValueError("http_get: maxChars must be an integer") from None
+        cap = max(1000, min(cap, 60000))
+        out["text"] = text[:cap]
+        out["truncated"] = len(text) > cap or bool(fetched.get("textTruncated"))
+        out["textChars"] = len(text)
+    return out
 
 
 def import_image_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:

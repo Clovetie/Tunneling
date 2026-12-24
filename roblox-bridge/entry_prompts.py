@@ -192,10 +192,10 @@ WHERE EVERYTHING IS — capability map, one entry call each
 - Build/edit: `build_tree`, `set_properties`, `mass_set_properties`,
   `clone_instance`, `reparent_or_rename`, `delete_instance`, `manage_attributes`,
   `manage_tags`, `insert_asset`.
-- Kit (prefer reuse over reinvention): `browse_kit`, `search_assets`,
+- Kit (prefer reuse over reinvention): `browse_kit`, `search_assets`, `search_asset`,
   `search_cloud_icons`, `install_kit_module`, `install_template`, `spawn_prefab`,
   `spawn_kit_mesh`, `install_dropin_system`, `kitbash_mesh_prop`.
-- Art/audio: `import_image`, `import_images_batch`, `generate_procedural_image`,
+- Art/audio: `import_image`, `import_images_batch`, `upload_image`, `generate_procedural_image`,
   `audit_png_assets` (bounded local PNG structure/dimension checks), `import_audio`,
   `audit_wav_quality` (bounded offline PCM signal metrics), `synthesize_sound_effect`,
   `generate_sfx_soundbank`, `build_vfx_emitter`,
@@ -232,7 +232,7 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `export_place_rbxlx`, `import_place_rbxlx`, `export_rbxmx`, `import_rbxmx`,
   `publish_staged_place` (fresh passing preflight for the exact hash, explicit
   confirmation and host API key required; `Published` promotes live).
-- Web (runs on the bridge host): `web_search`, `web_fetch`, `web_download`.
+- Web (runs on the bridge host): `web_search`, `web_fetch`, `web_download`, `http_get`.
 - Anonymous browser/public YouTube (`docs/WEB.md`; requires `BRIDGE_WEB=read`):
   `browser_open`, `browser_read`, `browser_expand`, `browser_screenshot`,
   `youtube_search` (needs `YOUTUBE_API_KEY`),

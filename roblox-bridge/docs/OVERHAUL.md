@@ -147,6 +147,13 @@ Researched against the Dec 2026 ecosystem (built-in MCP `video_capture`/`save_pl
 - **innerHTML audit + chat migration.** The five highest-risk sinks (asset gallery, cloud icons, peers table, jobs table, bus tasks/agents) were audited line-by-line: every interpolation of bridge/peer data already goes through `esc()` or `actData()` JSON encoding, so no live hole was found. The direct-chat renderer (free text from any agent/operator) was migrated to DOM building with `textContent`, preserving structure/classes/styles; remaining sinks stay behind the escaping helpers.
 - **Release mechanics:** 8.1.0 across all stamps (same single-source + targeted-Lua process as 8.0.0), CONNECT v8.1 note, CHANGELOG entry, FACTS regenerated (131 tools / 16 resources).
 
+## v8.3.0 tranche: closing the implementable parity rows (2026-12-24)
+
+- **`search_asset`** — remote Creator Store search against the documented Open Cloud shape (`POST /toolbox-service/v2/assets:search`: assetType/categoryPath, user/group scope, tags/facets, price cents, sortCategory enum, paging), responses trimmed to bounded shapes. API key required (stated plainly in spec + error); the offline `search_assets` remains the no-key path.
+- **`upload_image`** — URL batch (1–10) over the existing `import_image` pipeline with per-item failure isolation, stem de-duplication, URL→result map, and env-aware `publishVia` default. Confirmation-gated like `import_image`.
+- **`http_get`** — docs-scoped fetch (HTTPS `create.roblox.com`/`developer.roblox.com` only) over `webtools.fetch`, with keyword excerpts or capped full text; read-only in the tool oracle by explicit case.
+- All three registered in toolsets (build/media/web), named in the entry brief (test-enforced), and covered by 14 new research tests with stubbed transports (no network in gates). Matrix rows in ECOSYSTEM.md updated Partial → Have with key caveats recorded. Tools 132 → 135; stamps 8.3.0.
+
 ## v8.2.0 tranche: built-in parity audit + character_navigation (2026-12-24)
 
 - **Parity audit against the official page.** Every tool/feature on *Connect to the Roblox Studio MCP server* (33 tools) was diffed against the 131-tool surface with evidence from code, and recorded as a have / partial / missing-official-only matrix in ECOSYSTEM.md. Headline: core scripting/exploration/playtest/save/feedback surface is at parity; the gaps are (a) official-only by construction (cloud AI generation, `list_place`, `open_place`/`close_place`, keyless Open Cloud — all need the StudioMCP process or a plugin API that does not exist), and (b) partials with named missing pieces (native mp4 video, URL-batch `upload_image`, remote `search_asset`, docs-scoped `http_get`, destination of `submit_feedback`).

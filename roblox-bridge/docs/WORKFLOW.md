@@ -1,6 +1,6 @@
 # WORKFLOW — the canvas, push/pull control and the review loop
 
-_Applies to bridge `8.2.0`. Model: `roblox-bridge/workflow_core.py`. UI:
+_Applies to bridge `8.3.0`. Model: `roblox-bridge/workflow_core.py`. UI:
 `roblox-bridge/static/workflow_canvas.js` (Control Center **Workflow**) and `roblox-bridge/static/facility.js` (**Facility**).
 Tests: `roblox-bridge/test_workflow_core.py` (49 tests), plus the canvas and Facility checks in
 `roblox-bridge/tools/dashboard_harness.js` (38 checks)._

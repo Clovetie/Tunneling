@@ -4,6 +4,18 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.3.0 (2026-12-24)
+
+### Added
+- **`search_asset` (remote Creator Store search)** — queries `POST apis.roblox.com/toolbox-service/v2/assets:search` with the documented request shape: keyword, `assetType` (default Model) or taxonomy `categoryPath`, `userId`/`groupId` creator scope, tags/facets, price-cent bounds, verified-creators filter, `sortCategory`, and pageNumber/pageToken paging; responses are trimmed before returning. Requires an Open Cloud API key with Creator Store read access (`ROBLOX_OPEN_CLOUD_API_KEY` or `apiKey`) — the caveat vs the built-in server (which brokers Studio sign-in) is stated in the tool description and the error message. `search_assets` remains the offline no-key kit-registry search. Read-only.
+- **`upload_image` (URL-batch upload)** — uploads 1–10 image URLs through the `import_image` pipeline (SSRF-guarded fetch, repo install with batch-de-duplicated names) with per-item failure isolation and a URL→result map. `publishVia` defaults to `open_cloud` when `ROBLOX_OPEN_CLOUD_API_KEY` is set, else local-only; `'studio'` publishes live via the plugin. Confirmation-gated alongside `import_image`.
+- **`http_get` (docs-scoped fetch)** — HTTPS-only `create.roblox.com`/`developer.roblox.com` fetch over the `webtools` guarded path, returning plain text or up to 8 keyword excerpts (match count + windows) for pulling single facts out of long reference pages. `web_fetch` remains the general-web tool. Read-only.
+
+Tools: 132 → 135. The ECOSYSTEM parity matrix rows for all three move from Partial to Have (with the API-key caveat recorded); what remains partial is official-only by construction.
+
+### Compatibility notes
+- Release stamps move to `8.3.0` (bridge, plugin, mock, launcher, workflow, facility). Three additive tools; no schema changes to existing tools.
+
 ## 8.2.0 (2026-12-24)
 
 ### Added

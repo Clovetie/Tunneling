@@ -236,7 +236,7 @@ class TestV7ReleasePackagingAndGate(unittest.TestCase):
 
                 def do_GET(self):
                     if self.path == "/api/health":
-                        self._send({"version": "8.2.0", "mcp_tools": 110, "authMode": "token"})
+                        self._send({"version": "8.3.0", "mcp_tools": 110, "authMode": "token"})
                     elif self.path == "/api/peers":
                         self._send({"peers": [
                             {"peerId": "srv-1", "dm": "server", "online": True, "busy": False},
@@ -253,7 +253,7 @@ class TestV7ReleasePackagingAndGate(unittest.TestCase):
                     args = params.get("arguments") or {}
                     seq[0] += 1
                     if tool == "bridge_ops":
-                        payload = {"version": "8.2.0", "ok": True, "note": f"Bearer {secret}"}
+                        payload = {"version": "8.3.0", "ok": True, "note": f"Bearer {secret}"}
                         self._send({"result": {"isError": False, "content": [{"text": json.dumps(payload)}]}})
                     elif tool == "execute_luau" and args.get("timeout") == 3:
                         payload = {"ok": False, "code": "probe_timeout", "auditSeq": seq[0], "error": f"timeout {secret}"}

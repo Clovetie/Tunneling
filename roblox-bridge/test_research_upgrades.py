@@ -210,7 +210,7 @@ class TestTunnelDoctor(unittest.TestCase):
         state = self._state()
         state.tunnel.public_url = "https://example.trycloudflare.com"
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.2.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.3.0)"})
         doctor = state.tunnel_report()["doctor"]
         self.assertTrue(doctor["publicReady"])
         health = next(c for c in doctor["checks"] if c["id"] == "publicHealth")
@@ -224,7 +224,7 @@ class TestTunnelDoctor(unittest.TestCase):
     def test_quick_tunnel_url_stability_warns_about_rotation(self):
         state = self._state()
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.2.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.3.0)"})
         state.tunnel.public_url = "https://example-quick.trycloudflare.com"
         checks = {c["id"]: c for c in state.tunnel_report()["doctor"]["checks"]}
         self.assertIn("urlStability", checks)
@@ -657,6 +657,238 @@ class TestCharacterNavigationV82(unittest.TestCase):
         self.assertFalse(out["arrived"])
         self.assertEqual(out["reason"], "not_playing")
         self.assertTrue(any("start a playtest" in w for w in out["warnings"]))
+
+
+class TestSearchAssetV83(unittest.TestCase):
+    """v8.3: remote Creator Store search (Open Cloud, API key required)."""
+
+    def _patch_transport(self, response=None, calls=None):
+        from unittest import mock
+
+        def fake(payload, api_key, timeout=30.0):
+            if calls is not None:
+                calls.append({"payload": payload, "api_key": api_key})
+            return response or {"totalResults": 0, "creatorStoreAssets": []}
+
+        return mock.patch.object(mcp_core, "_search_creator_store_http", fake)
+
+    def test_spec_is_read_only(self):
+        spec = next(t for t in mcp_core.TOOL_SPECS if t["name"] == "search_asset")
+        self.assertTrue(spec["annotations"]["readOnlyHint"])
+        self.assertTrue(mcp_core.is_tool_call_read_only("search_asset", {}))
+
+    def test_requires_api_key(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": ""}):
+            with self.assertRaises(ValueError):
+                mcp_core.search_asset_helper({"query": "castle"})
+
+    def test_payload_shape_and_response_trimming(self):
+        from unittest import mock
+
+        calls = []
+        response = {
+            "totalResults": 7,
+            "nextPageToken": "tok2",
+            "creatorStoreAssets": [
+                {"asset": {"id": 123, "name": "x" * 500},
+                 "creator": {"name": "Builderman"}},
+            ],
+        }
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "test-key"}):
+            with self._patch_transport(response, calls):
+                out = mcp_core.search_asset_helper(
+                    {"query": "castle", "maxPageSize": 500})
+        self.assertEqual(len(calls), 1)
+        payload = calls[0]["payload"]
+        self.assertEqual(payload["searchCategoryType"], "Model")
+        self.assertEqual(payload["query"], "castle")
+        self.assertEqual(payload["maxPageSize"], 100)
+        self.assertEqual(payload["searchView"], "Core")
+        self.assertEqual(out["totalResults"], 7)
+        self.assertEqual(out["nextPageToken"], "tok2")
+        trimmed_name = out["assets"][0]["asset"]["name"]
+        self.assertLess(len(trimmed_name), 500)
+        self.assertTrue(trimmed_name.endswith("..."))
+
+    def test_category_path_suppresses_asset_type(self):
+        from unittest import mock
+
+        calls = []
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "test-key"}):
+            with self._patch_transport(calls=calls):
+                mcp_core.search_asset_helper({"categoryPath": "audio", "assetType": "Model"})
+        self.assertEqual(calls[0]["payload"]["categoryPath"], "audio")
+        self.assertNotIn("searchCategoryType", calls[0]["payload"])
+
+    def test_validation_rejects_bad_combinations_before_any_call(self):
+        from unittest import mock
+
+        calls = []
+        bad = [
+            {"query": "x", "userId": 1, "groupId": 2},
+            {"query": "x", "minPriceCents": 10, "maxPriceCents": 5},
+            {"query": "x", "minPriceCents": -1},
+            {"query": "x", "sortCategory": "Cheapest"},
+            {"query": "x", "pageNumber": 1, "pageToken": "tok"},
+            {"query": "x", "userId": 0},
+        ]
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "test-key"}):
+            with self._patch_transport(calls=calls):
+                for args in bad:
+                    with self.subTest(args=args):
+                        with self.assertRaises(ValueError):
+                            mcp_core.search_asset_helper(args)
+        self.assertEqual(calls, [])
+
+    def test_zero_price_bound_is_legal(self):
+        from unittest import mock
+
+        calls = []
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "test-key"}):
+            with self._patch_transport(calls=calls):
+                mcp_core.search_asset_helper({"query": "free", "minPriceCents": 0, "maxPriceCents": 0})
+        self.assertEqual(calls[0]["payload"]["minPriceCents"], 0)
+        self.assertEqual(calls[0]["payload"]["maxPriceCents"], 0)
+
+
+class TestUploadImageV83(unittest.TestCase):
+    """v8.3: URL-batch image upload through the import_image pipeline."""
+
+    def _patch_import(self, calls):
+        from unittest import mock
+
+        def fake_import(client, sub, peer_id=None):
+            calls.append(dict(sub))
+            if "bad" in sub["imageUrl"]:
+                raise ValueError("boom: unreachable")
+            return {"name": sub.get("name") or "stem",
+                    "uri": "rbxasset://arena_assets/imported/stem.png",
+                    "width": 8, "height": 8}
+
+        return mock.patch.object(mcp_core, "import_image_helper", fake_import)
+
+    def test_spec_gated_not_read_only(self):
+        spec = next(t for t in mcp_core.TOOL_SPECS if t["name"] == "upload_image")
+        self.assertFalse(spec["annotations"]["readOnlyHint"])
+        self.assertIn("upload_image", mcp_core.CONFIRM_GATED_TOOLS)
+
+    def test_validation(self):
+        calls = []
+        bad = [
+            {},
+            {"urls": []},
+            {"urls": ["https://img.example.com/a.png"] * 11},
+            {"urls": ["https://img.example.com/a.png"], "publishVia": "carrier-pigeon"},
+            {"urls": [""]},
+        ]
+        with self._patch_import(calls):
+            for args in bad:
+                with self.subTest(args=args):
+                    with self.assertRaises(ValueError):
+                        mcp_core.upload_image_helper(StubClient(), args)
+        self.assertEqual(calls, [])
+
+    def test_mixed_batch_isolates_failures_and_dedupes_stems(self):
+        from unittest import mock
+
+        calls = []
+        urls = [
+            "https://img.example.com/icons/coin.png",
+            "https://img.example.com/bad.png",
+            "https://other.example.com/coin.png?size=2",
+        ]
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": ""}):
+            with self._patch_import(calls):
+                out = mcp_core.upload_image_helper(StubClient(), {"urls": urls})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["uploaded"], 2)
+        self.assertEqual(out["failed"], 1)
+        self.assertEqual(set(out["byUrl"]), set(urls))
+        self.assertFalse(out["byUrl"]["https://img.example.com/bad.png"]["ok"])
+        self.assertEqual(calls[2].get("name"), "coin-2")
+
+    def test_publish_via_defaults_from_env_key(self):
+        from unittest import mock
+
+        urls = ["https://img.example.com/a.png"]
+        calls = []
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": ""}):
+            with self._patch_import(calls):
+                out = mcp_core.upload_image_helper(StubClient(), {"urls": urls})
+        self.assertEqual(out["publishVia"], "none")
+        self.assertEqual(calls[0]["publishVia"], "none")
+        calls = []
+        with mock.patch.dict(os.environ, {"ROBLOX_OPEN_CLOUD_API_KEY": "test-key"}):
+            with self._patch_import(calls):
+                out = mcp_core.upload_image_helper(StubClient(), {"urls": urls})
+        self.assertEqual(out["publishVia"], "open_cloud")
+        self.assertEqual(calls[0]["publishVia"], "open_cloud")
+
+
+class TestHttpGetV83(unittest.TestCase):
+    """v8.3: docs-scoped http_get (allowlist + keyword excerpts)."""
+
+    TEXT = ("The root part must be anchored. " * 3
+            + "Alpha beta GAMMA delta. "
+            + ("filler sentence here. " * 40)
+            + "Another GAMMA mention at the end.")
+
+    def _patch_fetch(self, calls):
+        from unittest import mock
+        import webtools
+
+        def fake_fetch(url, policy=None, **kw):
+            calls.append(url)
+            return {"ok": True, "url": url, "finalUrl": url, "status": 200,
+                    "contentType": "text/html", "title": "Docs",
+                    "text": self.TEXT, "textTruncated": False}
+
+        return mock.patch.object(webtools, "fetch", fake_fetch)
+
+    def test_spec_is_read_only(self):
+        spec = next(t for t in mcp_core.TOOL_SPECS if t["name"] == "http_get")
+        self.assertTrue(spec["annotations"]["readOnlyHint"])
+        self.assertTrue(mcp_core.is_tool_call_read_only("http_get", {}))
+
+    def test_allowlist_refuses_before_fetch(self):
+        calls = []
+        bad_urls = [
+            "https://example.com/docs",
+            "http://create.roblox.com/docs/x",
+            "https://create.roblox.com.evil.example/docs",
+            "not a url",
+        ]
+        with self._patch_fetch(calls):
+            for url in bad_urls:
+                with self.subTest(url=url):
+                    with self.assertRaises(ValueError):
+                        mcp_core.http_get_helper({"url": url})
+        self.assertEqual(calls, [])
+
+    def test_keyword_excerpts(self):
+        calls = []
+        with self._patch_fetch(calls):
+            out = mcp_core.http_get_helper({
+                "url": "https://create.roblox.com/docs/reference/engine/classes/Part",
+                "query": "gamma",
+            })
+        self.assertEqual(out["matchCount"], 2)
+        self.assertEqual(len(out["excerpts"]), 2)
+        self.assertTrue(any("GAMMA" in e for e in out["excerpts"]))
+        self.assertEqual(out["textChars"], len(self.TEXT))
+
+    def test_full_text_cap(self):
+        calls = []
+        with self._patch_fetch(calls):
+            out = mcp_core.http_get_helper({
+                "url": "https://developer.roblox.com/en-us/api-reference/class/Part",
+                "maxChars": 1000,
+            })
+        self.assertLessEqual(len(out["text"]), 1000)
+        self.assertTrue(out["truncated"])
+        self.assertEqual(out["title"], "Docs")
 
 
 if __name__ == "__main__":

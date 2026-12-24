@@ -137,11 +137,11 @@ server* (33 documented tools plus platform features). Verdicts:
 | `character_navigation` (MoveTo + speed multiplier) | `character_navigation` (v8.2.0) | Have |
 | `screen_capture` (native viewport PNG; playtest video) | `capture_viewport` (software render + native host capture) and `record_playtest_frames` (bounded frame sequence + SHA-256 manifest). True native mp4 video is missing: the plugin has no video encoder. | Partial |
 | `user_keyboard_input`, `user_mouse_input` | `simulate_input` (VirtualInput steps: press/keydown/keyup/type, mouse move/click/drag/wheel, touch) | Have (different step vocabulary) |
-| `http_get` (docs-allowlisted fetch + keyword search) | `web_fetch` (general SSRF-guarded web fetch; a superset of reach, but not docs-scoped and with no in-page keyword search) | Partial |
+| `http_get` (docs-allowlisted fetch + keyword search) | `http_get` (v8.3.0): HTTPS-only `create.roblox.com`/`developer.roblox.com`, keyword excerpts or capped full text over the SSRF-guarded fetch path (`webtools.fetch`); `web_fetch` remains the general-web tool | Have |
 | `insert_asset` (numeric ID; models/meshes/images/audio/video/animations/packages) | `insert_asset` by numeric ID, script-stripping by default | Have |
-| `upload_image` (URL batch → asset-ID map, no API key) | `import_image` handles one image from file/base64/URL/repo/procedural with local, EditableImage, `CreateAssetAsync`, or Open Cloud (API-key) publishing; `import_images_batch` covers directories, not URL batches | Partial |
+| `upload_image` (URL batch → asset-ID map, no API key) | `upload_image` (v8.3.0): URL batch (1–10) through the `import_image` pipeline with per-item failure isolation and a URL→result map. Cloud `rbxassetid://` publishing needs an Open Cloud API key (or live Studio `CreateAssetAsync`); the built-in's session-auth upload remains the difference | Have (key caveat) |
 | `store_image` (local file → URI for generation tools) | `import_image` returns usable URIs, but no AI generation tool here consumes reference URIs | Partial |
-| `search_asset` (Creator Store + user/group/universe inventory; type/price/tags/scope filters) | `search_assets` (offline pinned 4,320-asset kit registry) + `search_cloud_icons`. Remote catalog search is unimplemented; the documented endpoint is Creator Store search (`POST /toolbox-service/v2/assets:search` on `apis.roblox.com`) — a candidate once request shape and key scope are verified | Partial |
+| `search_asset` (Creator Store + user/group/universe inventory; type/price/tags/scope filters) | `search_asset` (v8.3.0): remote Creator Store search via `POST /toolbox-service/v2/assets:search` with the documented request shape (asset type/categoryPath, user/group scope, tags, price cents, sort category, paging), trimmed response shaping; `search_assets` remains the offline no-key kit search. An Open Cloud API key is required (the built-in brokers Studio sign-in instead) | Have (key caveat) |
 | `generate_mesh` (text prompt → textured AI mesh) | `generate_mesh` is deterministic and seed-based (12 prop kinds, offline, EditableMesh in Studio); no text prompt or AI texture | Partial |
 | `generate_animation` (text prompt → R15 Animation asset; R6→R15 convert; ≤10s) | `build_rig_animation` authors Motor6D keyframe code (explicitly not an uploaded Animation asset); no prompt generation or R6→R15 conversion | Partial |
 | `wait_job_finished` (procedural-model job) | MCP Tasks extension (`tasks/get|update|cancel`) polls any long tool; there is no procedural-generation job to wait on | Partial |
@@ -156,11 +156,13 @@ server* (33 documented tools plus platform features). Verdicts:
 | Quick connect + connected-client indicator | Built-in Assistant UI; ours is the launcher menu + Control Center (different server, different surface) | N/A |
 | Teleport playtest automation (teleport mid-playtest, read destination output, fix issues) | No dedicated tool or flow; not attempted via `execute_luau` either — Studio teleport testing has its own documented limits | Missing |
 
-Open candidates from this matrix, in expected-value order: remote
-`search_asset` (endpoint identified above; needs request-shape verification
-and an API-key scope decision), URL-batch `upload_image` on top of
-`import_image`, and a docs-scoped `http_get` mode on `web_fetch`. The
-official-only rows are closed unless Roblox exposes a plugin-reachable API.
+The three candidates named at audit time — remote `search_asset`,
+URL-batch `upload_image`, and docs-scoped `http_get` — shipped in v8.3.0
+(each with its API-key caveat stated in the row above). What remains
+partial is official-only by construction: AI generation, native video,
+`submit_feedback` destination, subagent spawning, and the place-listing /
+open / close lifecycle. Those rows stay closed unless Roblox exposes a
+plugin-reachable API.
 
 ## What this repo deliberately does not do
 
