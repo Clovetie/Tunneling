@@ -222,7 +222,7 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `audit_luau_api_compatibility` (curated legacy Roblox API migration scan),
   `de_slop_audit`, `audit_kit_integrity`.
 - Playtest and plugin: `start_stop_play`, `run_playtest_scenario`,
-  `simulate_input`, `manage_device_simulator`, `run_studio_tests`,
+  `simulate_input`, `character_navigation`, `manage_device_simulator`, `run_studio_tests`,
   `run_testez_suite`, `get_console_output`, `manage_plugin_and_playtest`.
 - Virtual drafts/animation: `virtual_studio` creates, statically checks, previews
   and exports an offline place draft (not Roblox physics/replication); `build_rig_animation`

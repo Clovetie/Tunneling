@@ -1,5 +1,18 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
+> **v8.2 note (2026-12-24):** the bridge is now `8.2.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: `character_navigation` — the built-in Studio MCP parity tool that
+> walks a live playtest character to a position or instance path via `Humanoid:MoveTo`
+> with an optional WalkSpeed multiplier (arrived/reason/distance/duration reported, original
+> WalkSpeed always restored, honest `not_playing` outside a playtest). Also in this release:
+> `setup.py --write-mcp` writes both MCP config dialects for VS Code (`.mcp.json` +
+> `.vscode/mcp.json`) — see `roblox-bridge/docs/VS_CODE.md` — and `docs/ECOSYSTEM.md` gains a
+> full parity matrix against the official Studio MCP tool list (have / partial /
+> missing-official-only, with the missing parts stated plainly).
+> Current surface: **132 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
 > **v8.1 note (2026-12-24):** the bridge is now `8.1.0`, and so is the `ArenaBridge.lua`
 > Studio plugin. New: MCP Apps views (SEP-1865) — `capture_viewport`,
 > `record_playtest_frames`, and `workflow_board` results carry `_meta.ui` pointing at

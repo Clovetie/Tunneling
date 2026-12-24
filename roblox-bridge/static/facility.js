@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '8.1.0';
+  const VERSION = '8.2.0';
   const POLL_MS = 6000;
   const MANAGER_STORAGE_KEY = 'arena_facility_manager_v1';
   const FACILITY_RISK_PE = { ZAYIN: 4, TETH: 8, HE: 14, WAW: 22, ALEPH: 32 };

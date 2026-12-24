@@ -110,6 +110,58 @@ Last checked: 2026-12-24.
   POSTed (HMAC-signed) to operator systems via `bridge_ops` webhook actions,
   a pattern borrowed from chat-ops integrations around other MCP servers.
 
+## Built-in Studio MCP parity matrix (checked 2026-12-24)
+
+Diffed against the current Creator Hub page *Connect to the Roblox Studio MCP
+server* (33 documented tools plus platform features). Verdicts:
+
+- **Have** — same job, same or better surface here.
+- **Partial** — a real equivalent exists but a named part of the official
+  behaviour is missing; the missing part is stated, not smoothed over.
+- **Missing (official-only)** — requires Roblox's own server process, the
+  Studio session's user auth, a cloud AI service, or a plugin API that does
+  not exist. Noted so nobody re-derives it.
+
+| Official tool / feature | This bridge | Verdict |
+|---|---|---|
+| `script_read` (line ranges) | `script_read` | Have |
+| `multi_edit` (creates missing script; Edit DM) | `multi_edit` (+`createIfMissing`) | Have |
+| `script_search`, `script_grep` | same names | Have |
+| `execute_luau` (`datamodel_type`) | `execute_luau` (`dm`: edit/server/client) | Have |
+| `search_game_tree`, `inspect_instance` | same names (+`survey_place`, attributes/tags) | Have |
+| `get_studio_state`, `start_stop_play`, `get_console_output` | same names; console has a `sinceIndex` cursor | Have |
+| `save_place` (version note; never publishes) | `save_place` with note + Saved/NotNeeded/NeedsUserAction/Busy/Failed statuses (v8.0.0) | Have |
+| `list_roblox_studios` | `list_studios` (peer + DataModel registry, place IDs) | Have |
+| `skill` | `search_skills` / `apply_skill` / `skill://{name}` (35 bundled skills) | Have |
+| `studio_id` on every call | `dm` + `peerId` per call | Have (different parameter names; do not mix servers' arguments) |
+| `character_navigation` (MoveTo + speed multiplier) | `character_navigation` (v8.2.0) | Have |
+| `screen_capture` (native viewport PNG; playtest video) | `capture_viewport` (software render + native host capture) and `record_playtest_frames` (bounded frame sequence + SHA-256 manifest). True native mp4 video is missing: the plugin has no video encoder. | Partial |
+| `user_keyboard_input`, `user_mouse_input` | `simulate_input` (VirtualInput steps: press/keydown/keyup/type, mouse move/click/drag/wheel, touch) | Have (different step vocabulary) |
+| `http_get` (docs-allowlisted fetch + keyword search) | `web_fetch` (general SSRF-guarded web fetch; a superset of reach, but not docs-scoped and with no in-page keyword search) | Partial |
+| `insert_asset` (numeric ID; models/meshes/images/audio/video/animations/packages) | `insert_asset` by numeric ID, script-stripping by default | Have |
+| `upload_image` (URL batch → asset-ID map, no API key) | `import_image` handles one image from file/base64/URL/repo/procedural with local, EditableImage, `CreateAssetAsync`, or Open Cloud (API-key) publishing; `import_images_batch` covers directories, not URL batches | Partial |
+| `store_image` (local file → URI for generation tools) | `import_image` returns usable URIs, but no AI generation tool here consumes reference URIs | Partial |
+| `search_asset` (Creator Store + user/group/universe inventory; type/price/tags/scope filters) | `search_assets` (offline pinned 4,320-asset kit registry) + `search_cloud_icons`. Remote catalog search is unimplemented; the documented endpoint is Creator Store search (`POST /toolbox-service/v2/assets:search` on `apis.roblox.com`) — a candidate once request shape and key scope are verified | Partial |
+| `generate_mesh` (text prompt → textured AI mesh) | `generate_mesh` is deterministic and seed-based (12 prop kinds, offline, EditableMesh in Studio); no text prompt or AI texture | Partial |
+| `generate_animation` (text prompt → R15 Animation asset; R6→R15 convert; ≤10s) | `build_rig_animation` authors Motor6D keyframe code (explicitly not an uploaded Animation asset); no prompt generation or R6→R15 conversion | Partial |
+| `wait_job_finished` (procedural-model job) | MCP Tasks extension (`tasks/get|update|cancel`) polls any long tool; there is no procedural-generation job to wait on | Partial |
+| `subagent` (explore/playtest autonomous subagents) | `agent_bus` + `workflow_board` coordinate many already-running agents (push/pull/claim/review); a bridge cannot spawn LLM subagents — the MCP client does that spawning | Partial |
+| `submit_feedback` (to Roblox; never includes source/credentials) | `bridge_ops` feedback files a report into operator chat + audit. Destination differs by design: ours goes to the operator, theirs to the Roblox team; no public endpoint exists to replicate theirs | Partial |
+| `generate_material` (AI material variants) | — | Missing (official-only cloud AI) |
+| `generate_procedural_model` (primitive assemblies from prompts/reference images/custom schemas) | Nearest neighbours are `build_tree`, `spawn_prefab`, and seeded `generate_mesh`; the ProceduralModel generation service is not reachable from a plugin | Missing (official-only) |
+| `generate_avatar` (prompt → rigged R15 avatar + clothing) | `image_to_mesh` builds an image-driven humanoid rig mesh; it is not avatar generation | Missing (official-only) |
+| `list_place` (start-page lists: recents, owned, group, shared, templates, local files) | `list_studios` lists *open* instances/peers only; enumerating start-page places needs the built-in server process and user auth | Missing (official-only) |
+| `open_place`, `close_place` | Plugins cannot open/close places (see v8.0.0 alignment above); headless Studio is the route | Missing (official-only) |
+| Open Cloud calls without an API key (via Studio MCP) | `open_cloud_action` / `publish_staged_place` require `ROBLOX_OPEN_CLOUD_API_KEY`; the built-in server brokers the Studio session's own auth | Missing (official-only) |
+| Quick connect + connected-client indicator | Built-in Assistant UI; ours is the launcher menu + Control Center (different server, different surface) | N/A |
+| Teleport playtest automation (teleport mid-playtest, read destination output, fix issues) | No dedicated tool or flow; not attempted via `execute_luau` either — Studio teleport testing has its own documented limits | Missing |
+
+Open candidates from this matrix, in expected-value order: remote
+`search_asset` (endpoint identified above; needs request-shape verification
+and an API-key scope decision), URL-batch `upload_image` on top of
+`import_image`, and a docs-scoped `http_get` mode on `web_fetch`. The
+official-only rows are closed unless Roblox exposes a plugin-reachable API.
+
 ## What this repo deliberately does not do
 
 - **Replace the built-in server.** Roblox's cloud generation tools

@@ -4,6 +4,17 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.2.0 (2026-12-24)
+
+### Added
+- **`character_navigation` (built-in parity)** — moves a running playtest's player character to a world position (`targetPosition {x,y,z}`) or an instance path (`targetPath`: BasePart position or Model PrimaryPart) via the Client Humanoid's `MoveTo`, with a WalkSpeed `speedMultiplier` (clamped 0.1–8) that is always restored afterwards. The call waits for arrival (within 3 studs), death, or the bounded budget (`timeoutSeconds`, clamped 5–120) and reports `arrived` / `reason` / `distance` / `durationMs` / start+end positions. Outside a playtest it returns an honest `not_playing` instead of pretending. Confirmation-gated alongside `simulate_input`; registered in the `studio` toolset. Tools: 131 → 132.
+
+### Documentation
+- **Built-in Studio MCP parity matrix** (`docs/ECOSYSTEM.md`) — every tool and platform feature on the official *Connect to the Roblox Studio MCP server* page diffed against this bridge with have / partial / missing-official-only verdicts. Closed as official-only (plugin API or StudioMCP-process auth required): AI generation (`generate_material`, `generate_procedural_model`, `generate_avatar`), `list_place`, `open_place`/`close_place`, and keyless Open Cloud. Open candidates recorded: remote `search_asset` (Creator Store search endpoint identified), URL-batch `upload_image`, docs-scoped `http_get` mode.
+
+### Compatibility notes
+- Release stamps move to `8.2.0` (bridge, plugin, mock, launcher, workflow, facility). One additive tool; no schema changes to existing tools.
+
 ## Unreleased
 
 ### Fixed

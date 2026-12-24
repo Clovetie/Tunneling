@@ -37,7 +37,7 @@ TOKEN = os.environ.get("BRIDGE_TOKEN") or PLACEHOLDER_TOKEN
 #: ArenaBridge.lua: the mock stands in for that plugin, reports this as its
 #: `pluginVersion` in every info result, and registers it as `pv` like the real
 #: one does — which is what /api/peers and the studio strip display.
-PLUGIN_VERSION = os.environ.get("MOCK_PLUGIN_VERSION", "8.1.0")
+PLUGIN_VERSION = os.environ.get("MOCK_PLUGIN_VERSION", "8.2.0")
 
 PLACE = os.environ.get("MOCK_PLACE", "DemoPlace (simulated Studio v%s)" % PLUGIN_VERSION)
 # The engine build the mock pretends to be, reported by playtest_caps. Real
@@ -1357,6 +1357,9 @@ class MockWorld:
         if kind == "virtual_input":
             return self.job_virtual_input(p, effective_dm)
 
+        if kind == "character_navigation":
+            return self.job_character_navigation(p, effective_dm)
+
         if kind == "device_simulator":
             if effective_dm not in ("edit", "client"):
                 raise RuntimeError(
@@ -1496,6 +1499,28 @@ class MockWorld:
             "focused": self.input_state.get("focused"),
             "holdMs": hold_ms,
             "settleMs": float(p.get("settleMs") or 150.0),
+        }
+
+    def job_character_navigation(self, p: dict, effective_dm: str) -> dict:
+        # Humanoid:MoveTo exists only on a running client's character: refuse
+        # rather than pretend, mirroring job_virtual_input.
+        if not self._playtest_live():
+            return {"ok": False, "arrived": False, "reason": "not_playing", "dm": effective_dm}
+        target = p.get("targetPosition") or p.get("targetPath")
+        self.logs.append({
+            "type": "Output",
+            "message": f"mock: character navigation -> {target}",
+            "timestamp": time.time(),
+        })
+        return {
+            "ok": True,
+            "arrived": True,
+            "reason": "arrived",
+            "distance": 0.0,
+            "durationMs": 0,
+            "speedMultiplier": float(p.get("speedMultiplier") or 1),
+            "dm": effective_dm,
+            "target": target,
         }
 
     def _device_snapshot(self) -> dict:

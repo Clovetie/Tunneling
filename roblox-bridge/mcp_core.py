@@ -248,7 +248,7 @@ CONFIRM_GATED_TOOLS = (
     "import_rbxmx", "import_place_rbxlx", "install_dropin_system", "install_template",
     "install_kit_module", "spawn_prefab", "drift_and_sync", "manage_snapshots",
     "open_cloud_action", "publish_staged_place", "build_rig_animation",
-    "start_stop_play", "run_studio_tests", "simulate_input",
+    "start_stop_play", "run_studio_tests", "simulate_input", "character_navigation",
     "undo_redo",
     # Saving writes the place to disk/Team Create: state-changing enough to gate.
     "save_place",
@@ -281,6 +281,7 @@ JOB_KIND_TOOL = {
     "batch_write": "batch_write",
     "build": "build_tree",
     "camera": "manage_camera",
+    "character_navigation": "character_navigation",
     "clone_instance": "clone_instance",
     "compare_instances": "compare_instances",
     "console": "get_console_output",
@@ -3329,6 +3330,55 @@ TOOL_SPECS = [
         "annotations": _ann("Simulate Real Playtest Input (VirtualInput)", read_only=False, destructive=False, idempotent=False),
     },
     {
+        "name": "character_navigation",
+        "description": (
+            "Move a running playtest's player character to a world position or an instance path (the built-in "
+            "Studio MCP `character_navigation` equivalent), driving the Client Humanoid with `Humanoid:MoveTo` "
+            "plus an optional WalkSpeed multiplier. Give exactly one of `targetPosition` {x, y, z} or "
+            "`targetPath` (a BasePart's position, or a Model's PrimaryPart). The call waits until the character "
+            "arrives (within 3 studs), dies/stops, or the bounded budget expires; the original WalkSpeed is "
+            "always restored, and the result reports arrived/reason/distance/duration for the leg. Requires a "
+            "live playtest (`start_stop_play` first): in Edit mode it returns `not_playing` instead of "
+            "pretending. For keyboard-driven walking through VirtualInput (WASD held like hardware), use "
+            "`simulate_input` instead."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "targetPosition": {
+                    "type": "object",
+                    "description": "World-space destination {x, y, z} (all three required, finite numbers). Mutually exclusive with targetPath.",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                        "z": {"type": "number"},
+                    },
+                },
+                "targetPath": {
+                    "type": "string",
+                    "description": "DataModel path of the destination (BasePart position, or Model PrimaryPart). Mutually exclusive with targetPosition.",
+                },
+                "speedMultiplier": {
+                    "type": "number",
+                    "default": 1,
+                    "description": "WalkSpeed multiplier for the leg (clamped 0.1 to 8); the original WalkSpeed is restored afterwards.",
+                },
+                "timeoutSeconds": {
+                    "type": "number",
+                    "default": 30,
+                    "description": "Budget in seconds for the leg to arrive (clamped 5 to 120).",
+                },
+                "playerName": {
+                    "type": "string",
+                    "description": "Which play client to move in a multiplayer test; omit for the only one.",
+                },
+                "dm": DM_PROP,
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Navigate Playtest Character", read_only=False, destructive=False, idempotent=False),
+    },
+    {
         "name": "manage_device_simulator",
         "description": (
             "Control Studio's Device Simulator through StudioDeviceSimulatorService: `list` the device "
@@ -4341,7 +4391,7 @@ TOOLSETS = {
         "script_grep", "open_script_in_editor", "require_fresh", "execute_luau",
         "start_stop_play", "run_playtest_scenario", "get_console_output",
         "manage_attributes", "manage_tags", "manage_selection", "manage_camera",
-        "manage_plugin_handoff", "studio_fleet", "simulate_input",
+        "manage_plugin_handoff", "studio_fleet", "simulate_input", "character_navigation",
         "manage_device_simulator", "playtest_capabilities", "configure_camera_rig",
         "probe", "wait_for", "search_tools",
     )),
@@ -6684,6 +6734,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
     if name == "simulate_input":
         return simulate_input_helper(client=client, args=args, peer_id=peer_id, dm=dm)
+    if name == "character_navigation":
+        return character_navigation_helper(client=client, args=args, peer_id=peer_id, dm=dm)
 
     if name == "manage_device_simulator":
         return device_simulator_helper(client=client, args=args, peer_id=peer_id)
@@ -11130,6 +11182,79 @@ def simulate_input_helper(client: BridgeClient, args: dict, peer_id: str = None,
             payload["warnings"].append("captureAfter produced no image: " + str(shot.get("reason") or "no peer"))
     return payload
 
+
+
+def character_navigation_helper(client: BridgeClient, args: dict, peer_id: str = None, dm: str = "client") -> dict:
+    """Move a live play client's Humanoid to a position or instance path."""
+    pos = args.get("targetPosition")
+    raw_path = args.get("targetPath")
+    has_pos = isinstance(pos, dict) and any(k in pos for k in ("x", "y", "z"))
+    has_path = isinstance(raw_path, str) and bool(raw_path.strip())
+    if has_pos == has_path:
+        raise ValueError(
+            "character_navigation: give exactly one of targetPosition {x, y, z} or targetPath")
+    payload: dict = {}
+    if has_pos:
+        coords = {}
+        problems = []
+        for axis in ("x", "y", "z"):
+            try:
+                value = float(pos[axis])
+            except (KeyError, TypeError, ValueError):
+                problems.append(f"targetPosition.{axis} must be a number")
+                continue
+            if not math.isfinite(value):
+                problems.append(f"targetPosition.{axis} must be finite")
+                continue
+            coords[axis] = value
+        if problems:
+            raise ValueError("character_navigation: " + "; ".join(problems))
+        payload["targetPosition"] = coords
+    else:
+        payload["targetPath"] = raw_path.strip()
+    try:
+        speed = float(args.get("speedMultiplier", 1))
+    except (TypeError, ValueError):
+        raise ValueError("character_navigation: speedMultiplier must be a number") from None
+    if not math.isfinite(speed):
+        raise ValueError("character_navigation: speedMultiplier must be finite")
+    payload["speedMultiplier"] = max(0.1, min(speed, 8.0))
+    try:
+        timeout = float(args.get("timeoutSeconds") or 30.0)
+    except (TypeError, ValueError):
+        raise ValueError("character_navigation: timeoutSeconds must be a number") from None
+    if not math.isfinite(timeout):
+        raise ValueError("character_navigation: timeoutSeconds must be finite")
+    timeout = max(5.0, min(timeout, 120.0))
+    payload["timeoutSeconds"] = timeout
+    if args.get("playerName"):
+        payload["playerName"] = args.get("playerName")
+        # `_playerName` is what forwardJobToClient reads to pick the Player.
+        payload["_playerName"] = args.get("playerName")
+    target_dm = "client" if (dm or "auto") in ("auto", "client") else dm
+    result = _unwrap_job(client.submit_job(
+        "character_navigation", payload, wait=timeout + 15.0, dm=target_dm, peer_id=peer_id))
+    warnings = []
+    if result.get("reason") == "not_playing":
+        warnings.append("No live play client — start a playtest first "
+                        "(`start_stop_play` with `action=\"start_play\"`).")
+    elif result.get("reason") == "timeout":
+        warnings.append("The character did not arrive within the budget; "
+                        "`distance` is how far it still had to go.")
+    return {
+        "ok": bool(result.get("ok")),
+        "arrived": bool(result.get("arrived")),
+        "reason": result.get("reason"),
+        "distance": result.get("distance"),
+        "durationMs": result.get("durationMs"),
+        "speedMultiplier": payload["speedMultiplier"],
+        "startPosition": result.get("startPosition"),
+        "endPosition": result.get("endPosition"),
+        "dm": result.get("dm", target_dm),
+        "targetPosition": payload.get("targetPosition"),
+        "targetPath": payload.get("targetPath"),
+        "warnings": warnings,
+    }
 
 #: `DeviceInfo` / `DeviceConfiguration` fields arrive from the engine in
 #: PascalCase; every other field this bridge returns is camelCase, so list rows

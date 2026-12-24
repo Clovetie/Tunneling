@@ -210,7 +210,7 @@ class TestTunnelDoctor(unittest.TestCase):
         state = self._state()
         state.tunnel.public_url = "https://example.trycloudflare.com"
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.1.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.2.0)"})
         doctor = state.tunnel_report()["doctor"]
         self.assertTrue(doctor["publicReady"])
         health = next(c for c in doctor["checks"] if c["id"] == "publicHealth")
@@ -224,7 +224,7 @@ class TestTunnelDoctor(unittest.TestCase):
     def test_quick_tunnel_url_stability_warns_about_rotation(self):
         state = self._state()
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.1.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.2.0)"})
         state.tunnel.public_url = "https://example-quick.trycloudflare.com"
         checks = {c["id"]: c for c in state.tunnel_report()["doctor"]["checks"]}
         self.assertIn("urlStability", checks)
@@ -594,6 +594,69 @@ class TestMcpAppsV81(unittest.TestCase):
         caps = dispatcher.capabilities(modern=True)
         self.assertEqual(caps["extensions"][mcp_core.UI_EXTENSION_KEY]["mimeTypes"],
                          ["text/html;profile=mcp-app"])
+
+
+class TestCharacterNavigationV82(unittest.TestCase):
+    """v8.2: built-in parity character_navigation (Humanoid:MoveTo leg)."""
+
+    def test_spec_registered_gated_and_in_toolset(self):
+        spec = next(t for t in mcp_core.TOOL_SPECS if t["name"] == "character_navigation")
+        self.assertFalse(spec["annotations"]["readOnlyHint"])
+        self.assertFalse(spec["annotations"]["destructiveHint"])
+        self.assertIn("character_navigation", mcp_core.CONFIRM_GATED_TOOLS)
+        self.assertEqual(mcp_core.JOB_KIND_TOOL["character_navigation"],
+                         "character_navigation")
+        self.assertIn("character_navigation", mcp_core.TOOLSETS["studio"])
+        props = spec["inputSchema"]["properties"]
+        self.assertEqual(props["speedMultiplier"]["default"], 1)
+
+    def test_validation_requires_exactly_one_target(self):
+        class NoCallClient(StubClient):
+            def submit_job(self, kind, payload, **kw):
+                raise AssertionError("submit_job must not be called on invalid input")
+
+        bad_args = [
+            {},
+            {"targetPosition": {"x": 1, "y": 2, "z": 3}, "targetPath": "Workspace.Spawn"},
+            {"targetPosition": {"x": 1, "y": 2}},
+            {"targetPosition": {"x": "abc", "y": 2, "z": 3}},
+            {"targetPath": "Workspace.Spawn", "speedMultiplier": "fast"},
+            {"targetPath": "Workspace.Spawn", "timeoutSeconds": "later"},
+        ]
+        for args in bad_args:
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    mcp_core.character_navigation_helper(NoCallClient(), args)
+
+    def _mock_client(self, world):
+        class Client(StubClient):
+            def submit_job(self, kind, payload, **kw):
+                return {"status": "done", "result": world.execute(
+                    {"type": kind, "payload": payload})}
+        return Client()
+
+    def test_navigates_when_playtest_live_and_clamps_speed(self):
+        import mock_studio
+        world = mock_studio.MockWorld()
+        world.playtest_running = True
+        out = mcp_core.character_navigation_helper(
+            self._mock_client(world),
+            {"targetPath": "Workspace.SpawnLocation", "speedMultiplier": 99})
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["arrived"])
+        self.assertEqual(out["reason"], "arrived")
+        self.assertEqual(out["speedMultiplier"], 8.0)
+        self.assertEqual(out["targetPath"], "Workspace.SpawnLocation")
+
+    def test_not_playing_is_honest(self):
+        import mock_studio
+        world = mock_studio.MockWorld()
+        out = mcp_core.character_navigation_helper(
+            self._mock_client(world), {"targetPosition": {"x": 1, "y": 2, "z": 3}})
+        self.assertFalse(out["ok"])
+        self.assertFalse(out["arrived"])
+        self.assertEqual(out["reason"], "not_playing")
+        self.assertTrue(any("start a playtest" in w for w in out["warnings"]))
 
 
 if __name__ == "__main__":

@@ -12,10 +12,10 @@ plugin against a 6.1.0 one, and 20 prefabs against 36.
 
 | Fact | Value | Source |
 |---|---|---|
-| `bridgeVersion` | 8.1.0 | `_version.py` VERSION (imported by every Python module stamp) |
-| `pluginVersion` | 8.1.0 | `ArenaBridge.lua` PLUGIN_VERSION |
-| `versionStamps` | ArenaBridge.lua 8.1.0, _version.py 8.1.0, mock_studio.py 8.1.0 | every version literal in the release |
-| `tools` | 131 | `len(mcp_core.TOOL_SPECS)` |
+| `bridgeVersion` | 8.2.0 | `_version.py` VERSION (imported by every Python module stamp) |
+| `pluginVersion` | 8.2.0 | `ArenaBridge.lua` PLUGIN_VERSION |
+| `versionStamps` | ArenaBridge.lua 8.2.0, _version.py 8.2.0, mock_studio.py 8.2.0 | every version literal in the release |
+| `tools` | 132 | `len(mcp_core.TOOL_SPECS)` |
 | `resources` | 16 | `len(mcp_core.RESOURCES)` |
 | `resourceTemplates` | 3 | `len(mcp_core.RESOURCE_TEMPLATES)` |
 | `resourceUris` | studio://state, studio://peers, studio://console, studio://selection, studio://survey, studio://bus, studio://ops, studio://audit, studio://jobs, studio://studios, studio://handoff, mcp://kit/integrity, mcp://bridge/policy, mcp://server-card.json, ui://arena/viewport.html, ui://arena/workflow.html | `mcp_core.RESOURCES` |

@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	ArenaBridge v8.1.0 — Roblox Studio local MCP & bridge plugin
+	ArenaBridge v8.2.0 — Roblox Studio local MCP & bridge plugin
 	Connects your open Studio place (Edit, Server, and Client DataModels) to the
 	bridge & Model Context Protocol (MCP) server running on your machine.
 
@@ -11,7 +11,7 @@
 	  3. Restart Studio once when installing or rotating tokens.
 	     v2+/v3+/v6+ auto-connects on DataModel load — no toolbar click needed.
 
-	Key v8.1.0 / v8.0.0 / v7.5.0 / v6.1.0 upgrades:
+	Key v8.2.0 / v8.1.0 / v8.0.0 / v7.5.0 / v6.1.0 upgrades:
 	  - Built-in Studio DockWidgetPluginGui Dashboard (`ArenaBridgeDashboardV6`):
 	    live connection badge, Peer ID, job counter, last job latency, playtest state,
 	    and one-click Connect/Pause, Force-Stop Playtest, and Temp Runner Cleanup.
@@ -46,7 +46,7 @@ local BRIDGE_URL = "http://127.0.0.1:8077"  -- the bridge on YOUR machine
 local BRIDGE_TOKEN = "arena-demo-7f3a"      -- must match the server's --token
 local POLL_INTERVAL = 0.5                   -- idle pause between long-polls
 local AUTO_CONNECT = true                   -- connect on load if bridge is up
-local PLUGIN_VERSION = "8.1.0"
+local PLUGIN_VERSION = "8.2.0"
 local CLIENT_RPC_NAME = "__ArenaBridgeClientRPC"
 ------------------------------------------------------------------------------
 
@@ -118,7 +118,7 @@ if DM_MODE == "edit" then
 	toolbar = plugin:CreateToolbar("Arena")
 	button = toolbar:CreateButton(
 		"ArenaBridge",
-		"Connect this place to your Arena / MCP agent (v8.1.0)",
+		"Connect this place to your Arena / MCP agent (v8.2.0)",
 		"",
 		"Arena MCP"
 	)
@@ -3294,6 +3294,129 @@ handlers["virtual_input"] = function(p)
 		settleMs = settleSec * 1000,
 	}
 end
+
+------------------------------------------------------------------------------
+-- character_navigation: Humanoid:MoveTo in a running Client (built-in parity)
+------------------------------------------------------------------------------
+
+handlers["character_navigation"] = function(p)
+	-- Navigation drives a running Client's Humanoid. In the edit DataModel
+	-- with no playtest there is no character to move, so refuse and say so.
+	local okPlay, playing = pcall(function()
+		return RunService:IsPlaying()
+	end)
+	if DM_MODE ~= "client" and (not okPlay or playing ~= true) then
+		return { ok = false, arrived = false, reason = "not_playing", dm = DM_MODE }
+	end
+	local players = game:GetService("Players")
+	local player = nil
+	if type(p.playerName) == "string" and p.playerName ~= "" then
+		player = players:FindFirstChild(p.playerName)
+	end
+	if player == nil then
+		player = players.LocalPlayer
+	end
+	if player == nil then
+		return { ok = false, arrived = false, reason = "no_player", dm = DM_MODE }
+	end
+	local character = player.Character
+	if character == nil then
+		return { ok = false, arrived = false, reason = "no_character", dm = DM_MODE }
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if humanoid == nil or root == nil then
+		return { ok = false, arrived = false, reason = "no_humanoid", dm = DM_MODE }
+	end
+	local targetPos = nil
+	if type(p.targetPosition) == "table" then
+		local tx = tonumber(p.targetPosition.x)
+		local ty = tonumber(p.targetPosition.y)
+		local tz = tonumber(p.targetPosition.z)
+		if tx ~= nil and ty ~= nil and tz ~= nil then
+			targetPos = Vector3.new(tx, ty, tz)
+		end
+	end
+	if targetPos == nil and type(p.targetPath) == "string" and p.targetPath ~= "" then
+		local node = resolve(p.targetPath)
+		if node ~= nil then
+			local okPos, pos = pcall(function()
+				return node.Position
+			end)
+			if not okPos or typeof(pos) ~= "Vector3" then
+				local okModel, modelPos = pcall(function()
+					if not node:IsA("Model") then
+						error("not a Model", 0)
+					end
+					local part = node.PrimaryPart
+					if part == nil then
+						part = node:FindFirstChildWhichIsA("BasePart", true)
+					end
+					if part == nil then
+						error("no BasePart inside the Model", 0)
+					end
+					return part.Position
+				end)
+				if okModel and typeof(modelPos) == "Vector3" then
+					pos = modelPos
+					okPos = true
+				end
+			end
+			if okPos then
+				targetPos = pos
+			end
+		end
+	end
+	if targetPos == nil then
+		return { ok = false, arrived = false, reason = "target_not_found", dm = DM_MODE }
+	end
+	local multiplier = math.clamp(tonumber(p.speedMultiplier) or 1, 0.1, 8)
+	local timeoutSec = math.clamp(tonumber(p.timeoutSeconds) or 30, 1, 120)
+	local originalSpeed = humanoid.WalkSpeed
+	local startPos = root.Position
+	local startedAt = os.clock()
+	local okMove, moveErr = pcall(function()
+		if multiplier ~= 1 then
+			humanoid.WalkSpeed = math.clamp(originalSpeed * multiplier, 1, 200)
+		end
+		humanoid:MoveTo(targetPos)
+	end)
+	local arrived = false
+	if okMove then
+		local deadline = startedAt + timeoutSec
+		while os.clock() < deadline do
+			if (root.Position - targetPos).Magnitude <= 3 then
+				arrived = true
+				break
+			end
+			if humanoid.Health <= 0 then
+				break
+			end
+			task.wait(0.1)
+		end
+	end
+	pcall(function()
+		humanoid.WalkSpeed = originalSpeed
+	end)
+	local reason = "timeout"
+	if not okMove then
+		reason = "move_failed: " .. tostring(moveErr)
+	elseif arrived then
+		reason = "arrived"
+	end
+	return {
+		ok = okMove and arrived,
+		arrived = arrived,
+		reason = reason,
+		distance = math.floor((root.Position - targetPos).Magnitude * 10 + 0.5) / 10,
+		durationMs = math.floor((os.clock() - startedAt) * 1000),
+		speedMultiplier = multiplier,
+		startPosition = { x = startPos.X, y = startPos.Y, z = startPos.Z },
+		endPosition = { x = root.Position.X, y = root.Position.Y, z = root.Position.Z },
+		dm = DM_MODE,
+	}
+end
+------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------
 -- device_simulator: StudioDeviceSimulatorService (Edit mode / Play Client)
