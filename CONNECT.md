@@ -1,5 +1,56 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
+> **v8.5 note (2026-12-24):** the bridge is now `8.5.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. The De-Slopper now covers generated UI structure and Luau code, not
+> just prose: `de_slop_audit` audits UI trees (`uiSpecs`, or the live StarterGui tree)
+> for gradient washes, emoji/placeholder copy, contrast, tap targets, and HUD sprawl,
+> and audits Luau snippets (`codeTexts`, plus live script sources) for debug-print
+> spam, placeholder stubs, unyielded busy loops, emoji comments, and comment walls,
+> each code analysis carrying a compiler sanity block. Patterns and thresholds live in
+> the `de-slop-and-visual-clarity` skill reference `references/ui-and-code-slop.md`.
+> Current surface:
+> **135 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
+> **v8.2 note (2026-12-24):** the bridge is now `8.2.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: `character_navigation` — the built-in Studio MCP parity tool that
+> walks a live playtest character to a position or instance path via `Humanoid:MoveTo`
+> with an optional WalkSpeed multiplier (arrived/reason/distance/duration reported, original
+> WalkSpeed always restored, honest `not_playing` outside a playtest). Also in this release:
+> `setup.py --write-mcp` writes both MCP config dialects for VS Code (`.mcp.json` +
+> `.vscode/mcp.json`) — see `roblox-bridge/docs/VS_CODE.md` — and `docs/ECOSYSTEM.md` gains a
+> full parity matrix against the official Studio MCP tool list (have / partial /
+> missing-official-only, with the missing parts stated plainly).
+> Current surface: **132 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
+> **v8.1 note (2026-12-24):** the bridge is now `8.1.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: MCP Apps views (SEP-1865) — `capture_viewport`,
+> `record_playtest_frames`, and `workflow_board` results carry `_meta.ui` pointing at
+> self-contained `ui://arena/viewport.html` / `ui://arena/workflow.html` views that
+> Apps-capable hosts render in a sandboxed iframe (other clients get the usual
+> text/image results). Also: exact-duplicate CSS rules removed from the Control Center
+> and the direct-chat renderer rebuilt on DOM APIs instead of `innerHTML` (the other
+> dashboard sinks were audited and already escape their interpolations).
+> Current surface: **131 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
+> **v8.0 note (2026-12-24):** the bridge is now `8.0.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: outbound webhooks for bus/tunnel events (HMAC-signed, managed via
+> `bridge_ops` webhook actions and `/api/webhooks`), `record_playtest_frames` motion
+> capture (bounded frame sequence + SHA-256 manifest, the offline-render equivalent of
+> the built-in video capture), `save_place` version-history notes with official-style
+> statuses (Saved/NotNeeded/NeedsUserAction/Busy/Failed), a Ctrl+K command palette with
+> density and accent view preferences in the Control Center, `bridge_ops` feedback
+> reports into operator chat, and gzip + compact-JSON HTTP responses so tunnel-loaded
+> pages and tool lists cost far fewer bytes.
+> Current surface: **131 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
 > **v7.5 note (2026-12-23):** the bridge is now `7.5.0`, and so is the `ArenaBridge.lua`
 > Studio plugin. New: the repository-root `Start Arena Bridge.cmd` provides a double-click
 > menu for local, quick/named Cloudflare, and ngrok tunnels, Studio plugin installation,
@@ -8,7 +59,7 @@
 > credentials/state, and optional six-hour Task Scheduler updates. Supervised tunnels now
 > refresh requested HTTP MCP configurations with their verified public URL, and named
 > tokens stay out of child process arguments.
-> Current surface: **129 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> Current surface: **130 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
 > skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
 > (+20 `.rbxmx` models) and 4,320 licensed kit assets.
 

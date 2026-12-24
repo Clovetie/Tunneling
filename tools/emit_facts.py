@@ -14,9 +14,10 @@ computed here instead, and the docs are checked against them:
 
 1. **FACTS.md is current.** The committed file must be byte-identical to a fresh
    generation, so a stale FACTS.md fails rather than quietly lying.
-2. **The release is one version.** `server.VERSION`, `mcp_core.MCP_SERVER_VERSION`,
+2. **The release is one version.** `_version.VERSION` (the single Python
+   source that `server.VERSION`, `mcp_core.MCP_SERVER_VERSION`,
    `confirm_gate.GATE_VERSION`, `auth_core.AUTH_VERSION`, `bus_core.BUS_VERSION`,
-   `telemetry.TELEMETRY_VERSION`, `tunnel_manager.TUNNEL_VERSION`,
+   `telemetry.TELEMETRY_VERSION` and `tunnel_manager.TUNNEL_VERSION` all import),
    `mock_studio.PLUGIN_VERSION` and the `PLUGIN_VERSION` literal in
    `ArenaBridge.lua` must all agree. A half-bumped release lies to peers about
    which protocol era they are negotiating, and the plugin version matrix rejects
@@ -56,13 +57,7 @@ DOCS = ("README.md", "CONNECT.md", "AGENTS.md", "roblox-bridge/README.md",
 # Version stamps that must move together. Parsed rather than imported where the
 # module has import-time side effects (server.py binds defaults, reads env).
 VERSION_STAMPS = (
-    ("server.py", r'^VERSION = "([0-9.]+)"'),
-    ("mcp_core.py", r'^MCP_SERVER_VERSION = "([0-9.]+)"'),
-    ("confirm_gate.py", r'^GATE_VERSION = "([0-9.]+)"'),
-    ("auth_core.py", r'^AUTH_VERSION = "([0-9.]+)"'),
-    ("bus_core.py", r'^BUS_VERSION = "([0-9.]+)"'),
-    ("telemetry.py", r'^TELEMETRY_VERSION = "([0-9.]+)"'),
-    ("tunnel_manager.py", r'^TUNNEL_VERSION = "([0-9.]+)"'),
+    ("_version.py", r'^VERSION = "([0-9.]+)"'),
     ("mock_studio.py", r'^PLUGIN_VERSION = os\.environ\.get\("MOCK_PLUGIN_VERSION", "([0-9.]+)"\)'),
     ("ArenaBridge.lua", r'^local PLUGIN_VERSION = "([0-9.]+)"'),
 )
@@ -141,7 +136,7 @@ def facts() -> dict:
     version = stamps()
 
     return {
-        "bridgeVersion": version["server.py"],
+        "bridgeVersion": version["_version.py"],
         "pluginVersion": version["ArenaBridge.lua"],
         "tools": len(mcp_core.TOOL_SPECS),
         "resources": len(mcp_core.RESOURCES),
@@ -167,7 +162,7 @@ def facts() -> dict:
 
 
 SOURCES = {
-    "bridgeVersion": "`server.py` VERSION",
+    "bridgeVersion": "`_version.py` VERSION (imported by every Python module stamp)",
     "pluginVersion": "`ArenaBridge.lua` PLUGIN_VERSION",
     "tools": "`len(mcp_core.TOOL_SPECS)`",
     "resources": "`len(mcp_core.RESOURCES)`",

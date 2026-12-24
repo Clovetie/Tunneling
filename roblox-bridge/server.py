@@ -35,9 +35,11 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlparse, urlsplit
+import urllib.request
 import uuid
 
 from confirm_gate import (  # noqa: E402
@@ -73,10 +75,11 @@ from auth_core import PLACEHOLDER_TOKEN, ROLE_RANK, TokenStore, path_scope
 from bus_core import AgentBus
 import workflow_core
 from telemetry import Telemetry
+from mcp_core import resolve_launch_preset
 from tunnel_manager import TunnelManager
 import webtools
 
-VERSION = "7.5.0"
+from _version import VERSION  # noqa: F401 (single source; see _version.py)
 #: What to actually do about a tunnel that is not publishing, keyed by the
 #: machine-readable reason the manager reports. A state name ("blocked",
 #: "unavailable") tells the operator nothing they can act on; this does.
@@ -314,6 +317,9 @@ class BridgeState:
         self,
         token: str = "",
         read_only: bool = False,
+        compact: bool = None,
+        defer_tools: bool = None,
+        toolsets=None,
         guard_place_id: int = None,
         state_dir: str = None,
         auto_tunnel: bool = False,
@@ -335,6 +341,13 @@ class BridgeState:
     ):
         self.token = token or ""
         self.read_only = bool(read_only)
+        if compact is None:
+            compact = os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+        self.compact = bool(compact)
+        if defer_tools is None:
+            defer_tools = os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on")
+        self.defer_tools = bool(defer_tools)
+        self._toolsets_requested = toolsets  # normalized by MCPDispatcher
         self.guard_place_id = int(guard_place_id) if guard_place_id else None
         self.started = _now()
         self.state_dir = Path(state_dir) if state_dir else (HERE / "bridge_state")
@@ -413,11 +426,23 @@ class BridgeState:
             gate=self.confirm_gate,
             auto_task_ms=auto_task_ms,
             legacy_wait_seconds=confirm_wait_seconds,
+            compact=self.compact,
+            defer_tools=self.defer_tools,
+            toolsets=self._toolsets_requested,
         )
+        self.toolsets = self.mcp_dispatcher.toolsets
+        self.toolset_presets = self.mcp_dispatcher.toolset_presets
 
         # --- v5 ops platform -------------------------------------------------
         self.telemetry = Telemetry(self.state_dir)
         self.bus = AgentBus(self.state_dir / "bus.json")
+        # v8.0.0: outbound webhooks (task/tunnel events -> operator systems).
+        self._webhooks = self._load_webhooks()
+        self._webhook_lock = threading.Lock()
+        self._webhook_queue = []
+        self._webhook_thread = threading.Thread(
+            target=self._webhook_worker, daemon=True, name="arena-webhooks")
+        self._webhook_thread.start()
         self.tokens = TokenStore(self.state_dir / "tokens.json", primary_token=self.token)
         # v6.1.0 (P0-S2): one-shot, short-lived tickets so `EventSource` (which
         # cannot set an Authorization header) can stream without the owner token
@@ -1753,6 +1778,138 @@ class BridgeState:
 
     # -- agent-chat event bridge ---------------------------------------------
 
+    WEBHOOK_EVENTS = ("task_created", "task_claimed", "task_completed",
+                      "tunnel_online", "webhook_test")
+
+    # -- outbound webhooks (v8.0.0) -------------------------------------------
+    # Operator systems (chat ops, CI, dashboards) subscribe to bridge events.
+    # Deliveries run on one daemon thread with short retries; secrets are
+    # stored only in the state file and never returned by the list route.
+    def _webhooks_file(self):
+        return self.state_dir / "webhooks.json"
+
+    def _load_webhooks(self):
+        try:
+            data = json.loads(self._webhooks_file().read_text(encoding="utf-8"))
+            return [h for h in data if isinstance(h, dict)] if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_webhooks(self):
+        path = self._webhooks_file()
+        tmp = path.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(self._webhooks, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    def webhooks_list(self) -> list:
+        with self._webhook_lock:
+            return [{"id": h.get("id"), "url": h.get("url"),
+                     "events": list(h.get("events") or []),
+                     "enabled": bool(h.get("enabled", True)),
+                     "createdAt": h.get("createdAt"),
+                     "secretSet": bool(h.get("secret"))} for h in self._webhooks]
+
+    def webhook_add(self, url, events, secret="") -> dict:
+        import uuid as _uuid
+        from urllib.parse import urlparse as _urlparse
+        url = str(url or "").strip()
+        parsed = _urlparse(url)
+        loopback = (parsed.hostname or "") in ("127.0.0.1", "localhost", "::1")
+        if parsed.scheme == "http":
+            if not loopback:
+                raise ValueError("Webhook URLs must use https (http is allowed only for loopback)")
+        elif parsed.scheme != "https":
+            raise ValueError("Webhook URL must start with https://")
+        clean = [e for e in (events or []) if e in self.WEBHOOK_EVENTS]
+        if not clean:
+            raise ValueError(f"events must include at least one of: {', '.join(self.WEBHOOK_EVENTS)}")
+        hook = {"id": _uuid.uuid4().hex[:12], "url": url, "events": clean,
+                "secret": str(secret or ""), "enabled": True, "createdAt": time.time()}
+        with self._webhook_lock:
+            self._webhooks.append(hook)
+            self._save_webhooks()
+        return {"id": hook["id"], "url": url, "events": clean,
+                "secretSet": bool(hook["secret"])}
+
+    def webhook_remove(self, webhook_id) -> bool:
+        with self._webhook_lock:
+            before = len(self._webhooks)
+            self._webhooks = [h for h in self._webhooks if h.get("id") != webhook_id]
+            if len(self._webhooks) == before:
+                return False
+            self._save_webhooks()
+            return True
+
+    def fire_webhook(self, event, payload) -> int:
+        with self._webhook_lock:
+            targets = [dict(h) for h in self._webhooks
+                       if h.get("enabled", True) and event in (h.get("events") or [])]
+            for hook in targets:
+                self._webhook_queue.append({"hook": hook, "event": event, "payload": payload})
+        return len(targets)
+
+    def fire_webhook_test(self, webhook_id="") -> int:
+        with self._webhook_lock:
+            targets = [dict(h) for h in self._webhooks
+                       if not webhook_id or h.get("id") == webhook_id]
+            for hook in targets:
+                self._webhook_queue.append({"hook": hook, "event": "webhook_test",
+                                            "payload": {"webhookId": hook.get("id")}})
+        return len(targets)
+
+    def maybe_fire_bus_webhook(self, body, result) -> int:
+        if not isinstance(body, dict) or not isinstance(result, dict):
+            return 0
+        mapping = {"task_create": "task_created", "task_claim": "task_claimed",
+                   "task_complete": "task_completed"}
+        event = mapping.get(str(body.get("action") or "").strip().lower())
+        if not event:
+            return 0
+        request = {k: body.get(k) for k in ("taskId", "id", "title", "agentId")
+                   if body.get(k) is not None}
+        return self.fire_webhook(event, {"request": request, "result": result})
+
+    def _webhook_worker(self):
+        while True:
+            with self._webhook_lock:
+                entry = self._webhook_queue.pop(0) if self._webhook_queue else None
+            if entry is None:
+                time.sleep(0.25)
+                continue
+            try:
+                self._deliver_webhook(entry)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                continue  # a malformed hook or payload must not kill the worker
+
+    def _deliver_webhook(self, entry) -> bool:
+        import hmac as _hmac
+        hook, event = entry["hook"], entry["event"]
+        body = json.dumps({"event": event, "ts": time.time(),
+                           "bridgeVersion": VERSION,
+                           "data": entry["payload"]}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "X-Arena-Event": event}
+        if hook.get("secret"):
+            headers["X-Arena-Signature"] = "sha256=" + _hmac.new(
+                str(hook["secret"]).encode("utf-8"), body, hashlib.sha256).hexdigest()
+        for delay in (0, 2, 8):
+            if delay:
+                time.sleep(delay)
+            try:
+                req = urllib.request.Request(hook["url"], data=body, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=10):
+                    pass
+            except (OSError, ValueError):
+                continue
+            self.telemetry.metrics.inc("bridge_webhook_deliveries_total", 1,
+                                        {"event": event, "result": "ok"})
+            return True
+        self.telemetry.metrics.inc("bridge_webhook_deliveries_total", 1,
+                                    {"event": event, "result": "failed"})
+        return False
+
     def emit_agent_chat_event(self, payload: dict, result):
         """Forward persisted bus chat changes to the SSE/telemetry event stream.
 
@@ -1937,6 +2094,7 @@ class BridgeState:
         if op == "bus":
             result = self.bus.handle(body)
             self.emit_agent_chat_event(body, result)
+            self.maybe_fire_bus_webhook(body, result)
             return result
         if op == "workflow":
             return self.workflow_action(body)
@@ -2025,6 +2183,118 @@ class BridgeState:
             for key in [k for k, v in self._boot_tickets.items() if v["exp"] <= cutoff]:
                 self._boot_tickets.pop(key, None)
 
+    def _tunnel_doctor(self, report: dict) -> dict:
+        """Attach a plain-language exposure checklist to a tunnel report.
+
+        `TunnelManager.status()` says what the supervisor process is doing;
+        this adds what an operator actually needs before handing the public
+        URL to a remote agent: is a credential in force, is the binary and
+        named-token shape sane, did public `/api/health` verify this exact
+        bridge, and is a human gate between the tunnel and write tools.
+        Secret-free by construction: booleans and counts only, never a token.
+        """
+        checks = []
+
+        def check(cid, label, status, detail):
+            checks.append({"id": cid, "label": label, "status": status, "detail": detail})
+
+        health = report.get("health") or {}
+        public_url = report.get("publicUrl")
+        if self.token:
+            check("credential", "Bridge credential", "pass",
+                  "A bridge token is configured, so the tunnel can publish and /mcp stays authenticated.")
+        else:
+            check("credential", "Bridge credential", "fail",
+                  "No bridge token is configured. Run `python setup.py --tunnel` or start server.py with --token.")
+        if report.get("managed"):
+            if report.get("binaryAvailable"):
+                check("binary", "Tunnel binary", "pass",
+                      f"{report.get('flavor') or 'Tunnel'} binary found on PATH.")
+            elif report.get("requested"):
+                check("binary", "Tunnel binary", "fail",
+                      "No cloudflared or ngrok binary found on PATH.")
+            else:
+                check("binary", "Tunnel binary", "warn",
+                      "No tunnel requested yet. Start one from Operations or with --tunnel.")
+        else:
+            check("binary", "Tunnel binary", "info",
+                  "External tunnel URL configured with --public-url; the bridge reports it but does not supervise it.")
+        if report.get("named"):
+            if report.get("namedTokenValid"):
+                check("namedToken", "Named tunnel token", "pass",
+                      "Cloudflare named-tunnel token shape is valid.")
+            else:
+                check("namedToken", "Named tunnel token", "fail",
+                      "Cloudflare named-tunnel token is missing or malformed; copy the token value from Zero Trust.")
+        if public_url:
+            if health.get("ok"):
+                check("publicHealth", "Public health", "pass",
+                      "Public /api/health returns ok for this exact bridge version.")
+            elif health.get("ok") is False:
+                check("publicHealth", "Public health", "fail",
+                      "Public /api/health is failing: " + str(health.get("detail") or "unknown error"))
+            else:
+                check("publicHealth", "Public health", "warn",
+                      "Public URL is set but its health has not been verified yet.")
+        elif report.get("urlVerificationPending"):
+            check("publicHealth", "Public health", "warn",
+                  "A tunnel URL was detected but stays withheld until public /api/health verifies this exact bridge version.")
+        elif report.get("state") in ("online", "degraded") and report.get("named"):
+            check("publicHealth", "Public health", "warn",
+                  report.get("namedUrlHint") or "Named tunnel is connected; no public hostname is known to the bridge.")
+        elif report.get("state") in ("starting", "reconnecting"):
+            check("publicHealth", "Public health", "warn",
+                  "Tunnel is still starting; no verified public URL yet.")
+        else:
+            check("publicHealth", "Public health", "info", "No verified public URL yet.")
+        if report.get("named"):
+            check("urlStability", "URL stability", "pass",
+                  "Named tunnel keeps a stable hostname across restarts; remote MCP configs stay valid.")
+        elif report.get("managed"):
+            if public_url:
+                check("urlStability", "URL stability", "warn",
+                      "Quick-tunnel URL rotates whenever the tunnel restarts. Update remote MCP configs "
+                      "after each restart, or configure a named tunnel for a stable endpoint.")
+            else:
+                check("urlStability", "URL stability", "info",
+                      "Quick-tunnel URLs rotate on restart once published.")
+        else:
+            check("urlStability", "URL stability", "info",
+                  "External tunnel URL; its stability is managed outside the bridge.")
+        if "*" in self.allowed_origins:
+            check("cors", "CORS allowlist", "fail",
+                  "BRIDGE_ALLOWED_ORIGINS contains '*', so any web origin can drive the bridge. Remove it.")
+        else:
+            check("cors", "CORS allowlist", "pass",
+                  "CORS allowlist is explicit (bridge host, tunnel URL, or listed origins).")
+        gate_mode = str(getattr(self, "confirm_mode", "off") or "off")
+        if self.read_only:
+            check("posture", "Exposure posture", "info",
+                  "Read-Only Inspector mode is on, so the tunnel can only serve read tools.")
+        elif gate_mode == "off":
+            check("posture", "Exposure posture", "warn",
+                  "Confirmation gate is off: a tunnel token holder can call write tools without a human answer. "
+                  "Restart with --require-confirm=destructive before handing out a public URL.")
+        else:
+            check("posture", "Exposure posture", "pass",
+                  f"Confirmation gate mode is {gate_mode}, so gated tools need a human answer.")
+        bind_host = getattr(self, "bind_host", None)
+        if bind_host and _bind_is_public(bind_host):
+            check("bind", "Bind address", "warn",
+                  f"Also bound on {bind_host}: the bridge is reachable on the LAN as well as through the tunnel. "
+                  "Prefer 127.0.0.1 plus the tunnel.")
+        failing = [c for c in checks if c["status"] == "fail"]
+        warnings = [c for c in checks if c["status"] == "warn"]
+        worst = (failing or warnings or [None])[0]
+        report["doctor"] = {
+            "publicReady": bool(public_url and health.get("ok") and not failing),
+            "failing": len(failing),
+            "warnings": len(warnings),
+            "worstDetail": worst["detail"] if worst else None,
+            "checks": checks,
+        }
+        return report
+
     def tunnel_report(self) -> dict:
         """`/api/tunnel` with the *reason* when nothing is publishing.
 
@@ -2037,7 +2307,7 @@ class BridgeState:
         """
         report = self.tunnel.status()
         if report.get("publicUrl"):
-            return report          # publishing
+            return self._tunnel_doctor(report)          # publishing
         if report.get("state") in ("online", "degraded"):
             # A *named* tunnel connects to the edge without telling us its
             # hostname (the route lives in Cloudflare), so there is no URL to
@@ -2051,12 +2321,12 @@ class BridgeState:
                     report.get("namedUrlHint") or "Named tunnel is connected; no public URL is known.",
                 )
                 report.setdefault("remedy", _tunnel_remedy("named_no_url"))
-            return report
+            return self._tunnel_doctor(report)
         if report.get("state") in ("starting", "reconnecting"):
             code = report.get("lastErrorCode")
             if code:
                 report.setdefault("remedy", _tunnel_remedy(code))
-            return report          # genuinely on its way there, with any known remedy
+            return self._tunnel_doctor(report)          # genuinely on its way there, with any known remedy
         if not self.token:
             reason = "blocked_no_token"
         elif not self.tunnel.requested:
@@ -2072,7 +2342,7 @@ class BridgeState:
             else self.tunnel.start_block_message(reason)
         ))
         report.setdefault("remedy", _tunnel_remedy(reason))
-        return report
+        return self._tunnel_doctor(report)
 
     # -- tunnel control ------------------------------------------------------
 
@@ -2101,11 +2371,16 @@ class BridgeState:
             })
             self.telemetry.events.emit("tunnel.blocked", {"reason": "no_token"}, level="warn")
             self.telemetry.audit.append("tunnel.blocked", actor="system", detail={"reason": "no_token"}, outcome="denied")
-            return status
+            return self._tunnel_doctor(status)
         self.tunnel.handle(payload)
         # One report for every caller: the same function the GET route serves, so a
         # start that did nothing cannot look different from a status poll.
-        return self.tunnel_report()
+        report = self.tunnel_report()
+        if action in ("start", "restart") and report.get("publicUrl"):
+            self.fire_webhook("tunnel_online", {
+                "publicUrl": report["publicUrl"], "state": report.get("state"),
+                "flavor": report.get("flavor")})
+        return report
 
     # -- ops reporting -------------------------------------------------------
 
@@ -2275,6 +2550,7 @@ class BridgeState:
         return {
             "version": VERSION,
             "generatedAt": now,
+            "mcpTools": self.mcp_dispatcher.tool_list_estimate(),
             "riskLevel": worst,
             "actionableRisks": len(actionable),
             "exposed": bool(auth_mode == "open" or bind_public or (public_url and auth_mode == "open")),
@@ -2389,7 +2665,9 @@ class BridgeState:
             "version": VERSION,
             "uptimeSeconds": round(_now() - self.started, 1),
             "health": health,
-            "tunnel": self.tunnel.status(),
+            "tunnel": self.tunnel_report(),
+            "webhooks": {"count": len(self._webhooks), "events": list(self.WEBHOOK_EVENTS)},
+            "mcpTools": self.mcp_dispatcher.tool_list_estimate(),
             "metrics": {
                 "counters": {f"{c['name']}{json.dumps(c['labels'], sort_keys=True) if c['labels'] else ''}": c["value"] for c in metrics["counters"][:80]},
                 "histograms": metrics["histograms"][:20],
@@ -2771,11 +3049,23 @@ def make_http_handler(state: BridgeState):
             public_discovery: bool = False,
         ):
             if isinstance(body, (dict, list)):
-                body = json.dumps(body)
+                body = json.dumps(body, separators=(",", ":"))
             data = body.encode("utf-8") if isinstance(body, str) else body
+            # v8.0.0 perf: gzip large text/JSON responses (dashboard assets and
+            # the ~200KB tools/list payload shrink ~75-85% over tunnels).
+            # Clients that do not send Accept-Encoding: gzip see identical bytes.
+            gzipped = False
+            accept_encoding = self.headers.get("Accept-Encoding", "") or ""
+            if (len(data) >= 4096 and "gzip" in accept_encoding
+                    and (ctype.startswith("text/") or "json" in ctype or "javascript" in ctype)):
+                data = gzip.compress(data, 6)
+                gzipped = True
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            if gzipped:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Access-Control-Allow-Origin", self._cors_origin(public_discovery=public_discovery))
             self.send_header(
@@ -3466,6 +3756,12 @@ def make_http_handler(state: BridgeState):
                     return
                 return self._send(200, state.policy_report())
 
+            if path == "/api/webhooks":
+                if not self._require(qs, "read"):
+                    return
+                return self._send(200, {"webhooks": state.webhooks_list(),
+                                          "events": list(state.WEBHOOK_EVENTS)})
+
             if path == "/api/metrics":
                 if not self._require(qs, "read"):
                     return
@@ -4032,6 +4328,29 @@ def make_http_handler(state: BridgeState):
                     return self._send(400, {"error": str(exc)})
 
             # --- v5/v6 collaboration, direct live chat & web UI import --------
+            if path == "/api/webhooks":
+                if not self._require(qs, "write"):
+                    return
+                act = str(body.get("action") or "add").strip().lower()
+                try:
+                    if act == "add":
+                        hook = state.webhook_add(body.get("url"), body.get("events") or [],
+                                                 body.get("secret") or "")
+                        return self._send(200, {"ok": True, "webhook": hook})
+                    if act == "remove":
+                        removed = state.webhook_remove(str(body.get("id") or ""))
+                        if removed:
+                            return self._send(200, {"ok": True, "removed": body.get("id")})
+                        return self._send(404, {"error": "unknown webhook id"})
+                    if act == "test":
+                        queued = state.fire_webhook_test(str(body.get("id") or ""))
+                        if body.get("id") and not queued:
+                            return self._send(404, {"error": "unknown webhook id"})
+                        return self._send(200, {"ok": True, "queued": queued})
+                    return self._send(400, {"error": f"unknown webhooks action: {act}"})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+
             if path == "/api/chat":
                 act = str(body.get("action") or "send").strip().lower()
                 is_ro = act in ("history", "list") or (act == "poll" and body.get("markDelivered") is False)
@@ -4718,6 +5037,9 @@ def create_http_server(
     port: int = 8077,
     token: str = None,
     read_only: bool = False,
+    compact: bool = None,
+    defer_tools: bool = None,
+    toolsets=None,
     guard_place_id: int = None,
     state_dir: str = None,
     auto_tunnel: bool = False,
@@ -4766,6 +5088,9 @@ def create_http_server(
     state = BridgeState(
         token=resolved_token,
         read_only=read_only,
+        compact=compact,
+        defer_tools=defer_tools,
+        toolsets=toolsets,
         guard_place_id=guard_place_id,
         state_dir=state_dir,
         auto_tunnel=False,  # started after the socket is bound, so the port is known
@@ -4921,6 +5246,17 @@ def main():
                              if os.environ.get("BRIDGE_MCP_AUTO_TASK_MS") else 0.0),
                     help="Promote a tool call to an MCP task handle when it runs longer than this many "
                          "milliseconds (0 = never; needs the client to declare the tasks extension)")
+    ap.add_argument("--compact", action="store_true",
+                    default=os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Compact tool-result text (shorter trees/source/results; structuredContent stays complete)")
+    ap.add_argument("--defer-tools", action="store_true",
+                    default=os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Advertise only the core tools until search_tools reveals specialized ones (hidden tools stay callable by name)")
+    ap.add_argument("--toolsets", default=os.environ.get("BRIDGE_TOOLSETS", ""),
+                    help="Comma-separated tool presets to advertise (core, studio, build, qa, media, ops, web); empty = all tools")
+    ap.add_argument("--preset", choices=["safe", "balanced", "full"],
+                    default=os.environ.get("BRIDGE_PRESET") or None,
+                    help="Launch preset: safe (Inspector + gate all), balanced (token + gate destructive), full (gate off). Explicit --read-only/--require-confirm win.")
     ap.add_argument("--state-dir", default=os.environ.get("BRIDGE_STATE_DIR"),
                     help="Directory for bus/token/audit/tunnel state (default: roblox-bridge/bridge_state)")
     ap.add_argument("--web", choices=["off", "read", "write"], default=None,
@@ -4952,11 +5288,18 @@ def main():
     if args.web_max_bytes:
         os.environ["BRIDGE_WEB_MAX_BYTES"] = str(args.web_max_bytes)
 
+    effective_read_only, effective_require_confirm = args.read_only, args.require_confirm
+    if args.preset:
+        effective_read_only, effective_require_confirm = resolve_launch_preset(
+            args.preset,
+            read_only=True if "--read-only" in sys.argv else None,
+            require_confirm=args.require_confirm if "--require-confirm" in sys.argv else None,
+        )
     srv, state = create_http_server(
         host=args.host,
         port=args.port,
         token=args.token,
-        read_only=args.read_only,
+        read_only=effective_read_only,
         guard_place_id=args.place_id,
         state_dir=args.state_dir,
         auto_tunnel=args.tunnel,
@@ -4967,11 +5310,14 @@ def main():
         public_url=args.public_url,
         sweep_interval=args.sweep_interval,
         sweep_offline_seconds=args.sweep_offline,
-        require_confirm=args.require_confirm,
+        require_confirm=effective_require_confirm,
         confirm_ttl_seconds=args.confirm_ttl,
         confirm_allowance_seconds=args.confirm_allowance,
         confirm_wait_seconds=args.confirm_wait,
         auto_task_ms=args.auto_task_ms,
+        compact=args.compact,
+        defer_tools=args.defer_tools,
+        toolsets=args.toolsets or None,
         # v7.0.2 made authentication opt-in, but `not bool(args.auth)` alone meant
         # that a credential the caller *explicitly supplied* was thrown away:
         # `--token X` (and `setup.py --tunnel`, which always passes one) still
@@ -4987,6 +5333,10 @@ def main():
         frame_ancestors=args.frame_ancestors,
     )
     ro_str = " [READ-ONLY INSPECTOR]" if state.read_only else ""
+    compact_str = " [COMPACT]" if getattr(state, "compact", False) else ""
+    defer_str = " [DEFER-TOOLS]" if getattr(state, "defer_tools", False) else ""
+    toolsets_str = (" [TOOLSETS:" + ",".join(getattr(state, "toolset_presets", ()) or ()) + "]"
+                    if getattr(state, "toolset_presets", ()) else "")
     bound_port = srv.server_address[1]
     if not state.token:
         # v6.1.0 (P0-S5): open mode is an explicit choice now, so it is recorded
@@ -5003,7 +5353,7 @@ def main():
         except Exception:  # noqa: BLE001 - telemetry must never stop startup
             pass
     print(
-        f"[bridge] v{VERSION}{ro_str} listening on {args.host}:{bound_port} "
+        f"[bridge] v{VERSION}{ro_str}{compact_str}{defer_str}{toolsets_str} listening on {args.host}:{bound_port} "
         f"(token {'set' if state.token else 'DISABLED (open admin)'}, "
         f"Control Center http://127.0.0.1:{bound_port}/, "
         f"MCP http://127.0.0.1:{bound_port}/mcp, ops http://127.0.0.1:{bound_port}/#ops)",

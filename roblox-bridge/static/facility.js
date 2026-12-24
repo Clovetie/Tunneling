@@ -12,7 +12,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '7.5.0';
+  const VERSION = '8.3.0';
   const POLL_MS = 6000;
   const MANAGER_STORAGE_KEY = 'arena_facility_manager_v1';
   const FACILITY_RISK_PE = { ZAYIN: 4, TETH: 8, HE: 14, WAW: 22, ALEPH: 32 };
@@ -1347,7 +1347,7 @@
       });
       ownerSec.appendChild(list);
     } else {
-      ownerSec.appendChild(text('div', 'Unassigned — pick an agent below to assign or claim.', 'muted small'));
+      ownerSec.appendChild(text('div', 'Unassigned. Pick an agent below to assign or claim.', 'muted small'));
     }
     host.appendChild(ownerSec);
 

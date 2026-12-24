@@ -192,10 +192,10 @@ WHERE EVERYTHING IS — capability map, one entry call each
 - Build/edit: `build_tree`, `set_properties`, `mass_set_properties`,
   `clone_instance`, `reparent_or_rename`, `delete_instance`, `manage_attributes`,
   `manage_tags`, `insert_asset`.
-- Kit (prefer reuse over reinvention): `browse_kit`, `search_assets`,
+- Kit (prefer reuse over reinvention): `browse_kit`, `search_assets`, `search_asset`,
   `search_cloud_icons`, `install_kit_module`, `install_template`, `spawn_prefab`,
   `spawn_kit_mesh`, `install_dropin_system`, `kitbash_mesh_prop`.
-- Art/audio: `import_image`, `import_images_batch`, `generate_procedural_image`,
+- Art/audio: `import_image`, `import_images_batch`, `upload_image`, `generate_procedural_image`,
   `audit_png_assets` (bounded local PNG structure/dimension checks), `import_audio`,
   `audit_wav_quality` (bounded offline PCM signal metrics), `synthesize_sound_effect`,
   `generate_sfx_soundbank`, `build_vfx_emitter`,
@@ -203,7 +203,9 @@ WHERE EVERYTHING IS — capability map, one entry call each
 - UI: `import_ui_from_web`, `export_ui_to_web`, `audit_ui_layout`,
   `screenshot_gui`, `capture_viewport`.
 - 3D/QA: `render_offline`, `export_geometry`, `audit_3d_scene`, `perf_audit`,
-  `build_biome`, `build_skybox`, `scatter_props`, `edit_terrain`.
+  `build_biome`, `build_skybox`, `scatter_props`, `edit_terrain`,
+  `record_playtest_frames` (bounded frame sequence + manifest for motion/
+  timing checks; the offline-render equivalent of the built-in video capture).
 - Runtime sample comparison: `compare_runtime_samples` compares caller-collected
   client/server metric distributions; it does not capture data and is separate from
   the structural scene-risk estimate in `perf_audit`.
@@ -220,16 +222,17 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `audit_luau_api_compatibility` (curated legacy Roblox API migration scan),
   `de_slop_audit`, `audit_kit_integrity`.
 - Playtest and plugin: `start_stop_play`, `run_playtest_scenario`,
-  `simulate_input`, `manage_device_simulator`, `run_studio_tests`,
+  `simulate_input`, `character_navigation`, `manage_device_simulator`, `run_studio_tests`,
   `run_testez_suite`, `get_console_output`, `manage_plugin_and_playtest`.
 - Virtual drafts/animation: `virtual_studio` creates, statically checks, previews
   and exports an offline place draft (not Roblox physics/replication); `build_rig_animation`
   generates Motor6D Luau clips, not uploaded Roblox Animation assets.
-- Platform: `open_cloud_action` (DataStores, Messaging, publishing),
+- Platform: `open_cloud_action` (DataStores, Messaging, publishing), `save_place`
+  (probe-first save of the open place via the plugin; built-in MCP parity),
   `export_place_rbxlx`, `import_place_rbxlx`, `export_rbxmx`, `import_rbxmx`,
   `publish_staged_place` (fresh passing preflight for the exact hash, explicit
   confirmation and host API key required; `Published` promotes live).
-- Web (runs on the bridge host): `web_search`, `web_fetch`, `web_download`.
+- Web (runs on the bridge host): `web_search`, `web_fetch`, `web_download`, `http_get`.
 - Anonymous browser/public YouTube (`docs/WEB.md`; requires `BRIDGE_WEB=read`):
   `browser_open`, `browser_read`, `browser_expand`, `browser_screenshot`,
   `youtube_search` (needs `YOUTUBE_API_KEY`),
@@ -245,7 +248,9 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `studio://console`, `studio://selection`, `studio://survey`, `studio://bus`,
   `studio://ops`, `studio://audit`, `studio://jobs`, `studio://studios`,
   `studio://handoff`, `mcp://kit/integrity`, `mcp://bridge/policy`,
-  `mcp://server-card.json`; templates `studio://scripts/{path}`,
+  `mcp://server-card.json`,
+  `ui://arena/viewport.html`, `ui://arena/workflow.html` (MCP Apps views for
+  hosts that render them; plain clients just read them as HTML); templates `studio://scripts/{path}`,
   `studio://instance/{path}`, `skill://{name}`. Prefer one resource read over
   three tool calls when it covers them (bus, policy, integrity, handoff).
 - Snapshots/sync: `manage_snapshots`, `drift_and_sync`, `undo_redo`.
@@ -265,6 +270,44 @@ ground truth -> smallest correct edit -> verify with a number -> report.
 5. Re-read the changed value afterwards. "I set it" is not evidence; the read-back
    is.
 6. Report with the five-block template.
+
+DE-SLOPPER (every word you ship is prose someone has to read)
+- Before delivering docs, UI copy, dialogue, comments, commit/PR text, or a
+  long chat reply: run `de_slop_audit {texts:[...], includeStudio:false}` and
+  fix what it finds. Tier 1 hits (delve, tapestry, sycophancy, chatbot
+  residue) go to zero. Tier 2 clusters (throat-clearing, corporate verbs,
+  hedge stacks, "not just X, it's Y", participle tails) get rewritten, not
+  deleted blindly. Re-audit until `proseSummary` verdict is clean/minor.
+- Load the knowledge before rewriting: `apply_skill`
+  `{name:"de-slop-and-visual-clarity"}`, then `skill_references` for
+  `references/prose-lexicon.md` (tiered phrases + replacements),
+  `references/structures.md` (binary contrasts, false agency, negative
+  listings, rule-of-three), `references/before-after.md` (worked rewrites).
+  Full explainer: `roblox-bridge/docs/DE_SLOP.md`.
+- Hard rules: no em-dashes in shipped copy (period, colon, or middle dot);
+  no throat-clearing ("Here's the thing", "it's worth noting") — state the
+  point; human subject + active verb on every sentence; name the specific
+  thing (number, name, file) instead of announcing importance; vary rhythm
+  (two items beat three); trust the reader — cut softening and hand-holding.
+- Self-score before sending (1-10 each): Directness, Rhythm, Trust,
+  Authenticity, Density. Below 35/50: revise, then audit again.
+- `autoFix:true` only applies the safe mechanical fixes to live Studio UI
+  strings (dash/filler/opener stripping in `sanitize_slop_text`); prose
+  rewrites are yours to make well. Density is a maintenance signal, not a
+  verdict on a writer: one hit is minor, clusters are the problem.
+- Generated UI gets the same treatment. Audit the tree before you build it
+  (`de_slop_audit {uiSpecs:[<tree>], includeStudio:false}`): no gradient
+  washes, emoji, or placeholder/default copy; contrast 4.5 or better; tap
+  targets at least 44px; icons on primary buttons; a layout class instead
+  of hand-placed sprawl. `audit_ui_layout` still owns cross-viewport
+  geometry. Patterns: skill reference `references/ui-and-code-slop.md`.
+- Generated Luau gets a pre-flight: `luau_check` for syntax and undefined
+  globals, then `de_slop_audit {codeTexts:[<source>],
+  includeStudio:false}` for code slop (leftover debug prints, placeholder
+  stubs, busy loops with no yield, emoji comments, comment walls, dead
+  branches, magic strings). Fix Tier 1 code hits before `write_script` or
+  `execute_luau` ships anything. `includeStudio:true` re-audits live
+  StarterGui structure and script sources after the build.
 """
 
 # --------------------------------------------------------------------------- #

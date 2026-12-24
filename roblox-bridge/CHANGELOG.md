@@ -4,6 +4,85 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.5.0 (2026-12-24)
+
+### Added
+- **UI-structure de-slop** — `analyze_ui_structure` audits UI trees (inline `uiSpecs` in prefab/Studio node shape, or the live StarterGui tree under `includeStudio`) for generated-filler structure: 2+ `UIGradient` washes, emoji or placeholder/default copy ("TextLabel", "Lorem ipsum"), contrast below 4.5 (below 3.0 unreadable), rainbow-saturated fills, text over 90 chars, all-caps walls, `TextSize` under 12, tap targets under 28px, button clusters with no icons, HUDs over 12 text elements, and hand-placed sprawl with no layout class. Typed prefab values (Color3/UDim2 `__t`/`v` shapes) are parsed defensively; contrast is only judged when both colors are present on a mostly opaque background. Cross-viewport geometry remains `audit_ui_layout`'s job.
+- **Code de-slop + sanity** — `analyze_code_slop` audits Luau snippets (`codeTexts`) and, under `includeStudio` with `scanScripts`, live Script/LocalScript/ModuleScript sources (bounded at 40 scripts): placeholder markers and empty function stubs (Tier 1), `while true` loops with no yield in the next 12 lines (Tier 1 freeze risk), 4+ leftover `print(` calls, emoji anywhere including comments, dead `if false/true` branches, comment walls, commented-out code, lines over 140 chars, nesting over 5, and string literals repeated 4+ times. Every snippet analysis carries a `sanity` block from `check_luau_source` (syntax result, undefined globals, toolchain backend, stated plainly as unavailable when no Luau binary exists on the machine).
+
+### Changed
+- Knowledge surface grows with the checks: new skill reference `references/ui-and-code-slop.md` (pattern tables, thresholds, fixes, workflow), SKILL.md section 5, anti-slop checklist sections 3-4, a UI/code section in `docs/DE_SLOP.md`, and DE-SLOPPER entry-prompt rules (audit UI trees before building, pre-flight Luau with `luau_check` plus `codeTexts` before shipping code). Additive output fields only (`codeAnalyses`/`codeSummary`, `uiAnalyses`/`uiSummary`, `studioScriptsScanned`); no new tools (still 135), no schema breaks.
+
+### Compatibility notes
+- Release stamps move to `8.5.0` (bridge, plugin, mock, launcher, workflow, facility).
+
+## 8.4.0 (2026-12-24)
+
+### Added
+- **De-Slopper (tiered prose analysis)** — `de_slop_audit` now runs `analyze_prose_slop` over inline `texts` and live Studio UI strings: Tier 1 dead giveaways (sycophancy, chatbot residue, focal words: delve/tapestry/realm/meticulously), Tier 2 corporate and inflated tells (leverage-class verbs, seamless/robust, throat-clearing, emphasis crutches, significance inflation, vague attribution and declaratives, hedge stacks, binary contrasts, participle tails), Tier 3 weak signals (formal transitions, meta-commentary, copula avoidance, adverb and rule-of-three clusters, em-dash and negative-listing patterns). Per-text findings carry category, tier, count, line numbers and a one-line fix, plus tier hits, a weighted score (3/2/1 points), points per 1,000 words, and a clean/minor/clustered verdict in `proseSummary`. It measures pattern density, never authorship: one hit is minor, clusters are the problem.
+- **Knowledge resources** — `docs/DE_SLOP.md` (what slop is, why models produce it, the three layers, false-positive discipline, sources) and three new skill references under `de-slop-and-visual-clarity`: `references/prose-lexicon.md` (tiered phrases with plain replacements), `references/structures.md` (binary contrasts, false agency, negative listings, rule-of-three, sandwich rhythm), and `references/before-after.md` (worked rewrites for dialogue, HUD tooltips, docs, commits, chat). Phrase and pattern lists adapted from stop-slop (MIT), the ai-slop-detector pattern catalogue, and slopbuster-style tiering; the Tier 1 focal-word list follows Kobak et al.'s excess-word research.
+
+### Changed
+- `sanitize_slop_text` strips leading sycophancy/throat-clearing openers (`Great question!`, `Here's the thing:`) in addition to dashes and filler connectors, reporting them in `openersStripped`; the `arena_entry`/`build_entry` prompts gain a DE-SLOPPER section teaching audit → rewrite → re-audit plus the five-dimension self-score (Directness, Rhythm, Trust, Authenticity, Density). No new tools (still 135); no schema breaks.
+
+### Compatibility notes
+- Release stamps move to `8.4.0` (bridge, plugin, mock, launcher, workflow, facility). `de_slop_audit` output gains additive fields (`proseSummary`, per-text `prose` analyses); `sanitizedTexts` entries gain `openersStripped`.
+
+## 8.3.0 (2026-12-24)
+
+### Added
+- **`search_asset` (remote Creator Store search)** — queries `POST apis.roblox.com/toolbox-service/v2/assets:search` with the documented request shape: keyword, `assetType` (default Model) or taxonomy `categoryPath`, `userId`/`groupId` creator scope, tags/facets, price-cent bounds, verified-creators filter, `sortCategory`, and pageNumber/pageToken paging; responses are trimmed before returning. Requires an Open Cloud API key with Creator Store read access (`ROBLOX_OPEN_CLOUD_API_KEY` or `apiKey`) — the caveat vs the built-in server (which brokers Studio sign-in) is stated in the tool description and the error message. `search_assets` remains the offline no-key kit-registry search. Read-only.
+- **`upload_image` (URL-batch upload)** — uploads 1–10 image URLs through the `import_image` pipeline (SSRF-guarded fetch, repo install with batch-de-duplicated names) with per-item failure isolation and a URL→result map. `publishVia` defaults to `open_cloud` when `ROBLOX_OPEN_CLOUD_API_KEY` is set, else local-only; `'studio'` publishes live via the plugin. Confirmation-gated alongside `import_image`.
+- **`http_get` (docs-scoped fetch)** — HTTPS-only `create.roblox.com`/`developer.roblox.com` fetch over the `webtools` guarded path, returning plain text or up to 8 keyword excerpts (match count + windows) for pulling single facts out of long reference pages. `web_fetch` remains the general-web tool. Read-only.
+
+Tools: 132 → 135. The ECOSYSTEM parity matrix rows for all three move from Partial to Have (with the API-key caveat recorded); what remains partial is official-only by construction.
+
+### Compatibility notes
+- Release stamps move to `8.3.0` (bridge, plugin, mock, launcher, workflow, facility). Three additive tools; no schema changes to existing tools.
+
+## 8.2.0 (2026-12-24)
+
+### Added
+- **`character_navigation` (built-in parity)** — moves a running playtest's player character to a world position (`targetPosition {x,y,z}`) or an instance path (`targetPath`: BasePart position or Model PrimaryPart) via the Client Humanoid's `MoveTo`, with a WalkSpeed `speedMultiplier` (clamped 0.1–8) that is always restored afterwards. The call waits for arrival (within 3 studs), death, or the bounded budget (`timeoutSeconds`, clamped 5–120) and reports `arrived` / `reason` / `distance` / `durationMs` / start+end positions. Outside a playtest it returns an honest `not_playing` instead of pretending. Confirmation-gated alongside `simulate_input`; registered in the `studio` toolset. Tools: 131 → 132.
+
+### Documentation
+- **Built-in Studio MCP parity matrix** (`docs/ECOSYSTEM.md`) — every tool and platform feature on the official *Connect to the Roblox Studio MCP server* page diffed against this bridge with have / partial / missing-official-only verdicts. Closed as official-only (plugin API or StudioMCP-process auth required): AI generation (`generate_material`, `generate_procedural_model`, `generate_avatar`), `list_place`, `open_place`/`close_place`, and keyless Open Cloud. Open candidates recorded: remote `search_asset` (Creator Store search endpoint identified), URL-batch `upload_image`, docs-scoped `http_get` mode.
+
+### Compatibility notes
+- Release stamps move to `8.2.0` (bridge, plugin, mock, launcher, workflow, facility). One additive tool; no schema changes to existing tools.
+
+## Unreleased
+
+### Fixed
+- **VS Code MCP configuration now works out of the box on every VS Code version** — `setup.py --write-mcp` (and the launcher's *Configure stdio MCP*) now write both dialects side by side: the portable root `.mcp.json` (`mcpServers`, preferred by current VS Code / Copilot Agent mode) and VS Code's native `.vscode/mcp.json` (`servers`, read by older VS Code). The generated stdio entry also gained `--auto-install-plugin`, so the first launch from the editor installs/syncs the Studio plugin and starts or attaches to the bridge by itself. Generated config files are gitignored because the HTTP variant embeds the bridge Bearer token. Walkthrough: `docs/VS_CODE.md`.
+
+## 8.1.0 (2026-12-24)
+
+### Added
+- **MCP Apps views (SEP-1865)** — `capture_viewport`, `record_playtest_frames`, and `workflow_board` now declare `_meta.ui.resourceUri` pointing at self-contained `ui://arena/viewport.html` and `ui://arena/workflow.html` views (mime `text/html;profile=mcp-app`, advertised via the `io.modelcontextprotocol/ui` extension in `server/discover` and modern capabilities). Apps-capable hosts render the views in a sandboxed iframe beside the chat; the viewport view shows the captured image and refreshes through the host, the workflow view renders board lanes/agents and refreshes. Hosts without MCP Apps ignore the metadata and receive the standard text/image/structured results. Resources count is now 16. Templates are static HTML with no external references; all dynamic strings are set via `textContent`.
+
+### Changed
+- **Control Center CSS deduplication** — 11 exact-duplicate top-level rules (including the duplicated `:root` token block) removed by deleting the earlier copy of each pair, which is cascade-identical by construction; the later rule still wins. Near-duplicates with different declarations were left alone.
+- **Direct-chat renderer rebuilt without `innerHTML`** — operator/agent messages are now DOM-built with `textContent` (structure, classes, and inline styles preserved). The remaining dashboard `innerHTML` sinks were audited in this pass: every interpolation of bridge/peer data already goes through `esc()` or `actData()` JSON encoding, so they stay as defense-in-depth rather than behaviour changes.
+
+### Compatibility notes
+- Release stamps move to `8.1.0` (bridge, plugin, mock, launcher, workflow, facility). No tool or schema changes; MCP Apps metadata is additive and ignored by non-Apps clients.
+
+## 8.0.0 (2026-12-24)
+
+### Added
+- **Outbound webhooks** — operator systems can subscribe to bridge events (`task_created`, `task_claimed`, `task_completed`, `tunnel_online`) via `bridge_ops` actions (`webhooks`, `webhook_add`, `webhook_remove`, `webhook_test`) or `/api/webhooks`. Deliveries are POSTed JSON on a background thread with bounded retries (0s/2s/8s) and an optional HMAC-SHA256 `X-Arena-Signature` header; secrets live only in `bridge_state/webhooks.json` (0600-style atomic writes) and are never returned by the list route. URLs must be https (http allowed only on loopback). Delivery is sequential per bridge: a slow endpoint delays later ones by at most the retry budget.
+- **`record_playtest_frames` motion capture** — bounded frame sequences (1–24 frames, optional interval) rendered offline from the Edit tree or the live Client tree during a playtest, with per-frame timestamps and SHA-256 hashes, saved PNGs + `manifest.json` under the bridge state dir, and optional first/last-frame images. This is the honest offline-render equivalent of the built-in MCP `video_capture`: the plugin has no video encoder, frames are software renders (not native pixels), and long captures take the existing MCP Tasks handle path.
+- **`save_place` notes and statuses** — the tool now accepts a version-history `note` (passed to the plugin save call first, with a plain-call fallback) and returns official-style statuses (`Saved`, `NotNeeded`, `NeedsUserAction`, `Busy`, `Failed`) alongside the existing probe trail.
+- **Control Center command palette and view preferences** — Ctrl/Cmd+K opens a fuzzy palette (jump to any section, refresh ops/policy/fleet/metrics, copy configs, toggle view prefs), plus density (comfortable/compact) and accent (blue/teal/amber) controls persisted in `localStorage`. Palette rows are built with `textContent` only.
+- **`bridge_ops` feedback** — files a short report into operator chat (built-in `submit_feedback` parity), visible in the dashboard chat and audit trail.
+
+### Performance
+- **Gzip + compact JSON responses** — large HTTP responses (dashboard assets, the ~200KB `tools/list`) are gzip-encoded when the client sends `Accept-Encoding: gzip` and JSON is written with compact separators. Measured: dashboard JS/CSS/HTML 573KB → ~146KB on the wire; `tools/list` JSON shrinks ~5% from separators alone and ~85% gzipped. Clients without gzip support see identical bytes.
+
+### Changed
+- **The release is `8.0.0` everywhere** — bridge, plugin, mock, launcher, workflow and facility stamps. Python stamps now import from the single `_version.py` (tranche 3); `tools/emit_facts.py` and `arena_launcher.py` read it first, with the launcher keeping a legacy-literal fallback for older staged trees. Plugin and bridge must match major-minor-patch per the version matrix.
+
 ## 7.5.0 (2026-12-23)
 
 ### Added

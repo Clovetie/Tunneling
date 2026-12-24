@@ -200,7 +200,7 @@ function focusDashboardSearch(){
   if(any.length){
     // Jump to the section that owns the first available search control rather
     // than focusing an invisible field on another tab.
-    toast('No search field on this tab — opening the first search section.');
+    toast('No search field on this tab. Opening the first search section.');
     const host = any[0].closest('.tab-pane');
     if(host && openTab(String(host.id || '').replace(/^tab-/, ''))){
       any[0].focus();
@@ -223,6 +223,11 @@ function refreshDashboard(){
 }
 
 function onDashboardKeydown(ev){
+  if((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'k'){
+    ev.preventDefault();
+    if(PALETTE_OPEN) closePalette(); else openPalette();
+    return;
+  }
   if(ev.defaultPrevented || isTypingTarget(ev.target)) return;
   if(ev.ctrlKey || ev.metaKey || ev.altKey) return;
   const key = ev.key;
@@ -239,8 +244,172 @@ function onDashboardKeydown(ev){
     ev.preventDefault();
     KEY_CHORD = 'g';
     KEY_CHORD_TIMER = setTimeout(() => { KEY_CHORD = null; }, 1200);
-    toast('g… — press o for Operations, w for the Workflow canvas');
+    toast('Press g, then o for Operations or w for the Workflow canvas');
   }
+}
+
+
+/* -- v8.0.0: command palette + view preferences -----------------------------
+   Ctrl/Cmd+K opens a fuzzy command palette (sections + common ops). Density
+   and accent are view preferences persisted in localStorage; they only
+   restyle, never change what the bridge does. Palette rows are built with
+   textContent so tool/tab names can never become markup. */
+let PALETTE_OPEN = false;
+let PALETTE_ITEMS = [];
+let PALETTE_INDEX = 0;
+
+function paletteActions(){
+  const items = [];
+  Array.prototype.slice.call(document.querySelectorAll('[role="tab"]')).forEach(btn => {
+    const controls = btn.getAttribute('aria-controls') || '';
+    const target = controls.replace(/^tab-/, '');
+    const title = String(btn.textContent || '').trim();
+    if(target && title) items.push({title: 'Go to ' + title, hint: 'section',
+      run: () => openTab(target)});
+  });
+  items.push({title: 'Refresh dashboard', hint: 'ops', run: () => refreshDashboard()});
+  items.push({title: 'Refresh operations panel', hint: 'ops', run: () => refreshOps()});
+  items.push({title: 'Refresh policy panel', hint: 'policy', run: () => refreshPolicy()});
+  items.push({title: 'Refresh fleet strip', hint: 'fleet', run: () => refreshFleet()});
+  items.push({title: 'Refresh metrics', hint: 'metrics', run: () => refreshMetrics()});
+  items.push({title: 'Focus dashboard search', hint: 'find', run: () => focusDashboardSearch()});
+  items.push({title: 'Toggle compact density', hint: 'view', run: () => toggleDensity()});
+  items.push({title: 'Cycle accent theme', hint: 'view', run: () => cycleAccent()});
+  const cfg = document.getElementById('cfg-json');
+  if(cfg) items.push({title: 'Copy .mcp.json config', hint: 'setup',
+    run: () => copyText(cfg.textContent)});
+  return items;
+}
+
+function paletteScore(item, query){
+  const hay = (item.title + ' ' + (item.hint || '')).toLowerCase();
+  const q = String(query || '').trim().toLowerCase();
+  if(!q) return 1;
+  if(hay.indexOf(q) === 0) return 4;
+  if(hay.indexOf(q) >= 0) return 3;
+  let i = 0;
+  for(let j = 0; j < hay.length && i < q.length; j++){ if(hay[j] === q[i]) i++; }
+  return i === q.length ? 1 : 0;
+}
+
+function filterPalette(items, query){
+  return items
+    .map((item, idx) => ({item, idx, score: paletteScore(item, query)}))
+    .filter(row => row.score > 0)
+    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
+    .map(row => row.item);
+}
+
+function paletteEls(){
+  return {
+    box: document.getElementById('palette'),
+    input: document.getElementById('palette-input'),
+    list: document.getElementById('palette-list'),
+  };
+}
+
+function renderPalette(){
+  const els = paletteEls();
+  if(!els.list) return;
+  while(els.list.firstChild) els.list.removeChild(els.list.firstChild);
+  PALETTE_ITEMS.slice(0, 12).forEach((item, i) => {
+    const li = document.createElement('li');
+    li.setAttribute('role', 'option');
+    if(i === PALETTE_INDEX) li.className = 'active';
+    const label = document.createElement('span');
+    label.textContent = item.title;
+    const hint = document.createElement('span');
+    hint.className = 'hint';
+    hint.textContent = item.hint || '';
+    li.appendChild(label);
+    li.appendChild(hint);
+    li.addEventListener('click', () => { closePalette(); item.run(); });
+    els.list.appendChild(li);
+  });
+}
+
+function openPalette(){
+  const els = paletteEls();
+  if(!els.box || !els.input) return;
+  PALETTE_OPEN = true;
+  PALETTE_ITEMS = filterPalette(paletteActions(), '');
+  PALETTE_INDEX = 0;
+  els.box.hidden = false;
+  els.input.value = '';
+  renderPalette();
+  els.input.focus();
+}
+
+function closePalette(){
+  const els = paletteEls();
+  PALETTE_OPEN = false;
+  if(els.box) els.box.hidden = true;
+}
+
+function onPaletteKeydown(ev){
+  if(ev.key === 'Escape'){ ev.preventDefault(); closePalette(); return; }
+  if(ev.key === 'ArrowDown' || ev.key === 'ArrowUp'){
+    ev.preventDefault();
+    const max = Math.min(PALETTE_ITEMS.length, 12) - 1;
+    if(max < 0) return;
+    PALETTE_INDEX = ev.key === 'ArrowDown'
+      ? Math.min(max, PALETTE_INDEX + 1) : Math.max(0, PALETTE_INDEX - 1);
+    renderPalette();
+    return;
+  }
+  if(ev.key === 'Enter'){
+    ev.preventDefault();
+    const item = PALETTE_ITEMS[PALETTE_INDEX];
+    closePalette();
+    if(item) item.run();
+  }
+}
+
+function initPalette(){
+  const els = paletteEls();
+  if(!els.input || els.input.dataset.paletteBound) return;
+  els.input.dataset.paletteBound = '1';
+  els.input.addEventListener('keydown', onPaletteKeydown);
+  els.input.addEventListener('input', () => {
+    PALETTE_ITEMS = filterPalette(paletteActions(), els.input.value);
+    PALETTE_INDEX = 0;
+    renderPalette();
+  });
+}
+
+const VIEW_ACCENTS = ['blue', 'teal', 'amber'];
+
+function applyViewPrefs(){
+  try {
+    const density = localStorage.getItem('arena_density');
+    if(density === 'compact') document.body.dataset.density = 'compact';
+    const accent = localStorage.getItem('arena_accent');
+    if(VIEW_ACCENTS.indexOf(accent) >= 0 && accent !== 'blue') document.body.dataset.accent = accent;
+  } catch(_){}
+}
+
+function toggleDensity(){
+  const compact = document.body.dataset.density !== 'compact';
+  if(compact) document.body.dataset.density = 'compact';
+  else delete document.body.dataset.density;
+  try { localStorage.setItem('arena_density', compact ? 'compact' : 'comfortable'); } catch(_){}
+  toast(compact ? 'Compact density on' : 'Comfortable density on');
+  return compact;
+}
+
+function setAccent(name){
+  if(VIEW_ACCENTS.indexOf(name) < 0) return false;
+  if(name === 'blue') delete document.body.dataset.accent;
+  else document.body.dataset.accent = name;
+  try { localStorage.setItem('arena_accent', name); } catch(_){}
+  toast('Accent: ' + name);
+  return true;
+}
+
+function cycleAccent(){
+  const current = document.body.dataset.accent || 'blue';
+  const next = VIEW_ACCENTS[(VIEW_ACCENTS.indexOf(current) + 1) % VIEW_ACCENTS.length];
+  return setAccent(next);
 }
 
 let KEYS_BOUND = false;
@@ -266,7 +435,7 @@ function toast(msg){
 async function copyText(txt){
   const text = String(txt == null ? '' : txt);
   if(!text.trim()){
-    toast('Nothing to copy here yet — the prompt is still building.');
+    toast('Nothing to copy here yet. The prompt is still building.');
     return false;
   }
   // `navigator.clipboard` is unavailable in a non-secure context and is refused
@@ -295,9 +464,9 @@ async function copyText(txt){
     } catch(_){ ok = false; }
   }
   if(ok){
-    toast('Copied to clipboard — ' + text.length.toLocaleString() + ' characters.');
+    toast('Copied to clipboard: ' + text.length.toLocaleString() + ' characters.');
   } else {
-    toast('Copy was blocked by the browser — the prompt is in the Copy to Arena box. Select it and press Ctrl+C.');
+    toast('Copy was blocked by the browser. The prompt is in the Copy to Arena box. Select it and press Ctrl+C.');
   }
   return ok;
 }
@@ -312,7 +481,7 @@ function setArenaFocus(idx, title){
   ARENA_FOCUS = Number(idx) || 0;
   const label = document.getElementById('arena-current');
   if(label) label.textContent = LAST_PROMPTS.length
-    ? `Prompt ${ARENA_FOCUS + 1} of ${LAST_PROMPTS.length}${title ? ' — ' + title : ''}`
+    ? `Prompt ${ARENA_FOCUS + 1} of ${LAST_PROMPTS.length}${title ? ' · ' + title : ''}`
     : 'No prompt loaded yet';
 }
 
@@ -327,7 +496,7 @@ function copyPromptToArena(idx){
   const want = (idx === undefined || idx === null) ? ARENA_FOCUS : Number(idx);
   const body = list[want] || list[0] || '';
   if(!body){
-    toast('The prompt is still building — try again in a second.');
+    toast('The prompt is still building. Try again in a second.');
     return;
   }
   setArenaFocus(want);
@@ -380,7 +549,7 @@ function saveToken(){
   if(!value) return toast('Paste the bridge token first.');
   storeToken(value); setToken(value); box.value = '';
   hideAuthBanner();
-  toast('Token saved for this browser — reloading data…');
+  toast('Token saved for this browser. Reloading data…');
   tick(); refreshOps(); refreshPolicy(); refreshFleet(); refreshBus(); loadKitGallery(); refresh3DViewport(); run3DSceneAudit(false, false);
 }
 function applyHeaderToken(){
@@ -389,7 +558,7 @@ function applyHeaderToken(){
   if(!value) return;
   storeToken(value); setToken(value);
   hideAuthBanner();
-  toast('Header token applied — reloading data…');
+  toast('Header token applied. Reloading data…');
   tick(); refreshOps(); refreshPolicy(); refreshFleet(); refreshBus(); loadKitGallery(); refresh3DViewport(); run3DSceneAudit(false, false);
 }
 function showStaleBanner(runningVersion){
@@ -410,7 +579,7 @@ async function apiFetch(path, opts){
   }
   if(res.status === 401 || res.status === 403){
     showAuthBanner('This dashboard needs the bridge token',
-      `The bridge rejected the request (HTTP ${res.status}). Paste bridge.token — opening the console from a tunnel or LAN address cannot auto-load it.`);
+      `The bridge rejected the request (HTTP ${res.status}). Paste bridge.token. Opening the console from a tunnel or LAN address cannot auto-load it.`);
     throw new Error('unauthorized');
   }
   return res;
@@ -424,7 +593,7 @@ async function runSelfTest(){
   const title = document.getElementById('quick-out-title');
   const wrap = document.getElementById('quick-out-wrap');
   const pre = document.getElementById('quick-out');
-  title.textContent = 'v__BRIDGE_VERSION__ Self-Test — ' + (result.ok ? 'PASS' : 'FAIL');
+  title.textContent = 'v__BRIDGE_VERSION__ Self-Test: ' + (result.ok ? 'PASS' : 'FAIL');
   pre.textContent = result.humanTable + '\n\n' + JSON.stringify({suite:result.suite,studioSmoke:result.studioSmoke,toolCount:(result.toolMatrix||[]).length}, null, 2);
   wrap.style.display = 'block';
   toast(result.ok ? 'Self-test passed.' : 'Self-test reported failures or skipped Studio checks.');
@@ -670,7 +839,7 @@ function qualityStatusFor(payload, isError){
   if(isError) return 'Tool returned an error; inspect the bounded response below.';
   const coverage = payload && payload.coverage;
   if(coverage && coverage.complete === false){
-    return 'Partial coverage' + (coverage.truncatedReason ? ' · ' + coverage.truncatedReason : '') + ' — review the coverage fields before interpreting findings.';
+    return 'Partial coverage' + (coverage.truncatedReason ? ' · ' + coverage.truncatedReason : '') + '. Review the coverage fields before interpreting findings.';
   }
   const hasFindings = payload && (
     payload.ok === false ||
@@ -1579,12 +1748,12 @@ function renderPrompts(){
      live tunnel from /api/ops, then a URL the operator typed, then a placeholder
      that cannot be mistaken for something that works. */
   const typedUrl = String((document.getElementById('tunnel-url') || {}).value || '').trim();
-  const pubUrl = (LAST_TUNNEL.publicUrl || typedUrl || '<NO_TUNNEL_URL — start it in Operations>')
+  const pubUrl = (LAST_TUNNEL.publicUrl || typedUrl || '<NO_TUNNEL_URL: start it in Operations>')
     .replace(/\/+$/, '');
 
   const prompts = [
     {
-      title: "1. Next-Agent Handoff — HANDS MODE (Local Terminal Relay, No Tunnel Needed)",
+      title: "1. Next-Agent Handoff: HANDS MODE (Local Terminal Relay, No Tunnel Needed)",
       sub: "Best when the next AI agent is in a cloud sandbox without tunnel access and you paste command outputs.",
       body:
 `We are working on a Roblox Studio project (${placeName}${placeId ? ', PlaceId ' + placeId : ''}).
@@ -1595,7 +1764,7 @@ Use **HANDS MODE**: give me exact commands to run in PowerShell from \`${dir}\` 
 Available high-signal commands:
 - \`.\\ab.ps1 state\` / \`.\\ab.ps1 survey\` / \`.\\ab.ps1 tree Workspace --depth 3\`
 - \`.\\ab.ps1 grep "<pattern>" --root game\` / \`.\\ab.ps1 read <Studio.Script.Path> --start 1 --end 120 --numbers\`
-- \`.\\ab.ps1 check <local_folder_or_lua_file>\` (runs offline luau-compile + luau-analyze undefined-global check — ALWAYS run before pushing edits!)
+- \`.\\ab.ps1 check <local_folder_or_lua_file>\` (runs offline luau-compile + luau-analyze undefined-global check: ALWAYS run before pushing edits!)
 - \`.\\ab.ps1 drift <local_dir> <Studio.Root>\` & \`.\\ab.ps1 sync <local_dir> <Studio.Root>\` (validates + snapshots + syncs in 1 Ctrl+Z step)
 - \`.\\ab.ps1 edit <Studio.Script.Path> --old "..." --new "..." --replace\`
 - \`.\\ab.ps1 scenario --mode play --server-code "..." --client-code "..."\`
@@ -1603,7 +1772,7 @@ Available high-signal commands:
 Start by running a quick recon (\`.\\ab.ps1 state\` and \`.\\ab.ps1 survey\`) so you have ground truth of the open place before making changes.`
     },
     {
-      title: "2. Next-Agent Handoff — Direct Tunnel / Streamable HTTP MCP + REST",
+      title: "2. Next-Agent Handoff: Direct Tunnel / Streamable HTTP MCP + REST",
       sub: "Best when sharing a Cloudflare Quick Tunnel (`python setup.py --tunnel`) or local HTTP connection with an agent.",
       body:
 `Connect directly to my live Roblox Studio Bridge & MCP Server:
@@ -1627,7 +1796,7 @@ Rules of engagement:
 11. Run \`python3 -B tools/verify_licences.py\` before asset changes are accepted. Do not present pack-level attestations as exact file matches, or LDR skies/placeholders as HDRIs/rendered mesh previews.`
     },
     {
-      title: "3. Generic Prompt — Full Place Recon & Architecture Map (Read-Only Safe)",
+      title: "3. Generic Prompt: Full Place Recon & Architecture Map (Read-Only Safe)",
       sub: "Drop into any existing or unfamiliar Roblox place to get a complete architecture breakdown first.",
       body:
 `Survey my currently open Roblox Studio place without modifying anything yet:
@@ -1637,11 +1806,11 @@ Rules of engagement:
 4. Give me a clear architecture map, entry points, data flow between Server and Client, and top improvement opportunities before we change anything.`
     },
     {
-      title: "4. Generic Prompt — Build a Complete Feature + Playtest Verification Loop",
+      title: "4. Generic Prompt: Build a Complete Feature + Playtest Verification Loop",
       sub: "End-to-end engineering workflow using 3D instance building, verified Luau scripts, and automated Play Solo checks.",
       body:
 `I want to build the following feature in my open Roblox Studio place:
-[DESCRIBE FEATURE HERE — e.g. an interactive shop / round system / obby checkpoint / ability tool]
+[DESCRIBE FEATURE HERE: e.g. an interactive shop / round system / obby checkpoint / ability tool]
 
 Follow this exact loop:
 1. Survey existing services/remotes/tags first so naming and structure match the place.
@@ -1651,7 +1820,7 @@ Follow this exact loop:
 5. Run \`run_playtest_scenario(mode="play", serverCode=..., clientCode=...)\` and check \`get_console_output\` to verify everything works cleanly with zero warnings or errors.`
     },
     {
-      title: "5. Generic Prompt — Diagnose & Fix a Runtime Bug",
+      title: "5. Generic Prompt: Diagnose & Fix a Runtime Bug",
       sub: "Uses console cursors, cross-script grep, fresh module isolation, and surgical edits.",
       body:
 `Help me track down and fix a bug in my Roblox Studio place:
@@ -1664,10 +1833,10 @@ Workflow:
 4. Explain the exact root cause, apply a minimal surgical fix with \`multi_edit\` (after \`luau_check\`), and re-run the playtest scenario to prove the fix.`
     },
     {
-      title: "6. Generic Prompt — Audit Place Security, Performance & Code Quality",
+      title: "6. Generic Prompt: Audit Place Security, Performance & Code Quality",
       sub: "Finds unvalidated Remotes, embedded free-model scripts, unanchored physics leaks, and undefined globals.",
       body:
-`Run a full technical audit of my open Roblox place (read-only first — do not modify anything until I approve):
+`Run a full technical audit of my open Roblox place (read-only first: do not modify anything until I approve):
 1. Security: find every \`RemoteEvent\` / \`RemoteFunction\` and audit all \`OnServerEvent\` / \`OnServerInvoke\` handlers for missing server-side type, range, cooldown, and ownership validation; scan \`Workspace\` for unexpected embedded \`Script\`s.
 2. Static quality: run \`luau_check\` on scripts to flag syntax issues, undefined globals, or unused variables.
 3. Physics & scene health: check total instance/part counts, unanchored parts without constraints, duplicate scripts via \`compare_instances\`, and live memory/FPS from \`get_studio_state\`.
@@ -1699,21 +1868,21 @@ function renderTips(){
     ["Always Pre-Flight Luau with `luau_check`",
      "In non-strict Luau, deleting a helper function leaves callers compiling cleanly while crashing at runtime with `attempt to call a nil value`. `luau_check` runs both `luau-compile` and `luau-analyze` to catch undefined globals before code ever reaches Studio."],
     ["Open Script Editor Tabs & >200 KB Scripts",
-     "The bridge uses `ScriptEditorService:GetEditorSource` and `UpdateSourceAsync` with CRLF -> LF normalization instead of raw `.Source` assignment — safely supporting scripts over 200 KB and keeping open Studio tabs synchronized without cursor corruption."],
+     "The bridge uses `ScriptEditorService:GetEditorSource` and `UpdateSourceAsync` with CRLF -> LF normalization instead of raw `.Source` assignment, safely supporting scripts over 200 KB and keeping open Studio tabs synchronized without cursor corruption."],
     ["Single-Step Undo (`Ctrl+Z`) + Multi-Script Snapshots",
      "Every mutating tool wraps inside a `ChangeHistoryService` recording so one `Ctrl+Z` in Studio undoes an entire build or batch sync. Before sweeping refactors, call `manage_snapshots(action='create')` for instant 1-command rollback."],
     ["Toolbox Asset Review Boundary",
-     "`insert_asset` strips embedded `Script` / `LocalScript` / `ModuleScript` containers by default (`stripScripts: true`). This removes Lua scripts only; it does not verify the creator, provenance, licence/permission, dependencies or non-script content. Stage an identified external asset in `ServerStorage`, inspect it and confirm rights before reuse — an asset ID is not a safety or rights check."],
+     "`insert_asset` strips embedded `Script` / `LocalScript` / `ModuleScript` containers by default (`stripScripts: true`). This removes Lua scripts only; it does not verify the creator, provenance, licence/permission, dependencies or non-script content. Stage an identified external asset in `ServerStorage`, inspect it and confirm rights before reuse: an asset ID is not a safety or rights check."],
     ["Zero-Drift Local Folder <-> Studio Workflow",
      "`drift_and_sync` computes identical 53-bit-safe 32-bit FNV-1a hashes in Python and Luau. Always run `mode='check'` first to inspect modified/local-only/studio-only scripts before running `mode='push'` or `mode='pull'`."],
     ["Keyboard Shortcuts (P5-U3)",
      "`/` focuses a visible search field, or opens the section with the first search field if this tab has none, `r` re-reads the bridge (jobs, ops, posture, fleet, bus), `g` then `o` opens Operations, and `g` then `w` opens the Workflow canvas. Arrow keys, Home and End move through grouped tabs when the tab strip is focused. None of these shortcuts fire while you are typing in a field or with Ctrl/Cmd/Alt held, so Ctrl+R remains the browser's reload."],
-    ["Workflow Canvas — push and pull agent work",
-     "One board of every agent and task: agents on the left, tasks in queued / active / blocked / needs-review / done lanes, with the assignment and dependency edges drawn between them. It is not a read-only picture — **push** work onto an agent (Push work, or a card's Assign / Directive controls), **pull** a finished result off the board into the tray, then Approve it or Request changes. Drag cards to place them (the layout is remembered per browser, and Auto layout puts them back). `GET`/`POST /api/workflow` and the `workflow_board` MCP tool hit the same board, so an agent and the operator see identical state."],
+    ["Workflow Canvas: push and pull agent work",
+     "One board of every agent and task: agents on the left, tasks in queued / active / blocked / needs-review / done lanes, with the assignment and dependency edges drawn between them. It is not a read-only picture: **push** work onto an agent (Push work, or a card's Assign / Directive controls), **pull** a finished result off the board into the tray, then Approve it or Request changes. Drag cards to place them (the layout is remembered per browser, and Auto layout puts them back). `GET`/`POST /api/workflow` and the `workflow_board` MCP tool hit the same board, so an agent and the operator see identical state."],
     ["Security Posture Panel (Operations)",
-     "The first card in Operations is `GET /api/policy` — the same `policy_report()` behind `mcp://bridge/policy` and `bridge_ops {\"action\":\"policy\"}`, so the three cannot disagree. The red banner fires only on `auth.mode == \"open\"` or `confirmGate.mode == \"off\"`; everything else is a colour-coded risk row with its fix. `riskLevel` is the worst *actionable* finding, so `ok` never hides a review or info row. If the report cannot be read the panel says UNAVAILABLE instead of keeping stale numbers, because green cards that no longer describe the bridge are worse than none."],
+     "The first card in Operations is `GET /api/policy`: the same `policy_report()` behind `mcp://bridge/policy` and `bridge_ops {\"action\":\"policy\"}`, so the three cannot disagree. The red banner fires only on `auth.mode == \"open\"` or `confirmGate.mode == \"off\"`; everything else is a colour-coded risk row with its fix. `riskLevel` is the worst *actionable* finding, so `ok` never hides a review or info row. If the report cannot be read the panel says UNAVAILABLE instead of keeping stale numbers, because green cards that no longer describe the bridge are worse than none."],
     ["MCP Config Per Transport (MCP Setup)",
-     "Three configs, each with the URL it actually means: `stdio` (python + `mcp_server.py`, for Claude Code / Cursor / Claude Desktop), Streamable HTTP for *this machine* (the origin this page was served from), and Streamable HTTP for the *public tunnel* (the live URL from `/api/ops`). The tunnel card refuses to fall back to localhost — a config labelled tunnel that points at 127.0.0.1 fails remotely with an error that never mentions the tunnel."],
+     "Three configs, each with the URL it actually means: `stdio` (python + `mcp_server.py`, for Claude Code / Cursor / Claude Desktop), Streamable HTTP for *this machine* (the origin this page was served from), and Streamable HTTP for the *public tunnel* (the live URL from `/api/ops`). The tunnel card refuses to fall back to localhost: a config labelled tunnel that points at 127.0.0.1 fails remotely with an error that never mentions the tunnel."],
     ["Why the Bridge Runs on Your Machine (Not Inside Cloud Preview URLs)",
      "Cloud sandbox preview hosts require browser session headers that Roblox Studio `HttpService` cannot attach. Running `server.py` locally on `:8077` works out-of-the-box for all local MCP clients, and adding `--tunnel` exposes `/mcp` + `/api/*` cleanly when a remote cloud agent needs direct access."]
   ];
@@ -1858,8 +2027,8 @@ function drawDungeonCanvas(rooms, corridors){
     pad + (z - minZ) * scale
   ];
   const roleColors = {
-    spawn: '#45e0a0', normal: '#5e6e82', treasure: '#ffc857',
-    puzzle: '#5cc8ff', saferoom: '#8dc6af', boss: '#eb4b4b'
+    spawn: '#3fb97c', normal: '#5e6e82', treasure: '#d29922',
+    puzzle: '#6aa6ff', saferoom: '#8dc6af', boss: '#eb4b4b'
   };
   (corridors || []).forEach(c => {
     const ra = rooms[c.from - 1];
@@ -2237,7 +2406,7 @@ function renderUiPreviewStage(){
 
   const allIssues = Object.values(LAST_UI_AUDIT.viewports).flatMap(v => v.issues || []);
   document.getElementById('ui-issues-title').textContent =
-    `Layout Lint Report — ${allIssues.length === 0 ? '0 Issues Across All 3 Devices!' : allIssues.length + ' Advisory / Overflow Notes'}`;
+    `Layout Lint Report: ${allIssues.length === 0 ? '0 Issues Across All 3 Devices!' : allIssues.length + ' Advisory / Overflow Notes'}`;
   document.getElementById('ui-issues-list').innerHTML = allIssues.length === 0
     ? '<div class="pill on" style="display:inline-block">Clean responsive bounds across Desktop, Tablet &amp; Mobile</div>'
     : allIssues.map(iss => `
@@ -2262,7 +2431,7 @@ function renderAuditReportUI(d, labelPrefix){
   if(!d) return;
   const prefix = labelPrefix ? (labelPrefix + ' • ') : '';
   document.getElementById('scene-audit-summary').textContent =
-    `${prefix}Audited ${d.totalPartsAudited||0} parts — Errors: ${d.errorCount||0}, Warnings: ${d.warningCount||0}` +
+    `${prefix}Audited ${d.totalPartsAudited||0} parts. Errors: ${d.errorCount||0}, Warnings: ${d.warningCount||0}` +
     (d.autoFixedUnanchored ? ` (Auto-anchored ${d.autoFixedUnanchored}!)` : '') +
     (d.autoSnappedFloating ? ` (Snapped ${d.autoSnappedFloating}!)` : '');
   const issues = d.issues || [];
@@ -2309,7 +2478,7 @@ async function refresh3DViewport(preset){
       if(!res.isError && imgItem && imgItem.data){
         document.getElementById('live-viewport-img').src = 'data:image/png;base64,' + imgItem.data;
         document.getElementById('live-viewport-meta').textContent =
-          `Live Studio (${studioPath}) • ${sc.quality || quality} quality • Camera: ${sc.cameraPreset} [${(sc.cameraPosition||[]).join(', ')}] • Visible parts: ${sc.partsVisible ?? sc.partsRendered ?? 0}/${sc.partsTotal ?? sc.partsRendered ?? 0} • Frustum-culled: ${sc.partsCulledByView || 0} • Budget-pruned: ${sc.partsPrunedForQuality || 0} • Faces: ${sc.facesRasterized||0} • Render: ${sc.renderMs ?? '—'} ms • HUD widgets: ${sc.hudElementsComposited||0}`;
+          `Live Studio (${studioPath}) • ${sc.quality || quality} quality • Camera: ${sc.cameraPreset} [${(sc.cameraPosition||[]).join(', ')}] • Visible parts: ${sc.partsVisible ?? sc.partsRendered ?? 0}/${sc.partsTotal ?? sc.partsRendered ?? 0} • Frustum-culled: ${sc.partsCulledByView || 0} • Budget-pruned: ${sc.partsPrunedForQuality || 0} • Faces: ${sc.facesRasterized||0} • Render: ${sc.renderMs ?? '·'} ms • HUD widgets: ${sc.hudElementsComposited||0}`;
         return;
       }
     } catch(_){}
@@ -2338,7 +2507,7 @@ async function refresh3DViewport(preset){
       document.getElementById('live-viewport-img').src = 'data:image/png;base64,' + d.imageBase64;
       const sc = d.meta || {};
       document.getElementById('live-viewport-meta').textContent =
-        `${d.sourceLabel || source} • ${sc.quality || quality} quality • Camera: ${sc.cameraPreset} [${(sc.cameraPosition||[]).join(', ')}] • Visible parts: ${sc.partsVisible ?? sc.partsRendered ?? 0}/${sc.partsTotal ?? sc.partsRendered ?? 0} • Frustum-culled: ${sc.partsCulledByView || 0} • Budget-pruned: ${sc.partsPrunedForQuality || 0} • Faces: ${sc.facesRasterized||0} • Render: ${sc.renderMs ?? '—'} ms • HUD widgets: ${sc.hudElementsComposited||0}`;
+        `${d.sourceLabel || source} • ${sc.quality || quality} quality • Camera: ${sc.cameraPreset} [${(sc.cameraPosition||[]).join(', ')}] • Visible parts: ${sc.partsVisible ?? sc.partsRendered ?? 0}/${sc.partsTotal ?? sc.partsRendered ?? 0} • Frustum-culled: ${sc.partsCulledByView || 0} • Budget-pruned: ${sc.partsPrunedForQuality || 0} • Faces: ${sc.facesRasterized||0} • Render: ${sc.renderMs ?? '·'} ms • HUD widgets: ${sc.hudElementsComposited||0}`;
       if(d.audit){
         renderAuditReportUI(d.audit, d.isFallback ? 'Offline Showcase' : '');
       }
@@ -2690,6 +2859,8 @@ async function initBoot(){
   } catch(_){}
   bindViewportInteractiveControls();
   bindKeyboardShortcuts();
+  applyViewPrefs();
+  initPalette();
   refreshPolicy();
   renderTips();
   renderPrompts();
@@ -2772,7 +2943,7 @@ async function downloadPluginFile(){
     a.remove();
     setTimeout(() => URL.revokeObjectURL(href), 4000);
     if(out) out.textContent = 'ArenaBridge.lua downloaded. It carries a dedicated write token '
-      + '(not your owner credential) that expires in 24h — revoke it any time from the Ops console.';
+      + '(not your owner credential) that expires in 24h. Revoke it any time from the Ops console.';
     toast('ArenaBridge.lua downloaded');
   } catch(err){
     const msg = `Plugin download failed: ${err.message}`;
@@ -2791,7 +2962,7 @@ async function installLocalPluginUI(){
     });
     const d = await r.json();
     if(out) out.textContent = JSON.stringify(d, null, 2);
-    toast(d.installedToOsPlugins ? `Installed ArenaBridge.lua v${PAGE_VERSION} to local Studio Plugins!` : 'Local Studio Plugins folder not found on this host — use Download button instead.');
+    toast(d.installedToOsPlugins ? `Installed ArenaBridge.lua v${PAGE_VERSION} to local Studio Plugins!` : 'Local Studio Plugins folder not found on this host. Use the Download button instead.');
     loadPluginDashboard();
   } catch(e){
     if(out) out.textContent = String(e);
@@ -2890,7 +3061,7 @@ async function tick(){
     const peers = s.peers || [];
     const onlinePeers = peers.filter(p => p.online);
     document.getElementById('c-peers').textContent = onlinePeers.length + ' online';
-    document.getElementById('c-tools').textContent = s.mcp_tools ?? '—';
+    document.getElementById('c-tools').textContent = s.mcp_tools ?? '·';
     document.getElementById('c-queued').textContent = s.queued || 0;
     document.getElementById('c-snaps').textContent = s.snapshots || 0;
     const rows = s.recent || [];
@@ -2997,7 +3168,7 @@ function renderFleet(d){
   if(chips){
     chips.innerHTML = studios.length
       ? studios.map(s => studioCard(s, false)).join('')
-      : '<span class="sub">No Studio peers yet — open Roblox Studio with the ArenaBridge plugin.</span>';
+      : '<span class="sub">No Studio peers yet. Open Roblox Studio with the ArenaBridge plugin.</span>';
   }
   if(detail){
     detail.innerHTML = studios.length
@@ -3013,7 +3184,7 @@ function renderFleet(d){
   if(note){
     note.textContent = !studios.length ? '' :
       (FLEET.pinned
-        ? `Pinned: ${FLEET.pinOnline ? 'routing untargeted jobs to the pinned Studio' : 'pinned Studio is offline — falling back to auto edit-first routing'}`
+        ? `Pinned: ${FLEET.pinOnline ? 'routing untargeted jobs to the pinned Studio' : 'pinned Studio is offline, falling back to auto edit-first routing'}`
         : 'Routing: auto (edit DataModels first). Pin a Studio to make it the default target.');
   }
 }
@@ -3030,7 +3201,7 @@ async function pinStudio(peerId){
 async function unpinStudio(){
   try {
     await opsJson('/api/studios', {method:'POST', body:JSON.stringify({action:'clear_active'})});
-    toast('Pin cleared — back to auto routing.');
+    toast('Pin cleared. Back to auto routing.');
     refreshFleet(); refreshOps();
   } catch(err){ toast(err.message); }
 }
@@ -3102,7 +3273,7 @@ function policyUnavailable(reason){
     box.textContent = '';
     const line = document.createElement('div');
     line.className = 'sub';
-    line.textContent = 'Posture UNAVAILABLE — nothing below is a measurement: '
+    line.textContent = 'Posture UNAVAILABLE: nothing below is a measurement: '
       + (reason || 'the bridge did not answer /api/policy')
       + '. Do not read the unknown cards as a clean report; re-read once the bridge answers.';
     box.appendChild(line);
@@ -3139,8 +3310,8 @@ function renderPolicy(report){
   if(banner) banner.classList.toggle('show', !!(openAuth || gateOff));
   if(openAuth || gateOff){
     const reasons = [];
-    if(openAuth) reasons.push('auth mode is open — no credential is configured, so anyone who can reach this port can drive Studio');
-    if(gateOff) reasons.push('the confirm gate is off — ' + (gate.gatedToolCount || 0)
+    if(openAuth) reasons.push('auth mode is open: no credential is configured, so anyone who can reach this port can drive Studio');
+    if(gateOff) reasons.push('the confirm gate is off: ' + (gate.gatedToolCount || 0)
       + ' gated tool(s) and ' + ((gate.gatedJobKinds || []).length) + ' job kind(s) run with no human approving');
     policySet('policy-banner-title', openAuth
       ? 'This bridge is reachable without a credential'
@@ -3177,7 +3348,7 @@ function renderPolicy(report){
           </div>`;
         }).join('')
       : `<div class="sub">No risks reported by <code>policy_report()</code>. That is a
-         measurement of this bridge right now — not a guarantee about the network it sits on,
+         measurement of this bridge right now: not a guarantee about the network it sits on,
          and not a substitute for the checks in OPS §10.</div>`;
   }
 
@@ -3205,7 +3376,7 @@ async function refreshPolicy(){
 }
 
 async function copyPolicyJson(){
-  if(!POLICY_REPORT) return toast('No posture report to copy — refresh first.');
+  if(!POLICY_REPORT) return toast('No posture report to copy: refresh first.');
   await copyText(JSON.stringify(POLICY_REPORT, null, 2));
 }
 
@@ -3223,7 +3394,7 @@ async function refreshOps(){
     LAST_TUNNEL = { state: t.state || 'unknown', publicUrl: String(t.publicUrl || '').trim() };
     renderTunnelConfig();
     document.getElementById('ops-tunnel-state').textContent = t.state || 'unknown';
-    document.getElementById('ops-tunnel-url').textContent = t.publicUrl || '—';
+    document.getElementById('ops-tunnel-url').textContent = t.publicUrl || '·';
     const pill = document.getElementById('ops-tunnel-pill');
     pill.textContent = t.state || 'unknown';
     pill.className = 'pill ' + (t.state === 'online' ? 'on' : (t.state === 'degraded' ? 'ro' : 'off'));
@@ -3235,7 +3406,7 @@ async function refreshOps(){
     const health = t.health || {};
     const lat = health.latency || {};
     document.getElementById('ops-tunnel-meta').textContent =
-      `flavor=${t.flavor || '—'} · restarts=${t.restarts || 0} · health=${health.ok === null || health.ok === undefined ? 'n/a' : (health.ok ? 'ok' : 'failing')}` +
+      `flavor=${t.flavor || '·'} · restarts=${t.restarts || 0} · health=${health.ok === null || health.ok === undefined ? 'n/a' : (health.ok ? 'ok' : 'failing')}` +
       (health.latencyMs != null ? ` · ${health.latencyMs}ms` : '') +
       (lat.p50Ms != null ? ` · p50 ${lat.p50Ms}ms / p95 ${lat.p95Ms}ms (n=${lat.samples})` : '') +
       (health.versionMatch === false ? ' · bridge version mismatch behind tunnel' : '') +
@@ -3244,8 +3415,24 @@ async function refreshOps(){
       (t.lastError ? ' · ' + t.lastError : '') +
       // A state name is not advice. `/api/tunnel` pairs a reason with a remedy,
       // so a tunnel that cannot publish says what to do about it right here.
-      (t.remedy && !t.publicUrl ? ' · Fix: ' + t.remedy : '');
+      (t.remedy && !t.publicUrl ? ' · Fix: ' + t.remedy : '') +
+      (t.doctor && t.doctor.worstDetail ? ' · Tunnel doctor: ' + t.doctor.worstDetail : '');
     document.getElementById('ops-tunnel-lan').textContent = (t.lanUrls || []).length ? 'LAN: ' + t.lanUrls.join('  ·  ') : '';
+    const kpiTunnel = document.getElementById('c-tunnel-kpi');
+    if(kpiTunnel){
+      const doc = t.doctor || {};
+      kpiTunnel.textContent = (t.state || 'unknown')
+        + (doc.publicReady ? ' · ready' : (doc.failing ? ' · ' + doc.failing + ' failing' : (doc.warnings ? ' · ' + doc.warnings + ' warning(s)' : '')));
+    }
+    const costEl = document.getElementById('cfg-tool-cost');
+    if(costEl && ops.mcpTools){
+      const m = ops.mcpTools;
+      costEl.textContent = 'Advertised tools: ' + m.tools + ' of ' + m.totalTools
+        + '\ntools/list size: ' + m.chars + ' chars (approx ' + m.approxTokens + ' tokens)'
+        + (m.deferTools ? '\nDeferred loading: on. Call search_tools to reveal specialized tools.' : '')
+        + (m.toolsets && m.toolsets.length ? '\nToolsets: ' + m.toolsets.join(', ') : '')
+        + '\nTip: --defer-tools and --toolsets keep the advertised list small.';
+    }
     const histEl = document.getElementById('ops-tunnel-history');
     if(histEl){
       const hist = (t.urlHistory || []).slice(-3).reverse();
@@ -3265,7 +3452,7 @@ async function refreshOps(){
     if(qBtn) qBtn.textContent = QUEUE_PAUSED ? 'Resume queue' : 'Pause queue';
     const qState = document.getElementById('queue-state');
     if(qState) qState.textContent = QUEUE_PAUSED
-      ? `Queue paused${queue.reason ? ' — ' + queue.reason : ''} · ${queue.depth == null ? '?' : queue.depth} held`
+      ? `Queue paused${queue.reason ? ': ' + queue.reason : ''} · ${queue.depth == null ? '?' : queue.depth} held`
       : `Queue live · ${queue.depth == null ? 0 : queue.depth} queued`;
     const sweeper = ops.sweeper || {};
     const sState = document.getElementById('sweeper-state');
@@ -3283,7 +3470,13 @@ async function refreshOps(){
 }
 async function tunnelAction(action){
   try {
-    const r = await fetch('/api/tunnel', {method:'POST', headers:authHeaders(), body:JSON.stringify({action})});
+    const body = {action};
+    if(action === 'start' || action === 'restart'){
+      const sel = document.getElementById('ops-tunnel-protocol');
+      const protocol = sel ? String(sel.value || '').toLowerCase() : '';
+      if(protocol === 'http2' || protocol === 'quic') body.protocol = protocol;
+    }
+    const r = await fetch('/api/tunnel', {method:'POST', headers:authHeaders(), body:JSON.stringify(body)});
     const data = await r.json();
     if(!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
     toast('Tunnel ' + action + ' → ' + (data.state || 'ok'));
@@ -3382,7 +3575,7 @@ async function toggleQueue(){
       body: JSON.stringify(wantPause ? {reason: 'paused from the Ops Console'} : {})
     });
     QUEUE_PAUSED = !!res.paused;
-    toast(wantPause ? `Queue paused (${res.queued} job(s) held).` : 'Queue resumed — Studio will pick work up.');
+    toast(wantPause ? `Queue paused (${res.queued} job(s) held).` : 'Queue resumed: Studio will pick work up.');
     refreshOps();
   } catch(err){ toast(err.message); }
 }
@@ -3393,7 +3586,7 @@ async function sweepAgents(){
     })});
     toast(res.tasksReaped
       ? `Released ${res.tasksReaped} task(s) from ${(res.agents || []).join(', ') || 'offline agents'}.`
-      : 'No stale agents — nothing to release.');
+      : 'No stale agents: nothing to release.');
     refreshBus();
   } catch(err){ toast(err.message); }
 }
@@ -3469,7 +3662,7 @@ function openEventSource(ticket){
     if(!EV_WANT){ btn.textContent = 'Connect'; return; }
     const wait = Math.max(1, Math.min(EV_DELAY, 30000));
     btn.textContent = `Reconnecting (${Math.round(wait/1000)}s)`;
-    evFeedLine(`[stream error — retrying in ${Math.round(wait/1000)}s]`);
+    evFeedLine(`[stream error: retrying in ${Math.round(wait/1000)}s]`);
     EV_DELAY = Math.min(EV_DELAY * 2, 30000);
     EV_RETRY = setTimeout(connectEvents, wait);
   };
@@ -3506,12 +3699,12 @@ async function copyMcpConfig(transport){
       // renderTunnelConfig() for why the fallback was wrong.
       const ops = await opsJson('/api/ops');
       const url = String(((ops.tunnel || {}).publicUrl) || '').trim();
-      if(!url) throw new Error('Tunnel is not online — start it in Operations, then copy. '
+      if(!url) throw new Error('Tunnel is not online: start it in Operations, then copy. '
         + 'Refusing to hand out a localhost URL labelled "tunnel".');
       await copyText(JSON.stringify(tunnelHttpMcpConfig(url), null, 2));
       return toast('Copied the tunnel config for ' + url + '.');
     }
-    throw new Error('Unknown transport "' + kind + '" — expected stdio, local or tunnel.');
+    throw new Error('Unknown transport "' + kind + '": expected stdio, local or tunnel.');
   } catch(err){ toast(err.message || 'Cannot build MCP config'); }
 }
 
@@ -3530,23 +3723,46 @@ async function refreshDirectChat(){
         : `Direct Live (${msgs.length})`;
     }
     if(!msgs.length){
-      box.innerHTML = '<div class="sub">No direct chat messages yet. Send a message below to inject it directly into the agent&rsquo;s active tool loop.</div>';
+      const emptyMsg = document.createElement('div');
+      emptyMsg.className = 'sub';
+      emptyMsg.textContent = 'No direct chat messages yet. Send a message below to inject it directly into the agent\u2019s active tool loop.';
+      box.appendChild(emptyMsg);
       return;
     }
-    box.innerHTML = msgs.map(m => {
+    while(box.firstChild) box.removeChild(box.firstChild);
+    msgs.forEach(m => {
       const isOp = m.role === 'operator';
       const status = isOp
-        ? (m.repliedByAgent ? '✓ Replied by Agent' : (m.deliveredToAgent ? `✓ Delivered (${m.deliveredVia || 'tool'})` : '⏳ Queued for next tool call'))
+        ? (m.repliedByAgent ? '✓ Replied by Agent' : (m.deliveredToAgent ? '✓ Delivered (' + (m.deliveredVia || 'tool') + ')' : '⏳ Queued for next tool call'))
         : '✓ Agent Reply';
-      const pinBadge = m.pinned ? ' <span class="pill ro" style="font-size:10px;padding:1px 5px">PINNED</span>' : '';
-      return `<div style="padding:6px 8px;margin-bottom:6px;border-radius:6px;background:${isOp ? 'rgba(56,189,248,0.10)' : 'rgba(52,211,153,0.10)'};border-left:3px solid ${isOp ? '#38bdf8' : '#34d399'}">
-        <div style="display:flex;justify-content:space-between;font-size:11px">
-          <strong>${esc(m.sender || (isOp ? 'Operator' : 'Agent'))}${pinBadge}</strong>
-          <span class="sub">${esc(status)}</span>
-        </div>
-        <div style="margin-top:3px;color:#e2e8f0">${esc(m.text)}</div>
-      </div>`;
-    }).join('');
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'padding:6px 8px;margin-bottom:6px;border-radius:6px;background:' +
+        (isOp ? 'rgba(56,189,248,0.10)' : 'rgba(52,211,153,0.10)') +
+        ';border-left:3px solid ' + (isOp ? '#38bdf8' : '#34d399');
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;justify-content:space-between;font-size:11px';
+      const strong = document.createElement('strong');
+      strong.textContent = m.sender || (isOp ? 'Operator' : 'Agent');
+      if(m.pinned){
+        const pin = document.createElement('span');
+        pin.className = 'pill ro';
+        pin.style.cssText = 'font-size:10px;padding:1px 5px';
+        pin.textContent = 'PINNED';
+        strong.appendChild(document.createTextNode(' '));
+        strong.appendChild(pin);
+      }
+      const statusEl = document.createElement('span');
+      statusEl.className = 'sub';
+      statusEl.textContent = status;
+      head.appendChild(strong);
+      head.appendChild(statusEl);
+      const body = document.createElement('div');
+      body.style.cssText = 'margin-top:3px;color:#e2e8f0';
+      body.textContent = m.text || '';
+      wrap.appendChild(head);
+      wrap.appendChild(body);
+      box.appendChild(wrap);
+    });
     box.scrollTop = box.scrollHeight;
   } catch(_){}
 }
@@ -3573,7 +3789,7 @@ async function sendOperatorLiveChat(){
     if(!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
     inp.value = '';
     if(pin) pin.checked = false;
-    toast('Direct message queued — will inject into the agent’s next tool call!');
+    toast('Direct message queued: will inject into the agent’s next tool call!');
     refreshDirectChat();
   } catch(err){ toast(err.message); }
 }

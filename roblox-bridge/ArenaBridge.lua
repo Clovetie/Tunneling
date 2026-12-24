@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	ArenaBridge v7.5.0 — Roblox Studio local MCP & bridge plugin
+	ArenaBridge v8.5.0 — Roblox Studio local MCP & bridge plugin
 	Connects your open Studio place (Edit, Server, and Client DataModels) to the
 	bridge & Model Context Protocol (MCP) server running on your machine.
 
@@ -11,7 +11,7 @@
 	  3. Restart Studio once when installing or rotating tokens.
 	     v2+/v3+/v6+ auto-connects on DataModel load — no toolbar click needed.
 
-	Key v7.5.0 / v6.1.0 upgrades:
+	Key v8.5.0 / v8.4.0 / v8.3.0 / v8.2.0 / v8.1.0 / v8.0.0 / v7.5.0 / v6.1.0 upgrades:
 	  - Built-in Studio DockWidgetPluginGui Dashboard (`ArenaBridgeDashboardV6`):
 	    live connection badge, Peer ID, job counter, last job latency, playtest state,
 	    and one-click Connect/Pause, Force-Stop Playtest, and Temp Runner Cleanup.
@@ -46,7 +46,7 @@ local BRIDGE_URL = "http://127.0.0.1:8077"  -- the bridge on YOUR machine
 local BRIDGE_TOKEN = "arena-demo-7f3a"      -- must match the server's --token
 local POLL_INTERVAL = 0.5                   -- idle pause between long-polls
 local AUTO_CONNECT = true                   -- connect on load if bridge is up
-local PLUGIN_VERSION = "7.5.0"
+local PLUGIN_VERSION = "8.5.0"
 local CLIENT_RPC_NAME = "__ArenaBridgeClientRPC"
 ------------------------------------------------------------------------------
 
@@ -118,7 +118,7 @@ if DM_MODE == "edit" then
 	toolbar = plugin:CreateToolbar("Arena")
 	button = toolbar:CreateButton(
 		"ArenaBridge",
-		"Connect this place to your Arena / MCP agent (v7.5.0)",
+		"Connect this place to your Arena / MCP agent (v8.5.0)",
 		"",
 		"Arena MCP"
 	)
@@ -2042,6 +2042,7 @@ handlers["clone_instance"] = function(p)
 	end
 
 	local created = {}
+	local propertyFailures: { [string]: string } = {}
 	for i = 1, count do
 		local copy = source:Clone()
 		if not copy then
@@ -2065,11 +2066,18 @@ handlers["clone_instance"] = function(p)
 				end
 			end)
 		end
-		applyProps(copy, p.properties)
+		local _, failedProps = applyProps(copy, p.properties)
+		for propName, propErr in pairs(failedProps or {}) do
+			propertyFailures[propName] = propErr
+		end
 		copy.Parent = parent
 		table.insert(created, fullName(copy))
 	end
-	return { created = created, count = #created }
+	return {
+		created = created,
+		count = #created,
+		propertyFailures = next(propertyFailures) and propertyFailures or nil,
+	}
 end
 
 handlers["scatter_props"] = function(p)
@@ -2509,6 +2517,80 @@ handlers["history"] = function(p)
 		nextUndo = undoName,
 		canRedo = canRedo,
 		nextRedo = redoName,
+	}
+end
+
+handlers["save_place"] = function(p)
+	-- Probe-first save (built-in MCP parity): only call a save API when this
+	-- Studio build actually exposes one to plugins; never guess silently.
+	-- Status mirrors the built-in tool: Saved / NotNeeded / NeedsUserAction /
+	-- Busy / Failed. An optional note is passed to the save call first; builds
+	-- that reject the argument fall back to the plain call.
+	local probed: { string } = {}
+	local note = ""
+	if type(p) == "table" and type(p.note) == "string" then
+		note = string.sub(p.note, 1, 200)
+	end
+	local function attempt(label: string, this: any, withNote: boolean): (boolean, any)
+		local okCall, result
+		if withNote then
+			okCall, result = pcall(function()
+				return this:SavePlace(note)
+			end)
+		else
+			okCall, result = pcall(function()
+				return this:SavePlace()
+			end)
+		end
+		table.insert(probed, label .. (okCall and ":ok" or ":error"))
+		return okCall, result
+	end
+	if DM_MODE ~= "edit" then
+		return {
+			ok = false,
+			status = "Failed",
+			reason = "edit_only",
+			dm = DM_MODE,
+			probed = probed,
+			detail = "save_place needs the Edit DataModel; run it against the edit peer.",
+		}
+	end
+	local targets = {
+		{ label = "DataModel.SavePlace", this = game },
+		{ label = "Plugin.SavePlace", this = plugin },
+	}
+	for _, target in targets do
+		if type((target.this :: any).SavePlace) == "function" then
+			local okCall, result
+			if note ~= "" then
+				okCall, result = attempt(target.label .. "(note)", target.this, true)
+				if not okCall then
+					okCall, result = attempt(target.label, target.this, false)
+				end
+			else
+				okCall, result = attempt(target.label, target.this, false)
+			end
+			if okCall then
+				local saved = result ~= false
+				return {
+					ok = true,
+					status = saved and "Saved" or "NotNeeded",
+					saved = saved,
+					via = target.label,
+					note = note ~= "" and note or nil,
+					probed = probed,
+				}
+			end
+		end
+	end
+	return {
+		ok = false,
+		status = "NeedsUserAction",
+		reason = "save_place_unsupported",
+		dm = DM_MODE,
+		probed = probed,
+		detail = "This Studio build exposes no save call to plugins. Use Ctrl+S in Studio, "
+			.. "or the built-in MCP server save_place for this place.",
 	}
 end
 
@@ -3212,6 +3294,129 @@ handlers["virtual_input"] = function(p)
 		settleMs = settleSec * 1000,
 	}
 end
+
+------------------------------------------------------------------------------
+-- character_navigation: Humanoid:MoveTo in a running Client (built-in parity)
+------------------------------------------------------------------------------
+
+handlers["character_navigation"] = function(p)
+	-- Navigation drives a running Client's Humanoid. In the edit DataModel
+	-- with no playtest there is no character to move, so refuse and say so.
+	local okPlay, playing = pcall(function()
+		return RunService:IsPlaying()
+	end)
+	if DM_MODE ~= "client" and (not okPlay or playing ~= true) then
+		return { ok = false, arrived = false, reason = "not_playing", dm = DM_MODE }
+	end
+	local players = game:GetService("Players")
+	local player = nil
+	if type(p.playerName) == "string" and p.playerName ~= "" then
+		player = players:FindFirstChild(p.playerName)
+	end
+	if player == nil then
+		player = players.LocalPlayer
+	end
+	if player == nil then
+		return { ok = false, arrived = false, reason = "no_player", dm = DM_MODE }
+	end
+	local character = player.Character
+	if character == nil then
+		return { ok = false, arrived = false, reason = "no_character", dm = DM_MODE }
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if humanoid == nil or root == nil then
+		return { ok = false, arrived = false, reason = "no_humanoid", dm = DM_MODE }
+	end
+	local targetPos = nil
+	if type(p.targetPosition) == "table" then
+		local tx = tonumber(p.targetPosition.x)
+		local ty = tonumber(p.targetPosition.y)
+		local tz = tonumber(p.targetPosition.z)
+		if tx ~= nil and ty ~= nil and tz ~= nil then
+			targetPos = Vector3.new(tx, ty, tz)
+		end
+	end
+	if targetPos == nil and type(p.targetPath) == "string" and p.targetPath ~= "" then
+		local node = resolve(p.targetPath)
+		if node ~= nil then
+			local okPos, pos = pcall(function()
+				return node.Position
+			end)
+			if not okPos or typeof(pos) ~= "Vector3" then
+				local okModel, modelPos = pcall(function()
+					if not node:IsA("Model") then
+						error("not a Model", 0)
+					end
+					local part = node.PrimaryPart
+					if part == nil then
+						part = node:FindFirstChildWhichIsA("BasePart", true)
+					end
+					if part == nil then
+						error("no BasePart inside the Model", 0)
+					end
+					return part.Position
+				end)
+				if okModel and typeof(modelPos) == "Vector3" then
+					pos = modelPos
+					okPos = true
+				end
+			end
+			if okPos then
+				targetPos = pos
+			end
+		end
+	end
+	if targetPos == nil then
+		return { ok = false, arrived = false, reason = "target_not_found", dm = DM_MODE }
+	end
+	local multiplier = math.clamp(tonumber(p.speedMultiplier) or 1, 0.1, 8)
+	local timeoutSec = math.clamp(tonumber(p.timeoutSeconds) or 30, 1, 120)
+	local originalSpeed = humanoid.WalkSpeed
+	local startPos = root.Position
+	local startedAt = os.clock()
+	local okMove, moveErr = pcall(function()
+		if multiplier ~= 1 then
+			humanoid.WalkSpeed = math.clamp(originalSpeed * multiplier, 1, 200)
+		end
+		humanoid:MoveTo(targetPos)
+	end)
+	local arrived = false
+	if okMove then
+		local deadline = startedAt + timeoutSec
+		while os.clock() < deadline do
+			if (root.Position - targetPos).Magnitude <= 3 then
+				arrived = true
+				break
+			end
+			if humanoid.Health <= 0 then
+				break
+			end
+			task.wait(0.1)
+		end
+	end
+	pcall(function()
+		humanoid.WalkSpeed = originalSpeed
+	end)
+	local reason = "timeout"
+	if not okMove then
+		reason = "move_failed: " .. tostring(moveErr)
+	elseif arrived then
+		reason = "arrived"
+	end
+	return {
+		ok = okMove and arrived,
+		arrived = arrived,
+		reason = reason,
+		distance = math.floor((root.Position - targetPos).Magnitude * 10 + 0.5) / 10,
+		durationMs = math.floor((os.clock() - startedAt) * 1000),
+		speedMultiplier = multiplier,
+		startPosition = { x = startPos.X, y = startPos.Y, z = startPos.Z },
+		endPosition = { x = root.Position.X, y = root.Position.Y, z = root.Position.Z },
+		dm = DM_MODE,
+	}
+end
+------------------------------------------------------------------------------
 
 ------------------------------------------------------------------------------
 -- device_simulator: StudioDeviceSimulatorService (Edit mode / Play Client)
@@ -4373,19 +4578,19 @@ local function pollOnce()
 
 	if not ok then
 		task.wait(3)
-		return
+		return false
 	end
 	if not response.Success then
 		log("poll HTTP %d", response.StatusCode)
 		task.wait(3)
-		return
+		return false
 	end
 
 	local decodedOk, decoded = pcall(function()
 		return HttpService:JSONDecode(response.Body)
 	end)
 	if not decodedOk or not decoded.job then
-		return
+		return false
 	end
 
 	local job = decoded.job
@@ -4407,13 +4612,25 @@ local function pollOnce()
 		pcall(refreshDashboardUI)
 	end
 	postResult(job, success, result, err)
+	return true
 end
+
+local idlePolls = 0
 
 local function loop()
 	while running do
-		pollOnce()
+		local ranJob = pollOnce()
 		if running then
-			task.wait(POLL_INTERVAL)
+			if ranJob then
+				idlePolls = 0
+				task.wait(POLL_INTERVAL)
+			else
+				-- Idle backoff with jitter: an idle Studio should not spin
+				-- requests at a fixed rate forever.
+				idlePolls += 1
+				local backoff = math.min(5, POLL_INTERVAL * (2 ^ math.min(idlePolls, 4)))
+				task.wait(backoff + math.random() * 0.25)
+			end
 		end
 	end
 end
@@ -4586,17 +4803,10 @@ if DM_MODE == "edit" then
 		local root = Instance.new("Frame")
 		root.Name = "Root"
 		root.Size = UDim2.fromScale(1, 1)
-		root.BackgroundColor3 = Color3.fromRGB(9, 14, 25)
+		root.BackgroundColor3 = Color3.fromRGB(13, 16, 20)
 		root.BorderSizePixel = 0
 		root.Parent = widget
 
-		local rootGradient = Instance.new("UIGradient")
-		rootGradient.Color = ColorSequence.new({
-			ColorSequenceKeypoint.new(0, Color3.fromRGB(15, 25, 43)),
-			ColorSequenceKeypoint.new(1, Color3.fromRGB(8, 13, 23)),
-		})
-		rootGradient.Rotation = 95
-		rootGradient.Parent = root
 
 		local content = Instance.new("ScrollingFrame")
 		content.Name = "Content"
@@ -4604,7 +4814,7 @@ if DM_MODE == "edit" then
 		content.BackgroundTransparency = 1
 		content.BorderSizePixel = 0
 		content.ScrollBarThickness = 4
-		content.ScrollBarImageColor3 = Color3.fromRGB(62, 101, 138)
+		content.ScrollBarImageColor3 = Color3.fromRGB(56, 64, 74)
 		content.ScrollingDirection = Enum.ScrollingDirection.Y
 		content.CanvasSize = UDim2.new(0, 0, 0, 448)
 		content.Parent = root
@@ -4645,14 +4855,14 @@ if DM_MODE == "edit" then
 			card.Name = name
 			card.LayoutOrder = order
 			card.Size = UDim2.new(1, 0, 0, height)
-			card.BackgroundColor3 = Color3.fromRGB(17, 28, 46)
+			card.BackgroundColor3 = Color3.fromRGB(20, 23, 28)
 			card.BorderSizePixel = 0
 			card.Parent = parent
 			local corner = Instance.new("UICorner")
-			corner.CornerRadius = UDim.new(0, 12)
+			corner.CornerRadius = UDim.new(0, 8)
 			corner.Parent = card
 			local stroke = Instance.new("UIStroke")
-			stroke.Color = Color3.fromRGB(42, 63, 89)
+			stroke.Color = Color3.fromRGB(38, 43, 51)
 			stroke.Transparency = 0.2
 			stroke.Thickness = 1
 			stroke.Parent = card
@@ -4660,13 +4870,9 @@ if DM_MODE == "edit" then
 		end
 
 		local function addButtonMotion(buttonObject: TextButton, stroke: UIStroke)
-			local scale = Instance.new("UIScale")
-			scale.Scale = 1
-			scale.Parent = buttonObject
 			local tweenInfo = TweenInfo.new(0.13, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 			local hovered = false
-			local function animate(targetScale: number, transparency: number, thickness: number)
-				TweenService:Create(scale, tweenInfo, { Scale = targetScale }):Play()
+			local function animate(transparency: number, thickness: number)
 				TweenService:Create(stroke, tweenInfo, {
 					Transparency = transparency,
 					Thickness = thickness,
@@ -4674,20 +4880,20 @@ if DM_MODE == "edit" then
 			end
 			buttonObject.MouseEnter:Connect(function()
 				hovered = true
-				animate(1.025, 0.14, 1.4)
+				animate(0.14, 1.4)
 			end)
 			buttonObject.MouseLeave:Connect(function()
 				hovered = false
-				animate(1, 0.38, 1)
+				animate(0.38, 1)
 			end)
 			buttonObject.MouseButton1Down:Connect(function()
-				animate(0.985, 0.08, 1.6)
+				animate(0.08, 1.6)
 			end)
 			buttonObject.MouseButton1Up:Connect(function()
 				if hovered then
-					animate(1.025, 0.14, 1.4)
+					animate(0.14, 1.4)
 				else
-					animate(1, 0.38, 1)
+					animate(0.38, 1)
 				end
 			end)
 		end
@@ -4703,23 +4909,19 @@ if DM_MODE == "edit" then
 		markBadge.Name = "MarkBadge"
 		markBadge.Size = UDim2.fromOffset(48, 48)
 		markBadge.Position = UDim2.fromOffset(0, 2)
-		markBadge.BackgroundColor3 = Color3.fromRGB(13, 25, 43)
+		markBadge.BackgroundColor3 = Color3.fromRGB(20, 23, 28)
 		markBadge.BorderSizePixel = 0
 		markBadge.Parent = header
 		local markCorner = Instance.new("UICorner")
-		markCorner.CornerRadius = UDim.new(0, 13)
+		markCorner.CornerRadius = UDim.new(0, 8)
 		markCorner.Parent = markBadge
 		local markStroke = Instance.new("UIStroke")
-		markStroke.Color = Color3.fromRGB(74, 141, 178)
+		markStroke.Color = Color3.fromRGB(51, 59, 68)
 		markStroke.Transparency = 0.3
 		markStroke.Parent = markBadge
-		local markGradient = Instance.new("UIGradient")
-		markGradient.Color = ColorSequence.new(Color3.fromRGB(22, 47, 73), Color3.fromRGB(11, 22, 39))
-		markGradient.Rotation = 125
-		markGradient.Parent = markBadge
 
 		local markFallback = addLabel(markBadge, "FallbackMark", "A", UDim2.fromScale(1, 1),
-			UDim2.fromScale(0, 0), Enum.Font.GothamBlack, 23, Color3.fromRGB(125, 231, 238),
+			UDim2.fromScale(0, 0), Enum.Font.GothamBlack, 23, Color3.fromRGB(148, 180, 255),
 			Enum.TextXAlignment.Center)
 		local markImage = Instance.new("ImageLabel")
 		markImage.Name = "GeneratedBridgeMark"
@@ -4739,21 +4941,21 @@ if DM_MODE == "edit" then
 		titleBlock.Position = UDim2.fromOffset(59, 0)
 		titleBlock.BackgroundTransparency = 1
 		titleBlock.Parent = header
-		addLabel(titleBlock, "Title", "ARENA BRIDGE", UDim2.new(1, 0, 0, 22),
-			UDim2.fromOffset(0, 4), Enum.Font.GothamBold, 14, Color3.fromRGB(230, 243, 255))
-		addLabel(titleBlock, "Subtitle", "STUDIO CONTROL PLANE · v" .. PLUGIN_VERSION,
-			UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 27), Enum.Font.GothamMedium, 9,
-			Color3.fromRGB(133, 159, 185))
+		addLabel(titleBlock, "Title", "Arena Bridge", UDim2.new(1, 0, 0, 22),
+			UDim2.fromOffset(0, 4), Enum.Font.GothamBold, 14, Color3.fromRGB(232, 234, 237))
+		addLabel(titleBlock, "Subtitle", "Roblox Studio plugin · v" .. PLUGIN_VERSION,
+			UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 27), Enum.Font.GothamMedium, 10,
+			Color3.fromRGB(154, 161, 171))
 
 		local statusPill = Instance.new("TextLabel")
 		statusPill.Name = "ConnectionPill"
 		statusPill.Size = UDim2.fromOffset(82, 24)
 		statusPill.Position = UDim2.new(1, -82, 0, 10)
-		statusPill.BackgroundColor3 = Color3.fromRGB(19, 51, 54)
+		statusPill.BackgroundColor3 = Color3.fromRGB(20, 34, 28)
 		statusPill.BorderSizePixel = 0
 		statusPill.Font = Enum.Font.GothamBold
 		statusPill.TextSize = 10
-		statusPill.TextColor3 = Color3.fromRGB(122, 242, 195)
+		statusPill.TextColor3 = Color3.fromRGB(120, 220, 170)
 		statusPill.Text = "● ONLINE"
 		statusPill.Parent = header
 		local statusCorner = Instance.new("UICorner")
@@ -4762,16 +4964,16 @@ if DM_MODE == "edit" then
 
 		local connectionCard = addCard(content, "ConnectionCard", 2, 91)
 		addLabel(connectionCard, "SectionTitle", "CONNECTION", UDim2.new(1, -26, 0, 15),
-			UDim2.fromOffset(13, 9), Enum.Font.GothamBold, 9, Color3.fromRGB(120, 160, 192))
+			UDim2.fromOffset(13, 9), Enum.Font.GothamBold, 10, Color3.fromRGB(154, 161, 171))
 		local connectionState = addLabel(connectionCard, "ConnectionState", "Registering Studio peer…",
 			UDim2.new(1, -26, 0, 18), UDim2.fromOffset(13, 26), Enum.Font.GothamBold, 12,
-			Color3.fromRGB(179, 225, 243))
+			Color3.fromRGB(210, 216, 224))
 		local peerLine = addLabel(connectionCard, "Peer", "PEER  ·  " .. PEER_ID,
 			UDim2.new(1, -26, 0, 16), UDim2.fromOffset(13, 49), Enum.Font.Code, 10,
-			Color3.fromRGB(181, 196, 213))
+			Color3.fromRGB(180, 186, 194))
 		local bridgeLine = addLabel(connectionCard, "Bridge", "BRIDGE  ·  " .. BRIDGE_URL,
 			UDim2.new(1, -26, 0, 15), UDim2.fromOffset(13, 68), Enum.Font.Code, 9,
-			Color3.fromRGB(130, 154, 178))
+			Color3.fromRGB(140, 148, 158))
 		peerLine.TextTruncate = Enum.TextTruncate.AtEnd
 		bridgeLine.TextTruncate = Enum.TextTruncate.AtEnd
 
@@ -4787,42 +4989,42 @@ if DM_MODE == "edit" then
 			card.Name = name
 			card.Size = UDim2.new(0.5, -5, 1, 0)
 			card.Position = UDim2.new(x.Scale, x.Offset, 0, 0)
-			card.BackgroundColor3 = Color3.fromRGB(17, 28, 46)
+			card.BackgroundColor3 = Color3.fromRGB(20, 23, 28)
 			card.BorderSizePixel = 0
 			card.Parent = statsRow
 			local corner = Instance.new("UICorner")
-			corner.CornerRadius = UDim.new(0, 12)
+			corner.CornerRadius = UDim.new(0, 8)
 			corner.Parent = card
 			local stroke = Instance.new("UIStroke")
-			stroke.Color = Color3.fromRGB(42, 63, 89)
+			stroke.Color = Color3.fromRGB(38, 43, 51)
 			stroke.Transparency = 0.24
 			stroke.Parent = card
 			addLabel(card, "MetricTitle", title, UDim2.new(1, -20, 0, 14),
-				UDim2.fromOffset(11, 8), Enum.Font.GothamBold, 8, Color3.fromRGB(130, 157, 182))
+				UDim2.fromOffset(11, 8), Enum.Font.GothamBold, 10, Color3.fromRGB(154, 161, 171))
 			return addLabel(card, "MetricValue", value, UDim2.new(1, -20, 0, 26),
 				UDim2.fromOffset(11, 25), Enum.Font.GothamBold, 20, color)
 		end
 
 		local jobsValue = addMetric("JobsOkCard", UDim.new(0, 0), "JOBS COMPLETED", tostring(jobsProcessed),
-			Color3.fromRGB(103, 231, 190))
+			Color3.fromRGB(63, 185, 124))
 		local errorsValue = addMetric("JobsErrorCard", UDim.new(0.5, 5), "ERRORS", tostring(jobsFailed),
-			Color3.fromRGB(255, 142, 145))
+			Color3.fromRGB(229, 83, 75))
 
 		local activityCard = addCard(content, "ActivityCard", 4, 64)
 		addLabel(activityCard, "ActivityTitle", "LATEST ACTIVITY", UDim2.new(1, -26, 0, 14),
-			UDim2.fromOffset(13, 8), Enum.Font.GothamBold, 9, Color3.fromRGB(120, 160, 192))
+			UDim2.fromOffset(13, 8), Enum.Font.GothamBold, 10, Color3.fromRGB(154, 161, 171))
 		local activityValue = addLabel(activityCard, "ActivityValue", lastJobType,
 			UDim2.new(1, -26, 0, 18), UDim2.fromOffset(13, 24), Enum.Font.GothamBold, 12,
-			Color3.fromRGB(226, 237, 249))
+			Color3.fromRGB(232, 234, 237))
 		local activityMeta = addLabel(activityCard, "ActivityMeta", "Playtest · IDLE",
-			UDim2.new(1, -26, 0, 14), UDim2.fromOffset(13, 44), Enum.Font.GothamMedium, 9,
-			Color3.fromRGB(139, 163, 187))
+			UDim2.new(1, -26, 0, 14), UDim2.fromOffset(13, 44), Enum.Font.GothamMedium, 10,
+			Color3.fromRGB(154, 161, 171))
 
 		local toggleBtn = Instance.new("TextButton")
 		toggleBtn.Name = "ToggleBridge"
 		toggleBtn.LayoutOrder = 5
 		toggleBtn.Size = UDim2.new(1, 0, 0, 40)
-		toggleBtn.BackgroundColor3 = Color3.fromRGB(35, 100, 190)
+		toggleBtn.BackgroundColor3 = Color3.fromRGB(37, 99, 235)
 		toggleBtn.BorderSizePixel = 0
 		toggleBtn.Font = Enum.Font.GothamBold
 		toggleBtn.TextSize = 11
@@ -4833,14 +5035,10 @@ if DM_MODE == "edit" then
 		toggleCorner.CornerRadius = UDim.new(0, 10)
 		toggleCorner.Parent = toggleBtn
 		local toggleStroke = Instance.new("UIStroke")
-		toggleStroke.Color = Color3.fromRGB(99, 170, 237)
+		toggleStroke.Color = Color3.fromRGB(59, 130, 246)
 		toggleStroke.Transparency = 0.42
 		toggleStroke.Parent = toggleBtn
 		addButtonMotion(toggleBtn, toggleStroke)
-		local toggleGradient = Instance.new("UIGradient")
-		toggleGradient.Color = ColorSequence.new(Color3.fromRGB(50, 132, 226), Color3.fromRGB(28, 82, 158))
-		toggleGradient.Rotation = 90
-		toggleGradient.Parent = toggleBtn
 
 		local actionsRow = Instance.new("Frame")
 		actionsRow.Name = "ActionsRow"
@@ -4858,31 +5056,24 @@ if DM_MODE == "edit" then
 			buttonObject.BorderSizePixel = 0
 			buttonObject.Font = Enum.Font.GothamBold
 			buttonObject.TextSize = 9
-			buttonObject.TextColor3 = Color3.fromRGB(235, 242, 250)
+			buttonObject.TextColor3 = Color3.fromRGB(232, 234, 237)
 			buttonObject.Text = text
 			buttonObject.Parent = actionsRow
 			local corner = Instance.new("UICorner")
-			corner.CornerRadius = UDim.new(0, 9)
+			corner.CornerRadius = UDim.new(0, 8)
 			corner.Parent = buttonObject
 			local stroke = Instance.new("UIStroke")
 			stroke.Color = strokeColor
 			stroke.Transparency = 0.38
 			stroke.Parent = buttonObject
-			local gradient = Instance.new("UIGradient")
-			gradient.Color = ColorSequence.new(
-				color:Lerp(Color3.fromRGB(255, 255, 255), 0.08),
-				color:Lerp(Color3.fromRGB(0, 0, 0), 0.16)
-			)
-			gradient.Rotation = 90
-			gradient.Parent = buttonObject
 			addButtonMotion(buttonObject, stroke)
 			return buttonObject
 		end
 
 		local stopPlayBtn = makeAction("ForceStopPlaytest", "STOP PLAYTEST",
-			UDim2.new(0, 0, 0, 0), Color3.fromRGB(91, 37, 47), Color3.fromRGB(215, 89, 102))
+			UDim2.new(0, 0, 0, 0), Color3.fromRGB(110, 36, 36), Color3.fromRGB(180, 70, 70))
 		local cleanBtn = makeAction("CleanTempRunners", "CLEAN TEMP RUNNERS",
-			UDim2.new(0.5, 5, 0, 0), Color3.fromRGB(24, 38, 57), Color3.fromRGB(71, 103, 139))
+			UDim2.new(0.5, 5, 0, 0), Color3.fromRGB(26, 31, 38), Color3.fromRGB(51, 59, 68))
 
 		content.CanvasSize = UDim2.new(0, 0, 0, 438)
 
@@ -4890,23 +5081,23 @@ if DM_MODE == "edit" then
 			local playtestRunning = activePlaytestRunning or RunService:IsRunning()
 			local playtestText = if playtestRunning then "ACTIVE" else "IDLE"
 			statusPill.Text = if running then "● ONLINE" else "● PAUSED"
-			statusPill.BackgroundColor3 = if running then Color3.fromRGB(17, 57, 49) else Color3.fromRGB(50, 44, 29)
-			statusPill.TextColor3 = if running then Color3.fromRGB(122, 242, 195) else Color3.fromRGB(255, 211, 126)
+			statusPill.BackgroundColor3 = if running then Color3.fromRGB(20, 43, 34) else Color3.fromRGB(43, 38, 24)
+			statusPill.TextColor3 = if running then Color3.fromRGB(120, 220, 170) else Color3.fromRGB(210, 153, 34)
 			connectionState.Text = if running then "Bridge polling is active" else "Bridge polling is paused"
-			connectionState.TextColor3 = if running then Color3.fromRGB(122, 224, 207) else Color3.fromRGB(255, 211, 126)
+			connectionState.TextColor3 = if running then Color3.fromRGB(196, 214, 226) else Color3.fromRGB(210, 153, 34)
 			peerLine.Text = "PEER  ·  " .. PEER_ID .. "  /  " .. string.upper(DM_MODE)
 			bridgeLine.Text = "BRIDGE  ·  " .. BRIDGE_URL
 			jobsValue.Text = tostring(jobsProcessed)
 			errorsValue.Text = tostring(jobsFailed)
 			activityValue.Text = lastJobType
 			activityMeta.Text = tostring(lastJobDurationMs) .. " ms  ·  Playtest " .. playtestText
-			toggleBtn.Text = if running then "PAUSE BRIDGE POLLING" else "CONNECT BRIDGE"
+			toggleBtn.Text = if running then "PAUSE BRIDGE" else "CONNECT BRIDGE"
 			toggleStroke.Color = if running
-				then Color3.fromRGB(90, 218, 184)
-				else Color3.fromRGB(99, 170, 237)
-			toggleGradient.Color = if running
-				then ColorSequence.new(Color3.fromRGB(18, 154, 120), Color3.fromRGB(13, 105, 88))
-				else ColorSequence.new(Color3.fromRGB(50, 132, 226), Color3.fromRGB(28, 82, 158))
+				then Color3.fromRGB(63, 185, 124)
+				else Color3.fromRGB(59, 130, 246)
+			toggleBtn.BackgroundColor3 = if running
+				then Color3.fromRGB(22, 128, 96)
+				else Color3.fromRGB(37, 99, 235)
 		end
 
 		toggleBtn.MouseButton1Click:Connect(function()

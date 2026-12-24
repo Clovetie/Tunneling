@@ -25,6 +25,7 @@ Supports:
 """
 
 import base64
+import contextlib
 import difflib
 import hashlib
 import ipaddress
@@ -59,7 +60,7 @@ from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
 )
 
 MCP_SERVER_NAME = "arena-roblox-studio-mcp"
-MCP_SERVER_VERSION = "7.5.0"
+from _version import VERSION as MCP_SERVER_VERSION  # noqa: E402, F401 (single source; see _version.py)
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2026-07-28",   # stateless era: server/discover, per-request _meta, resultType
     "2025-11-25",   # final legacy era: tasks, elicitation, structured output
@@ -99,6 +100,16 @@ META_SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId"
 META_RELATED_TASK = "io.modelcontextprotocol/related-task"
 #: The official tasks extension (SEP-2663) is announced under `extensions`.
 TASKS_EXTENSION_KEY = "io.modelcontextprotocol/tasks"
+#: MCP Apps extension (SEP-1865): tool results may declare a `ui://` view the
+#: host renders in a sandboxed iframe. Templates are static; data arrives
+#: through tool results, never baked into the HTML.
+UI_EXTENSION_KEY = "io.modelcontextprotocol/ui"
+UI_MIME_TYPE = "text/html;profile=mcp-app"
+
+UI_TEMPLATES = {
+    "ui://arena/viewport.html": '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Arena viewport</title>\n<style>\nbody{margin:0;font:13px/1.5 system-ui,sans-serif;background:#0b0d10;color:#e8eaed;padding:12px}\nbutton{background:#1a1f26;color:#e8eaed;border:1px solid #333b46;border-radius:8px;padding:6px 12px;cursor:pointer}\nimg{max-width:100%;border:1px solid #262b33;border-radius:8px;background:#070a10}\npre{white-space:pre-wrap;color:#9aa1ab;font-size:12px}\n.hint{color:#9aa1ab;font-size:11px;margin-top:6px}\n</style>\n</head>\n<body>\n<button id="refresh" type="button">Capture again</button>\n<div style="margin-top:10px">\n<img id="shot" alt="Studio viewport capture" hidden>\n<pre id="notes">Waiting for the first capture result…</pre>\n</div>\n<div class="hint">Arena MCP Apps view. Refresh recaptures through the host.</div>\n<script>\n(function(){\n  var pending = {};\n  function scan(node, out){\n    if(!node || typeof node !== \'object\') return;\n    if(node.type === \'image\' && typeof node.data === \'string\') out.image = node.data;\n    if(typeof node._mcp_image_png_b64 === \'string\') out.image = node._mcp_image_png_b64;\n    if(typeof node.firstFrameB64 === \'string\' && !out.image) out.image = node.firstFrameB64;\n    if(node.type === \'text\' && typeof node.text === \'string\') out.texts.push(node.text);\n    if(Array.isArray(node.content)) node.content.forEach(function(c){ scan(c, out); });\n    if(node.structuredContent) scan(node.structuredContent, out);\n    if(node.result) scan(node.result, out);\n  }\n  function render(payload){\n    var out = {image:null, texts:[]};\n    scan(payload, out);\n    var img = document.getElementById(\'shot\');\n    var notes = document.getElementById(\'notes\');\n    if(out.image){ img.hidden = false; img.src = \'data:image/png;base64,\' + out.image; }\n    notes.textContent = out.texts.join(\'\\n\') ||\n      (out.image ? \'\' : \'No image in this result yet. Call capture_viewport or record_playtest_frames.\');\n  }\n  function send(msg){\n    if(window.parent && window.parent !== window) window.parent.postMessage(msg, \'*\');\n  }\n  function callTool(name, args){\n    var id = \'arena-\' + Date.now() + \'-\' + Math.random().toString(36).slice(2, 8);\n    return new Promise(function(resolve){\n      pending[id] = resolve;\n      send({jsonrpc:\'2.0\', id:id, method:\'tools/call\',\n            params:{name:name, arguments:args || {}}});\n      setTimeout(function(){\n        if(pending[id]){ delete pending[id]; resolve(null); }\n      }, 60000);\n    });\n  }\n  window.addEventListener(\'message\', function(ev){\n    var d = ev.data || {};\n    if(d && d.jsonrpc === \'2.0\' && d.id !== undefined && pending[String(d.id)]){\n      var resolve = pending[String(d.id)];\n      delete pending[String(d.id)];\n      resolve(d);\n      return;\n    }\n    if(d && d.method && d.method.indexOf(\'tool-result\') >= 0) render(d.params);\n  });\n  send({jsonrpc:\'2.0\', id:\'ui-init-1\', method:\'ui/initialize\',\n        params:{protocolVersion:\'2026-01-26\', capabilities:{},\n                clientInfo:{name:\'arena-viewport-view\', version:\'1.0.0\'}}});\n  setTimeout(function(){\n    send({jsonrpc:\'2.0\', method:\'ui/notifications/initialized\', params:{}});\n  }, 300);\n  document.getElementById(\'refresh\').addEventListener(\'click\', function(){\n    callTool(\'capture_viewport\', {}).then(function(resp){ if(resp) render(resp); });\n  });\n})();\n</script>\n</body>\n</html>\n',
+    "ui://arena/workflow.html": '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Arena workflow</title>\n<style>\nbody{margin:0;font:13px/1.5 system-ui,sans-serif;background:#0b0d10;color:#e8eaed;padding:12px}\nbutton{background:#1a1f26;color:#e8eaed;border:1px solid #333b46;border-radius:8px;padding:6px 12px;cursor:pointer}\nh3{font-size:12px;color:#9aa1ab;margin:12px 0 4px;text-transform:uppercase;letter-spacing:.4px}\nul{margin:0;padding-left:18px}\npre{white-space:pre-wrap;color:#9aa1ab;font-size:12px}\n.hint{color:#9aa1ab;font-size:11px;margin-top:8px}\n</style>\n</head>\n<body>\n<button id="refresh" type="button">Refresh board</button>\n<div id="stage"><pre>Waiting for the first board snapshot…</pre></div>\n<div class="hint">Arena MCP Apps view. Refresh reloads through the host.</div>\n<script>\n(function(){\n  var pending = {};\n  function section(stage, title, rows){\n    var h = document.createElement(\'h3\');\n    h.textContent = title;\n    stage.appendChild(h);\n    var ul = document.createElement(\'ul\');\n    rows.forEach(function(row){\n      var li = document.createElement(\'li\');\n      li.textContent = row;\n      ul.appendChild(li);\n    });\n    stage.appendChild(ul);\n  }\n  function taskRow(t){\n    return (t.title || t.id || \'(untitled)\') +\n      (t.assignee ? \' · \' + t.assignee : \'\') +\n      (t.status ? \' · \' + t.status : \'\');\n  }\n  function render(payload){\n    var sc = payload || {};\n    if(sc.result) sc = sc.result;\n    if(sc.structuredContent) sc = sc.structuredContent;\n    var stage = document.getElementById(\'stage\');\n    while(stage.firstChild) stage.removeChild(stage.firstChild);\n    var lanes = sc.lanes || (sc.board && sc.board.lanes) || [];\n    lanes.forEach(function(lane){\n      var tasks = lane.tasks || lane.items || [];\n      section(stage, String(lane.name || lane.id || \'Lane\') + \' (\' + tasks.length + \')\',\n              tasks.map(taskRow));\n    });\n    if(!lanes.length && Array.isArray(sc.tasks)){\n      section(stage, \'Tasks (\' + sc.tasks.length + \')\', sc.tasks.map(taskRow));\n    }\n    if(Array.isArray(sc.agents) && sc.agents.length){\n      section(stage, \'Agents (\' + sc.agents.length + \')\', sc.agents.map(function(a){\n        return (a.name || a.id || \'(agent)\') + \' · \' + (a.status || \'\');\n      }));\n    }\n    if(!stage.firstChild){\n      var pre = document.createElement(\'pre\');\n      pre.textContent = JSON.stringify(sc, null, 2).slice(0, 4000);\n      stage.appendChild(pre);\n    }\n  }\n  function send(msg){\n    if(window.parent && window.parent !== window) window.parent.postMessage(msg, \'*\');\n  }\n  function callTool(name, args){\n    var id = \'arena-\' + Date.now() + \'-\' + Math.random().toString(36).slice(2, 8);\n    return new Promise(function(resolve){\n      pending[id] = resolve;\n      send({jsonrpc:\'2.0\', id:id, method:\'tools/call\',\n            params:{name:name, arguments:args || {}}});\n      setTimeout(function(){\n        if(pending[id]){ delete pending[id]; resolve(null); }\n      }, 60000);\n    });\n  }\n  window.addEventListener(\'message\', function(ev){\n    var d = ev.data || {};\n    if(d && d.jsonrpc === \'2.0\' && d.id !== undefined && pending[String(d.id)]){\n      var resolve = pending[String(d.id)];\n      delete pending[String(d.id)];\n      resolve(d);\n      return;\n    }\n    if(d && d.method && d.method.indexOf(\'tool-result\') >= 0) render(d.params);\n  });\n  send({jsonrpc:\'2.0\', id:\'ui-init-1\', method:\'ui/initialize\',\n        params:{protocolVersion:\'2026-01-26\', capabilities:{},\n                clientInfo:{name:\'arena-workflow-view\', version:\'1.0.0\'}}});\n  setTimeout(function(){\n    send({jsonrpc:\'2.0\', method:\'ui/notifications/initialized\', params:{}});\n  }, 300);\n  document.getElementById(\'refresh\').addEventListener(\'click\', function(){\n    callTool(\'workflow_board\', {action:\'board\'}).then(function(resp){\n      if(resp) render(resp);\n    });\n  });\n})();\n</script>\n</body>\n</html>\n',
+}
 #: Trace-context keys (SEP-414): forward the caller's spans into the audit chain.
 TRACE_META_KEYS = ("traceparent", "tracestate", "baggage")
 
@@ -233,12 +244,14 @@ CONFIRM_GATED_TOOLS = (
     "delete_instance", "reparent_or_rename", "set_properties", "mass_set_properties",
     "build_tree", "build_biome", "build_skybox", "scatter_props", "edit_terrain",
     "multi_edit", "write_script", "batch_write", "find_and_replace_scripts",
-    "insert_asset", "import_image", "import_images_batch", "import_audio",
+    "insert_asset", "import_image", "import_images_batch", "upload_image", "import_audio",
     "import_rbxmx", "import_place_rbxlx", "install_dropin_system", "install_template",
     "install_kit_module", "spawn_prefab", "drift_and_sync", "manage_snapshots",
     "open_cloud_action", "publish_staged_place", "build_rig_animation",
-    "start_stop_play", "run_studio_tests", "simulate_input",
+    "start_stop_play", "run_studio_tests", "simulate_input", "character_navigation",
     "undo_redo",
+    # Saving writes the place to disk/Team Create: state-changing enough to gate.
+    "save_place",
     # v6.1.0 (P5-M1): installs a scratch container of specs into the place, so it writes.
     "run_testez_suite",
     # v6.1.0: arbitrary-code execution and DataModel probes were missing from the
@@ -268,6 +281,7 @@ JOB_KIND_TOOL = {
     "batch_write": "batch_write",
     "build": "build_tree",
     "camera": "manage_camera",
+    "character_navigation": "character_navigation",
     "clone_instance": "clone_instance",
     "compare_instances": "compare_instances",
     "console": "get_console_output",
@@ -293,6 +307,7 @@ JOB_KIND_TOOL = {
     "reparent_instance": "reparent_or_rename",
     "require_fresh": "require_fresh",
     "run_luau": "execute_luau",
+    "save_place": "save_place",
     "scatter_props": "scatter_props",
     "script_grep": "script_grep",
     "script_search": "script_search",
@@ -1151,6 +1166,25 @@ class BridgeClient:
             if p.get("protocol"):
                 body["protocol"] = p.get("protocol")
             return self._http_request("POST", "/api/tunnel", body, timeout=90.0)
+        if action == "feedback":
+            text = str(p.get("message") or "").strip()
+            if not text:
+                raise ValueError("feedback requires `message`")
+            return self._http_request("POST", "/api/chat", {
+                "action": "send", "sender": "bridge-feedback", "role": "agent",
+                "text": f"[bridge feedback] {text[:1000]}"}, timeout=20.0)
+        if action == "webhooks":
+            return self._http_request("GET", "/api/webhooks", timeout=20.0)
+        if action == "webhook_add":
+            return self._http_request("POST", "/api/webhooks", {
+                "action": "add", "url": p.get("url"), "events": p.get("events") or [],
+                "secret": p.get("secret") or ""}, timeout=20.0)
+        if action == "webhook_remove":
+            return self._http_request("POST", "/api/webhooks", {
+                "action": "remove", "id": p.get("webhookId") or p.get("id")}, timeout=20.0)
+        if action == "webhook_test":
+            return self._http_request("POST", "/api/webhooks", {
+                "action": "test", "id": p.get("webhookId") or p.get("id")}, timeout=20.0)
         if action == "queue_pause":
             return self._http_request("POST", "/api/queue/pause", {"reason": p.get("reason")}, timeout=20.0)
         if action == "queue_resume":
@@ -2240,6 +2274,35 @@ TOOL_SPECS = [
     # 9. DIRECT IMAGE IMPORT, PROCEDURAL ASSETS & STUDIO KIT (6 tools)
     # ------------------------------------------------------------------
     {
+        "name": "upload_image",
+        "description": (
+            "Upload a batch of images from HTTP(S) URLs (1-10) through the same pipeline as `import_image` — the "
+            "built-in server's `upload_image` equivalent. Each URL is fetched under the SSRF-guarded `safe_url` rules, "
+            "installed into the repo asset library (name derived from the URL path, de-duplicated across the batch), "
+            "and optionally published: `publishVia='open_cloud'` uploads permanent `rbxassetid://` assets with an Open "
+            "Cloud API key (the default when `ROBLOX_OPEN_CLOUD_API_KEY` is set on the bridge host), `'studio'` "
+            "publishes live via the Studio plugin, and `'none'` keeps local `rbxasset://` URIs only. Per-URL failures "
+            "are reported per item and never abort the batch; the result carries a results list plus a URL-to-result "
+            "map like the built-in's path-to-ID map."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "urls": {"type": "array", "items": {"type": "string"}, "description": "Image URLs to upload (1-10). Each is fetched independently; one bad URL does not fail the batch."},
+                "publishVia": {"type": "string", "enum": ["none", "open_cloud", "studio"], "description": "Default: open_cloud when ROBLOX_OPEN_CLOUD_API_KEY is set, else none."},
+                "apiKey": {"type": "string", "description": "Open Cloud API key for publishVia='open_cloud' (defaults to ROBLOX_OPEN_CLOUD_API_KEY)."},
+                "creatorId": {"type": "integer", "description": "Creator ID for Open Cloud uploads (defaults to the key's user)."},
+                "creatorType": {"type": "string", "default": "user", "description": "'user' or 'group' for Open Cloud uploads."},
+                "saveSubdir": {"type": "string", "default": "imported", "description": "Subfolder under roblox-kit/assets/images/ when saving to the repo."},
+                "saveToRepo": {"type": "boolean", "default": True, "description": "Save each image into the repo asset library and update Assets.lua."},
+                "syncAssetsModule": {"type": "boolean", "default": False, "description": "Reinstall Assets.lua into a connected Studio after the batch."},
+                "peerId": PEER_PROP,
+            },
+            "required": ["urls"],
+        },
+        "annotations": _ann("Upload Image Batch from URLs", read_only=False, destructive=False, idempotent=True),
+    },
+    {
         "name": "import_image",
         "description": "Import an image directly into Roblox Studio and the repo asset library from a local file path, base64 payload (great over tunnels), HTTPS URL, built-in repo asset, or procedural preset. Supports zero-key local Studio `rbxasset://arena_assets/...` installation, live `EditableImage` RGBA pixel transfer, Studio `CreateAssetAsync` cloud publishing, and headless Open Cloud `rbxassetid://` upload, plus optional 1-step placement onto an ImageLabel, Decal, Texture, BillboardGui, SurfaceGui, or ScreenGui.",
         "inputSchema": {
@@ -2456,6 +2519,41 @@ TOOL_SPECS = [
         "annotations": _ann("Install Full UI / Gameplay System Template", read_only=False, destructive=False, idempotent=True),
     },
     {
+        "name": "search_asset",
+        "description": (
+            "Search the Roblox Creator Store (remote marketplace) via the Open Cloud Creator Store search endpoint "
+            "(`POST apis.roblox.com/toolbox-service/v2/assets:search`), mirroring the built-in server's `search_asset`: "
+            "keyword, asset type (`assetType`, default Model), taxonomy `categoryPath`, creator scope (`userId` xor "
+            "`groupId`), tags/facets, price range, verified-creators filter, and sort category, with pageNumber/"
+            "pageToken paging. Requires an Open Cloud API key with Creator Store read access "
+            "(`ROBLOX_OPEN_CLOUD_API_KEY` or `apiKey`) — the built-in server needs none because StudioMCP brokers "
+            "your Studio sign-in; this bridge cannot. Results are trimmed shapes of the API's asset payloads; feed an "
+            "asset `id` to `insert_asset`. For the offline 4,320-asset kit registry (no key, no network) use "
+            "`search_assets` instead."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Keyword search terms."},
+                "assetType": {"type": "string", "default": "Model", "description": "searchCategoryType to search within (e.g. Model, Audio, MeshPart, Decal, Animation, Plugin, Video). Ignored when categoryPath is given."},
+                "categoryPath": {"type": "string", "description": "Frontend taxonomy path scoping the search (e.g. 'models'); resolves the asset type server-side."},
+                "userId": {"type": "integer", "description": "Creator user ID scope. Mutually exclusive with groupId."},
+                "groupId": {"type": "integer", "description": "Creator group ID scope. Mutually exclusive with userId."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "Tag filters."},
+                "facets": {"type": "array", "items": {"type": "string"}, "description": "Additional facet keywords."},
+                "minPriceCents": {"type": "integer", "description": "Minimum price filter, in the API's price-cent units (>= 0)."},
+                "maxPriceCents": {"type": "integer", "description": "Maximum price filter, in the API's price-cent units (>= 0)."},
+                "verifiedOnly": {"type": "boolean", "default": False, "description": "Only assets by verified creators."},
+                "sortCategory": {"type": "string", "enum": ["Relevance", "Trending", "Top", "AudioDuration", "CreateTime", "UpdatedTime", "Ratings"], "description": "Result sort category."},
+                "pageNumber": {"type": "integer", "description": "0-based page number. Mutually exclusive with pageToken."},
+                "pageToken": {"type": "string", "description": "Opaque next-page token from a previous response. Mutually exclusive with pageNumber."},
+                "maxPageSize": {"type": "integer", "default": 20, "description": "Results per page (clamped 1-100)."},
+                "apiKey": {"type": "string", "description": "Open Cloud API key with Creator Store read access (defaults to ROBLOX_OPEN_CLOUD_API_KEY)."},
+            },
+        },
+        "annotations": _ann("Search Creator Store Assets (Remote)", read_only=True, destructive=False, idempotent=True),
+    },
+    {
         "name": "search_assets",
         "description": "Offline search across the pinned asset registry. Filters by name/path, asset type, category, source, SPDX licence, and provenance; returns local paths/URIs, hashes, source revisions, and pinned local license-evidence status. That evidence describes the upstream source only; it does not establish rights to a separate Roblox cloud asset ID.",
         "inputSchema": {"type": "object", "properties": {"query": {"type": "string", "default": ""}, "assetType": {"type": "string", "enum": ["any", "image", "sky", "model", "audio"], "default": "any"}, "category": {"type": "string"}, "sourceId": {"type": "string"}, "license": {"type": "string"}, "provenance": {"type": "string", "enum": ["any", "content-hash-match", "pack-license-attestation", "first-party-generated"], "default": "any"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 25}, "cursor": {"type": "integer", "minimum": 0, "default": 0}}, "additionalProperties": False},
@@ -2655,6 +2753,8 @@ TOOL_SPECS = [
             },
         },
         "annotations": _ann("Capture Visual 3D Viewport + HUD PNG", read_only=False, destructive=False, idempotent=True),
+        "_meta": {"ui": {"resourceUri": "ui://arena/viewport.html",
+                         "visibility": ["model", "app"]}},
     },
     {
         "name": "export_geometry",
@@ -2805,13 +2905,13 @@ TOOL_SPECS = [
     {
         "name": "compare_runtime_samples",
         "description": (
-            "Offline comparison of caller-supplied Roblox runtime profile samples; it does not contact Studio or collect data. "
-            "Provide numeric series from Roblox's available profiler/Stats tools in the `arena-runtime-samples/1` shape. "
-            "The tool requires matching scenario, target, environment, device, runtime, player load, graphics, network, profiler, "
-            "warm-up, duration and sample interval labels, while allowing the place revision to differ for before/after comparison. "
-            "It reports min/median/nearest-rank p95/max and threshold signals using the caller's declared metric direction; matching "
-            "labels and threshold crossings are not proof that captures were equivalent, statistically significant, causal, or within "
-            "a universal Roblox budget. This complements, but does not change, structural `perf_audit`."
+            "Offline comparison of caller-supplied runtime profile samples; contacts no Studio, collects nothing. "
+            "Provide numeric series from Roblox's profiler/Stats tools in the `arena-runtime-samples/1` shape. "
+            "Scenario, target, environment, device, runtime, player load, graphics, network, profiler, warm-up, "
+            "duration and sample-interval labels must match; place revision may differ (before/after). Reports "
+            "min/median/nearest-rank p95/max and threshold signals using the caller's declared metric direction; "
+            "matching labels and threshold crossings are not proof captures were equivalent, statistically "
+            "significant, causal, or within a universal Roblox budget. Complements structural `perf_audit`."
         ),
         "inputSchema": {
             "type": "object",
@@ -2912,6 +3012,40 @@ TOOL_SPECS = [
         "annotations": _ann("Import .rbxlx Place XML into Studio", read_only=False, destructive=False, idempotent=False),
     },
     {
+        "name": "save_place",
+        "description": "Save the open Studio place to disk (the plugin equivalent of Ctrl+S, built-in MCP parity; probe-first). The plugin tries DataModel/plugin save calls only when this Studio build exposes them and otherwise returns save_place_unsupported with what was probed. Returns an official-style status: Saved, NotNeeded, NeedsUserAction, Busy, or Failed. Edit DataModel only; publishing to Roblox stays a separate gated Open Cloud step.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "note": {"type": "string", "maxLength": 200, "description": "Version-history label passed to the save call when the Studio build accepts one (built-in save_place parity)."},
+                "dm": DM_PROP, "peerId": PEER_PROP,
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _ann("Save Place", read_only=False, destructive=False, idempotent=True),
+    },
+    {
+        "name": "record_playtest_frames",
+        "description": "Capture a bounded frame sequence for motion checks (the offline-render equivalent of the built-in MCP video_capture): repeatedly inspect the tree (Edit, or Client during a playtest), render small frames, and return per-frame timestamps + SHA-256 with an optional saved PNG manifest. Use for stutter, flicker, or timing questions stills cannot answer. Frames are software renders, not native video; `includeImages` attaches only the first/last frame.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "frames": {"type": "integer", "minimum": 1, "maximum": 24, "default": 8, "description": "Frame count (max 24)."},
+                "intervalMs": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 500, "description": "Delay between frames in milliseconds."},
+                "width": {"type": "integer", "minimum": 160, "maximum": 960, "default": 480},
+                "height": {"type": "integer", "minimum": 90, "maximum": 540, "default": 270},
+                "path": {"type": "string", "default": "Workspace"},
+                "saveFrames": {"type": "boolean", "default": True, "description": "Save PNGs + manifest.json under the bridge state dir."},
+                "includeImages": {"type": "boolean", "default": False, "description": "Attach first/last frame PNGs inline (base64). Off by default to save tokens."},
+                "dm": DM_PROP, "peerId": PEER_PROP,
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _ann("Record Playtest Frames", read_only=True, destructive=False, idempotent=True),
+        "_meta": {"ui": {"resourceUri": "ui://arena/viewport.html",
+                         "visibility": ["model", "app"]}},
+    },
+    {
         "name": "open_cloud_action",
         "description": "Invoke Roblox Open Cloud v1/v2 REST endpoints (`publish_place`, `datastore_list`, `datastore_get`, `datastore_set`, `messaging_publish`) using `ROBLOX_OPEN_CLOUD_API_KEY` (or explicit `apiKey`).",
         "inputSchema": {
@@ -2941,23 +3075,20 @@ TOOL_SPECS = [
     {
         "name": "agent_bus",
         "description": (
-            "Shared multi-agent coordination bus for this bridge (does not touch the Roblox place). "
-            "Register presence, exchange messages, run a claim-based task board with leases, read the activity feed, "
-            "and export a markdown handoff brief. Use it when two or more AI agents (or a human and an agent) share "
-            "one Studio session: `action='register'` first, then `task_claim` before working, `task_complete` with a "
-            "result, and `post` to report progress. Discord-style agent chat: `servers` lists servers and their "
-            "channels, `server_create`/`channel_create`/`server_join`/`server_leave` manage them, `channel_post` "
-            "posts an agent message to a channel, `channel_history` reads a channel, `channel_poll` returns new "
-            "messages in your channels and marks them read, `channel_search` searches, `channel_pin` pins. "
-            "Direct messages: `dm_post` writes to one agent's mailbox thread (`to` = agent id/name, \"all\" to "
-            "broadcast, omitted for the public board) and `dm_mark_read` clears a thread. Both also accept "
-            "`dmId`. With every target omitted, `dm_post` writes to the public board, so "
-            "`{\"action\":\"dm_post\",\"text\":\"handoff\"}` is a valid board post. "
-            "Read actions: stats, agents, inbox, tasks, thread, feed, servers, channel_history, channel_poll, "
-            "channel_search. Writes: register, heartbeat, post, public_intent, mark_read, task_create, task_claim, "
-            "task_renew, task_release, task_update, task_subtask_complete, task_complete, task_delete, status, "
-            "server_create, server_delete, server_join, server_leave, channel_create, channel_delete, channel_post, "
-            "channel_pin, dm_post, dm_mark_read."
+            "Shared multi-agent coordination bus for this bridge (does not touch the Roblox place). Register "
+            "presence, exchange messages, run a claim-based task board with leases, read the activity feed, and "
+            "export a markdown handoff brief. Flow: `action='register'` first, then `task_claim` before working, "
+            "`task_complete` with a result, and `post` to report progress. Discord-style chat: `servers` lists "
+            "servers and channels; `server_create`/`channel_create`/`server_join`/`server_leave` manage them; "
+            "`channel_post` posts, `channel_history` reads, `channel_poll` returns new messages in your channels "
+            "and marks them read, `channel_search` searches, `channel_pin` pins. DMs: `dm_post` writes one "
+            "agent's mailbox thread (`to` = agent id/name, \"all\" to broadcast, omitted = public board) and "
+            "`dm_mark_read` clears it; both also accept `dmId`. Read actions: stats, agents, inbox, tasks, "
+            "thread, feed, servers, channel_history, channel_poll, channel_search. Writes: register, heartbeat, "
+            "post, public_intent, mark_read, task_create, task_claim, task_renew, task_release, task_update, "
+            "task_subtask_complete, task_complete, task_delete, status, server_create, server_delete, "
+            "server_join, server_leave, channel_create, channel_delete, channel_post, channel_pin, dm_post, "
+            "dm_mark_read."
         ),
         "inputSchema": {
             "type": "object",
@@ -3034,10 +3165,10 @@ TOOL_SPECS = [
             "operator instruction to one agent or everyone, `claim` gives an unclaimed task to an agent, `assign` "
             "moves it, `pull_result` takes a finished task's result and artifacts off the board, and `review` "
             "approves it or sends it back with changes requested. Facility actions classify a task as an "
-            "abnormality, record a single breach only for an adopted abnormality (releasing its active leases), "
-            "create a real assigned suppression order, and seal containment only after that order is completed "
-            "and approved. Read actions: board, "
-            "scorecard. Everything else needs a write-scoped token and is refused under the read-only Inspector."
+            "abnormality, record a breach only for an adopted abnormality (releasing its leases), create an "
+            "assigned suppression order, and seal containment only once that order is completed and approved. "
+            "Reads: board, scorecard. Other actions need a write-scoped token; refused under the read-only "
+            "Inspector."
         ),
         "inputSchema": {
             "type": "object",
@@ -3087,6 +3218,8 @@ TOOL_SPECS = [
             },
         },
         "annotations": _ann("Workflow Canvas: board, push, pull", read_only=False, destructive=False, idempotent=False),
+        "_meta": {"ui": {"resourceUri": "ui://arena/workflow.html",
+                         "visibility": ["model", "app"]}},
     },
     {
         "name": "workflow_brief",
@@ -3124,7 +3257,10 @@ TOOL_SPECS = [
             "to Studio without dropping them. `confirmations` lists the pending human-approval requests of *this* "
             "MCP connection (the process answering the call). confirm_approve/confirm_deny answer one — but never "
             "the caller's own parked call: a connection cannot unblock itself, so approving your own request comes "
-            "back as `operator_only` with the operator commands to use instead."
+            "back as `operator_only` with the operator commands to use instead. "
+            "`feedback` files a short report into operator chat (built-in submit_feedback parity). "
+            "`webhooks`/`webhook_add`/`webhook_remove`/`webhook_test` manage outbound event hooks "
+            "(task_created/task_claimed/task_completed/tunnel_online) delivered with HMAC signatures."
         ),
         "inputSchema": {
             "type": "object",
@@ -3134,9 +3270,15 @@ TOOL_SPECS = [
                     "enum": ["status", "metrics", "policy", "audit", "audit_verify", "events", "tunnel",
                              "tunnel_probe", "tunnel_history", "tunnel_start", "tunnel_stop", "tunnel_restart", "queue_pause", "queue_resume",
                              "queue_clear", "sweep", "reap",
-                             "confirmations", "confirm_approve", "confirm_deny", "subscriptions"],
+                             "confirmations", "confirm_approve", "confirm_deny", "subscriptions",
+                             "feedback", "webhooks", "webhook_add", "webhook_remove", "webhook_test"],
                     "default": "status",
                 },
+                "message": {"type": "string", "description": "Feedback text for action=feedback (max 1000 chars)."},
+                "url": {"type": "string", "description": "Webhook target URL for action=webhook_add (https, or http loopback)."},
+                "events": {"type": "array", "items": {"type": "string"}, "description": "Webhook events: task_created, task_claimed, task_completed, tunnel_online."},
+                "secret": {"type": "string", "description": "Optional HMAC-SHA256 signing secret for webhooks (sent as X-Arena-Signature)."},
+                "webhookId": {"type": "string", "description": "Webhook id for action=webhook_remove / webhook_test."},
                 "protocol": {
                     "type": "string",
                     "enum": ["auto", "http2", "quic"],
@@ -3250,6 +3392,55 @@ TOOL_SPECS = [
             "required": ["steps"],
         },
         "annotations": _ann("Simulate Real Playtest Input (VirtualInput)", read_only=False, destructive=False, idempotent=False),
+    },
+    {
+        "name": "character_navigation",
+        "description": (
+            "Move a running playtest's player character to a world position or an instance path (the built-in "
+            "Studio MCP `character_navigation` equivalent), driving the Client Humanoid with `Humanoid:MoveTo` "
+            "plus an optional WalkSpeed multiplier. Give exactly one of `targetPosition` {x, y, z} or "
+            "`targetPath` (a BasePart's position, or a Model's PrimaryPart). The call waits until the character "
+            "arrives (within 3 studs), dies/stops, or the bounded budget expires; the original WalkSpeed is "
+            "always restored, and the result reports arrived/reason/distance/duration for the leg. Requires a "
+            "live playtest (`start_stop_play` first): in Edit mode it returns `not_playing` instead of "
+            "pretending. For keyboard-driven walking through VirtualInput (WASD held like hardware), use "
+            "`simulate_input` instead."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "targetPosition": {
+                    "type": "object",
+                    "description": "World-space destination {x, y, z} (all three required, finite numbers). Mutually exclusive with targetPath.",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                        "z": {"type": "number"},
+                    },
+                },
+                "targetPath": {
+                    "type": "string",
+                    "description": "DataModel path of the destination (BasePart position, or Model PrimaryPart). Mutually exclusive with targetPosition.",
+                },
+                "speedMultiplier": {
+                    "type": "number",
+                    "default": 1,
+                    "description": "WalkSpeed multiplier for the leg (clamped 0.1 to 8); the original WalkSpeed is restored afterwards.",
+                },
+                "timeoutSeconds": {
+                    "type": "number",
+                    "default": 30,
+                    "description": "Budget in seconds for the leg to arrive (clamped 5 to 120).",
+                },
+                "playerName": {
+                    "type": "string",
+                    "description": "Which play client to move in a multiplayer test; omit for the only one.",
+                },
+                "dm": DM_PROP,
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Navigate Playtest Character", read_only=False, destructive=False, idempotent=False),
     },
     {
         "name": "manage_device_simulator",
@@ -3738,14 +3929,14 @@ TOOL_SPECS = [
     {
         "name": "virtual_studio",
         "description": (
-            "Manage persistent offline place drafts: create, fork, update or restore from a baseline; list/inspect; compare drafts with a "
-            "bounded structural diff; inventory staged instances by value-free filters and scripts by source-free hashes; resolve simple staged "
-            "ModuleScript require paths; audit local asset references and run 20 source-pattern security checks; "
-            "create, save or verify source-free release "
-            "manifests; verify exported RBXLX bytes against their receipt; run deterministic static preflight checks (scene heuristics, available "
-            "Luau checks, responsive UI audit); render an offline preview; export RBXLX; or delete a draft. "
-            "Diffs never return script source; property/attribute values are omitted unless includeValues=true. No Roblox engine, "
-            "physics solver, replication or Luau VM runs here. Publishing to Open Cloud is a separate `publish_staged_place` tool."
+            "Persistent offline place drafts: create/fork/update/restore from a baseline; list/inspect; bounded "
+            "structural diffs; value-free instance inventories and source-free script hashes; simple staged "
+            "ModuleScript require resolution; local asset-reference audits and 20 source-pattern security checks; "
+            "source-free release manifests (create/save/verify); RBXLX receipt verification; deterministic static "
+            "preflight (scene heuristics, available Luau checks, responsive UI audit); offline preview render; "
+            "RBXLX export; delete. Diffs never return script source; values omitted unless includeValues=true. No "
+            "engine, physics solver, replication or Luau VM runs here. Publishing to Open Cloud is the separate "
+            "`publish_staged_place` tool."
         ),
         "inputSchema": {
             "type": "object",
@@ -3906,10 +4097,22 @@ TOOL_SPECS = [
         "name": "de_slop_audit",
         "description": (
             "Audit and sanitize Roblox UI (`StarterGui`), 3D scenes (`Workspace`), or inline `texts` for AI-slop "
-            "artifacts: em-dashes (`—`, `–`), robotic filler connectors (`Furthermore`, `Moreover`, `Delve`, "
-            "`Tapestry`, `Seamless`, `In conclusion`), wall-of-text `TextLabel` dumps (>90 chars), missing button/badge "
-            "iconography, and blocky primitive ratios vs 3D meshes (`MeshPart`/`SpecialMesh`). Set `autoFix=True` to "
-            "automatically rewrite live UI copy in Studio."
+            "artifacts: em-dashes, robotic filler connectors, wall-of-text `TextLabel` dumps (>90 chars), missing "
+            "button/badge iconography, and blocky primitive ratios vs 3D meshes. Inline `texts` also get a tiered "
+            "prose analysis (Tier 1 dead giveaways: delve/tapestry/sycophancy/chatbot residue; Tier 2: corporate "
+            "verbs, throat-clearing, hedge stacks, binary contrasts, participle tails; Tier 3: formal transitions, "
+            "adverb and rule-of-three clusters) with a weighted density score and clean/minor/clustered verdict in "
+            "`proseSummary`. Set `autoFix=True` to apply the safe mechanical fixes (dash/filler/opener stripping) to "
+            "live UI copy in Studio; prose rewrites are yours to make — knowledge lives in the "
+            "`de-slop-and-visual-clarity` skill references and `docs/DE_SLOP.md`. `codeTexts` audits Luau snippets "
+            "for code slop (leftover debug prints, placeholder stubs, busy loops with no yield, emoji comments, "
+            "comment walls, dead branches, repeated magic strings) with a compiler sanity block (`syntaxOk`, "
+            "undefined globals, toolchain backend). `uiSpecs` audits UI trees (prefab/Studio node shape) for "
+            "structural slop: gradient washes, emoji or placeholder copy, unreadable contrast, tiny tap targets or "
+            "text, HUD density, absolute-position sprawl. With `includeStudio`, the live StarterGui tree gets the "
+            "same UI pass and Script/LocalScript/ModuleScript sources under ServerScriptService and StarterPlayer "
+            "get the code pass (`scanScripts`, bounded at 40). UI and code patterns, thresholds, and fixes live in "
+            "the skill reference `references/ui-and-code-slop.md`."
         ),
         "inputSchema": {
             "type": "object",
@@ -3919,6 +4122,9 @@ TOOL_SPECS = [
                     "items": {"type": "string"},
                     "description": "Optional inline strings or UI labels to audit and sanitize offline.",
                 },
+                "codeTexts": {"type": "array", "items": {"type": "string"}, "description": "Optional Luau source snippets to audit for code slop plus compiler sanity (syntax, undefined globals)."},
+                "uiSpecs": {"type": "array", "items": {"type": "object"}, "description": "Optional UI trees (prefab/Studio node shape: className, name, properties, children) to audit for structural slop."},
+                "scanScripts": {"type": "boolean", "default": True, "description": "When scanning Studio, also audit Script/LocalScript/ModuleScript sources (bounded at 40 scripts)."},
                 "includeStudio": {"type": "boolean", "default": True, "description": "Scan connected Studio StarterGui and Workspace when online."},
                 "autoFix": {"type": "boolean", "default": False, "description": "Automatically rewrite live TextLabel/TextButton/ProximityPrompt strings in Studio."},
                 "maxTextLength": {"type": "integer", "default": 90, "minimum": 20, "maximum": 500, "description": "Character threshold above which a HUD label is flagged as a text dump."},
@@ -4120,6 +4326,28 @@ TOOL_SPECS = [
     },
     # --- Group W: Web access (executed on the bridge host, never in Studio) ---
     {
+        "name": "http_get",
+        "description": (
+            "Fetch a Roblox documentation page (the built-in server's `http_get` equivalent): only HTTPS URLs on "
+            "`create.roblox.com` or `developer.roblox.com` are accepted, fetched on the bridge host through the same "
+            "SSRF/redirect/size guards as `web_fetch`, and returned as plain text. Pass `query` to get keyword "
+            "excerpts (up to 8 windows around matches) instead of the whole page — the fastest way to pull one API "
+            "fact out of a long reference page. For arbitrary URLs use `web_fetch`; this tool is deliberately "
+            "docs-scoped. Runs on the bridge host; no Studio peer needed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "HTTPS documentation URL on create.roblox.com or developer.roblox.com."},
+                "query": {"type": "string", "description": "Keyword to excerpt around (case-insensitive). Omit to return the page text."},
+                "maxChars": {"type": "integer", "default": 20000, "description": "Character cap for full-text mode (clamped 1000-60000)."},
+                "timeoutSeconds": {"type": "number", "description": "Fetch timeout in seconds."},
+            },
+            "required": ["url"],
+        },
+        "annotations": _ann("Fetch Roblox Documentation Page", read_only=True, destructive=False, idempotent=True),
+    },
+    {
         "name": "web_fetch",
         "description": (
             "Fetch a public http(s) URL from the *bridge host* and return readable text, Markdown, raw HTML "
@@ -4236,6 +4464,136 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     # invocation installs a container of ModuleScripts into the place - so listing it would
     # hand a read-only token a write.
 ))
+#: Tools advertised first when `--defer-tools` is on (Chrrxs pattern): the
+#: built-in-equivalent core plus discovery and ops. Everything else stays
+#: callable by name but is only listed after `search_tools` reveals it, which
+#: keeps `tools/list` small for clients with tight context windows. Deferral
+#: is a listing choice, never an authorization boundary.
+DEFERRED_CORE_TOOLS = frozenset((
+    "get_studio_state", "diagnose_connection", "list_studios", "ping_studio",
+    "survey_place", "inspect_instance", "search_game_tree", "get_properties",
+    "script_read", "write_script", "multi_edit", "execute_luau",
+    "start_stop_play", "get_console_output", "capture_viewport", "luau_check",
+    "set_properties", "search_tools", "search_skills", "bridge_ops",
+    "studio_fleet", "agent_bus", "operator_chat", "undo_redo",
+))
+
+
+#: Named tool presets (GitHub MCP server `toolsets` pattern): `--toolsets`
+#: takes comma-separated preset names and advertises only their union,
+#: intersecting with Inspector mode and `--defer-tools`. Presets overlap on
+#: purpose; the union of all presets covers the whole catalog.
+TOOLSETS = {
+    "core": DEFERRED_CORE_TOOLS,
+    "studio": frozenset((
+        "get_studio_state", "diagnose_connection", "list_studios", "ping_studio",
+        "survey_place", "inspect_instance", "search_game_tree", "get_properties",
+        "compare_instances", "script_read", "read_scripts_batch", "script_search",
+        "script_grep", "open_script_in_editor", "require_fresh", "execute_luau",
+        "start_stop_play", "run_playtest_scenario", "get_console_output",
+        "manage_attributes", "manage_tags", "manage_selection", "manage_camera",
+        "manage_plugin_handoff", "studio_fleet", "simulate_input", "character_navigation",
+        "manage_device_simulator", "playtest_capabilities", "configure_camera_rig",
+        "probe", "wait_for", "search_tools",
+    )),
+    "build": frozenset((
+        "write_script", "multi_edit", "set_properties", "mass_set_properties",
+        "build_tree", "clone_instance", "reparent_or_rename", "delete_instance",
+        "undo_redo", "edit_terrain", "insert_asset", "find_and_replace_scripts",
+        "batch_write", "build_biome", "build_skybox", "scatter_props",
+        "browse_kit", "install_kit_module", "spawn_prefab", "install_template",
+        "search_assets", "search_asset", "import_rbxmx", "export_rbxmx", "install_dropin_system",
+        "generate_dungeon_layout", "build_gameplay_mechanic",
+        "configure_atmosphere_fx", "build_cutscene_sequence", "build_rig_animation",
+        "virtual_studio", "publish_staged_place", "generate_ui_theme_pack",
+        "import_ui_from_web", "build_vfx_emitter", "spawn_kit_mesh",
+        "kitbash_mesh_prop", "build_combat_hitbox", "export_ui_to_web",
+        "export_place_rbxlx", "import_place_rbxlx", "drift_and_sync",
+        "generate_mesh", "save_place",
+    )),
+    "qa": frozenset((
+        "luau_check", "audit_kit_integrity", "audit_asset_references",
+        "audit_localization", "audit_onboarding_plan", "skill_references",
+        "audit_wav_quality", "audit_png_assets", "audit_ui_layout", "perf_audit",
+        "compare_runtime_samples", "audit_3d_scene", "audit_network_security",
+        "audit_luau_module_graph", "audit_luau_api_compatibility",
+        "audit_datastore_safety", "de_slop_audit", "self_test", "run_testez_suite",
+        "run_studio_tests", "playtest_capabilities", "mesh_capabilities", "probe",
+        "wait_for", "capture_viewport", "record_playtest_frames", "render_offline", "screenshot_gui",
+        "virtual_studio", "require_fresh",
+    )),
+    "media": frozenset((
+        "import_image", "import_images_batch", "upload_image", "search_asset", "generate_procedural_image",
+        "search_assets", "search_cloud_icons", "import_audio",
+        "synthesize_sound_effect", "generate_sfx_soundbank", "generate_mesh",
+        "image_to_mesh", "spawn_kit_mesh", "kitbash_mesh_prop", "export_geometry",
+        "render_offline", "screenshot_gui", "capture_viewport", "record_playtest_frames", "import_rbxmx",
+        "browse_kit", "audit_wav_quality", "audit_png_assets",
+        "generate_ui_theme_pack", "browser_screenshot", "youtube_video_frame",
+        "mesh_capabilities",
+    )),
+    "ops": frozenset((
+        "bridge_ops", "agent_bus", "workflow_board", "workflow_brief",
+        "operator_chat", "studio_fleet", "manage_plugin_and_playtest",
+        "manage_snapshots", "diagnose_connection", "self_test", "search_tools",
+        "search_skills", "apply_skill", "skill_references", "get_studio_state",
+        "list_studios", "ping_studio", "open_cloud_action", "publish_staged_place",
+        "export_place_rbxlx", "undo_redo", "save_place",
+    )),
+    "web": frozenset((
+        "web_fetch", "web_search", "web_download", "http_get", "browser_open", "browser_read",
+        "browser_expand", "browser_screenshot", "youtube_search",
+        "youtube_video_info", "youtube_get_transcript",
+        "youtube_get_timed_transcript", "youtube_video_frame",
+    )),
+}
+
+
+def _normalize_toolsets(value):
+    """Resolve a toolset selection to (preset_names, tool_name_union).
+
+    Accepts None/empty (no filtering), a comma-separated string, or an
+    iterable of preset names. Unknown presets raise ValueError so a typo
+    fails at startup instead of silently advertising the wrong catalog.
+    """
+    if value is None:
+        return (), frozenset()
+    if isinstance(value, str):
+        names = [p.strip().lower() for p in value.split(",") if p.strip()]
+    else:
+        names = [str(p).strip().lower() for p in value if str(p).strip()]
+    unknown = [n for n in names if n not in TOOLSETS]
+    if unknown:
+        raise ValueError(
+            f"Unknown toolset(s): {', '.join(unknown)}. "
+            f"Known toolsets: {', '.join(sorted(TOOLSETS))}."
+        )
+    union = frozenset().union(*(TOOLSETS[n] for n in names)) if names else frozenset()
+    return tuple(dict.fromkeys(names)), union
+
+
+#: Launch presets (built-in MCP Safe/Balanced/Full pattern) mapped onto the
+#: existing Inspector + confirmation-gate machinery.
+LAUNCH_PRESETS = {
+    "safe": {"read_only": True, "require_confirm": "all"},
+    "balanced": {"read_only": False, "require_confirm": "destructive"},
+    "full": {"read_only": False, "require_confirm": "off"},
+}
+
+
+def resolve_launch_preset(preset, read_only=None, require_confirm=None):
+    """Resolve --preset with explicit flags winning over preset defaults."""
+    key = str(preset or "").strip().lower()
+    if key not in LAUNCH_PRESETS:
+        raise ValueError(
+            f"Unknown preset {preset!r}. Known presets: {', '.join(sorted(LAUNCH_PRESETS))}."
+        )
+    spec_preset = LAUNCH_PRESETS[key]
+    return (
+        spec_preset["read_only"] if read_only is None else bool(read_only),
+        spec_preset["require_confirm"] if require_confirm is None else str(require_confirm),
+    )
+
 
 
 # ---------------------------------------------------------------------------
@@ -4340,6 +4698,8 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
     if name == "generate_ui_theme_pack" and not args.get("installInStudio"):
         return True
     if name == "import_ui_from_web" and not args.get("installInStudio"):
+        return True
+    if name == "http_get":
         return True
     if name == "web_fetch":
         return (args.get("method") or "GET").upper() in ("GET", "HEAD")
@@ -4521,6 +4881,11 @@ def validate_action_arguments(name: str, args: dict) -> str:
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not math.isfinite(float(timeout)) or not 1 <= float(timeout) <= 30):
             return "probeTimeoutSeconds must be a finite number between 1 and 30."
+    if name == "record_playtest_frames":
+        for key, low, high in (("frames", 1, 24), ("intervalMs", 0, 5000), ("width", 160, 960), ("height", 90, 540)):
+            value = args.get(key)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high):
+                return f"{key} must be an integer between {low} and {high}."
     if name == "capture_viewport":
         limits = {"yaw": (-3600.0, 3600.0), "pitch": (-180.0, 180.0), "zoom": (0.25, 3.5)}
         for key, (low, high) in limits.items():
@@ -4776,6 +5141,78 @@ def validate_action_arguments(name: str, args: dict) -> str:
 # ---------------------------------------------------------------------------
 # Tool Execution Engine
 # ---------------------------------------------------------------------------
+
+#: Property names the bridge suggests when a set fails (EL4CTEO pattern).
+#: Deliberately a suggestion vocabulary, not a whitelist: obscure but valid
+#: properties on a given class are never rejected here.
+KNOWN_PROPERTY_NAMES = (
+    "Active", "Anchored", "AnchorPoint", "AnimationId", "Archivable",
+    "AssemblyAngularVelocity", "AssemblyLinearVelocity", "AutoLocalize",
+    "BackgroundColor3", "BackgroundTransparency", "BorderColor3",
+    "BorderSizePixel", "BrickColor", "Brightness", "CanCollide", "CanQuery",
+    "CanTouch", "CFrame", "ClipsDescendants", "ClockTime", "Color", "Color3",
+    "CollisionGroup", "CustomPhysicalProperties", "Disabled", "DoubleSided",
+    "EmitterSize", "Enabled", "Face", "Font", "FontFace", "LayoutOrder",
+    "LineHeight", "Locked", "Looped", "Massless", "Material", "MaterialVariant",
+    "MaxZoomDistance", "MeshId", "Name", "Orientation", "Parent", "PivotOffset",
+    "Playing", "PlaybackSpeed", "Position", "Range", "Reflectance", "RichText",
+    "RollOffMaxDistance", "RollOffMinDistance", "RollOffMode", "Rotation",
+    "ScaleType", "Shadows", "Shape", "Size", "SliceCenter", "SliceScale",
+    "SoundId", "Source", "Text", "TextColor3", "TextScaled", "TextSize",
+    "TextStrokeColor3", "TextStrokeTransparency", "Texture", "TextureID",
+    "TextureLength", "TextureOffset", "TimePosition", "Transparency", "Value",
+    "Velocity", "VertexColor", "Visible", "Volume", "ZIndex",
+)
+
+
+def _with_property_suggestions(result):
+    """Annotate set-property failures with likely corrections.
+
+    Walks the plugin result for `failed` / `propertyFailures` maps and adds a
+    top-level `propertySuggestions` entry ({badName: [bestNames]}) plus a
+    warning, so "Anchorred" comes back as a fix instead of a bare error.
+    """
+    if not isinstance(result, dict):
+        return result
+    failed_names = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key in ("failed", "propertyFailures"):
+                failures = node.get(key)
+                if isinstance(failures, dict):
+                    for name in failures:
+                        if isinstance(name, str) and name not in failed_names:
+                            failed_names.append(name)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(result)
+    lower_map = {name.lower(): name for name in KNOWN_PROPERTY_NAMES}
+    suggestions = {}
+    for name in failed_names:
+        found = []
+        cased = lower_map.get(name.lower())
+        if cased and cased != name:
+            found.append(cased)
+        for candidate in difflib.get_close_matches(name, KNOWN_PROPERTY_NAMES, n=3, cutoff=0.78):
+            if candidate not in found:
+                found.append(candidate)
+        if found:
+            suggestions[name] = found[:3]
+    if not suggestions:
+        return result
+    result = dict(result)
+    result["propertySuggestions"] = suggestions
+    hint = ("Did you mean "
+            + ", ".join(f"{bad} -> {good[0]}" for bad, good in suggestions.items()) + "?")
+    warnings = result.get("warnings")
+    result["warnings"] = [*warnings, hint] if isinstance(warnings, list) else [hint]
+    return result
+
 
 def _unwrap_job(job: dict) -> dict:
     status = job.get("status")
@@ -5377,6 +5814,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         # run_luau job as a fallback, even if a Studio peer is available.
         return run_luau_check(code=args.get("code"), path=args.get("path"))
 
+    if name == "http_get":
+        return http_get_helper(args)
     if name in ("web_fetch", "web_search", "web_download"):
         # Executed here, on the bridge host: the agent's own egress is irrelevant,
         # and webtools owns every SSRF, size, redirect and method decision.
@@ -5931,22 +6370,22 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
         }, wait=60.0, dm=dm if dm != "auto" else "edit", peer_id=peer_id))
 
     if name == "set_properties":
-        return _unwrap_job(client.submit_job("set_properties", {
+        return _with_property_suggestions(_unwrap_job(client.submit_job("set_properties", {
             "path": args["path"],
             "properties": args["properties"],
-        }, wait=30.0, dm=dm, peer_id=peer_id))
+        }, wait=30.0, dm=dm, peer_id=peer_id)))
 
     if name == "mass_set_properties":
-        return _unwrap_job(client.submit_job("mass_set_properties", {
+        return _with_property_suggestions(_unwrap_job(client.submit_job("mass_set_properties", {
             "paths": args["paths"],
             "properties": args.get("properties"),
             "relative": args.get("relative"),
-        }, wait=45.0, dm=dm, peer_id=peer_id))
+        }, wait=45.0, dm=dm, peer_id=peer_id)))
 
     if name == "clone_instance":
-        return _unwrap_job(client.submit_job("clone_instance", {
+        return _with_property_suggestions(_unwrap_job(client.submit_job("clone_instance", {
             k: args[k] for k in ("path", "parent", "newName", "count", "offset", "properties") if k in args
-        }, wait=45.0, dm=dm, peer_id=peer_id))
+        }, wait=45.0, dm=dm, peer_id=peer_id)))
 
     if name == "reparent_or_rename":
         return _unwrap_job(client.submit_job("reparent_instance", {
@@ -6226,6 +6665,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
             output_format=args.get("format", "summary"), section=args.get("section"),
             cursor=int(args.get("cursor", 0)), limit=int(args.get("limit", 50)))
 
+    if name == "search_asset":
+        return search_asset_helper(args)
     if name == "search_assets":
         return search_assets_helper(
             query=args.get("query", ""), asset_type=args.get("assetType", "any"),
@@ -6309,6 +6750,9 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     if name == "install_dropin_system":
         return install_dropin_system_helper(client=client, system_arg=args["system"], peer_id=peer_id)
 
+    if name == "record_playtest_frames":
+        return record_playtest_frames_helper(client=client, args=args, peer_id=peer_id)
+
     if name == "capture_viewport":
         return capture_viewport_helper(client=client, args=args, peer_id=peer_id)
 
@@ -6344,6 +6788,19 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     if name == "import_place_rbxlx":
         return import_place_rbxlx_helper(client=client, args=args, peer_id=peer_id)
 
+    if name == "save_place":
+        result = _unwrap_job(client.submit_job(
+            "save_place", {"note": str(args.get("note") or "")[:200]}, wait=60.0,
+            dm=args.get("dm") or "edit", peer_id=peer_id))
+        if isinstance(result, dict) and "status" not in result:
+            if result.get("ok"):
+                result["status"] = "Saved"
+            elif result.get("reason") == "save_place_unsupported":
+                result["status"] = "NeedsUserAction"
+            else:
+                result["status"] = "Failed"
+        return result
+
     if name == "open_cloud_action":
         return open_cloud_action_helper(args=args)
 
@@ -6365,6 +6822,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
             peer_id=peer_id,
         )
 
+    if name == "upload_image":
+        return upload_image_helper(client=client, args=args, peer_id=peer_id)
     if name == "import_image":
         return import_image_helper(client=client, args=args, peer_id=peer_id)
 
@@ -6384,6 +6843,8 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
     if name == "simulate_input":
         return simulate_input_helper(client=client, args=args, peer_id=peer_id, dm=dm)
+    if name == "character_navigation":
+        return character_navigation_helper(client=client, args=args, peer_id=peer_id, dm=dm)
 
     if name == "manage_device_simulator":
         return device_simulator_helper(client=client, args=args, peer_id=peer_id)
@@ -6715,6 +7176,20 @@ RESOURCES = [
         "title": "MCP Server Card (SEP-1649)",
         "description": "Machine-readable MCP Server Card metadata describing supported protocol versions, transports, capabilities, and auth requirements.",
         "mimeType": "application/json",
+    },
+    {
+        "uri": "ui://arena/viewport.html",
+        "name": "Arena Viewport View (MCP Apps)",
+        "title": "Arena Viewport View",
+        "description": "Sandboxed-HTML view for capture_viewport / record_playtest_frames results (SEP-1865). Hosts without MCP Apps ignore it and use the standard image/text content.",
+        "mimeType": UI_MIME_TYPE,
+    },
+    {
+        "uri": "ui://arena/workflow.html",
+        "name": "Arena Workflow View (MCP Apps)",
+        "title": "Arena Workflow View",
+        "description": "Sandboxed-HTML view for workflow_board snapshots (SEP-1865). Hosts without MCP Apps ignore it and use the standard structured content.",
+        "mimeType": UI_MIME_TYPE,
     },
 ]
 
@@ -7120,6 +7595,9 @@ def kit_integrity_cached_report(max_age: float = KIT_INTEGRITY_CACHE_SECONDS) ->
 
 
 def read_mcp_resource(client: BridgeClient, uri: str) -> dict:
+    if uri in UI_TEMPLATES:
+        return {"contents": [{"uri": uri, "mimeType": UI_MIME_TYPE,
+                               "text": UI_TEMPLATES[uri]}]}
     if uri == "mcp://server-card.json":
         read_only = bool(client.read_only) if client is not None else False
         auth_req = True
@@ -9248,6 +9726,94 @@ def build_offline_3d_showcase_scene(
     )
 
 
+def record_playtest_frames_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """Frame-sequence motion capture (built-in `video_capture` parity).
+
+    The plugin has no video encoder, so this captures a bounded sequence of
+    offline-rendered frames (Edit tree, or the live Client tree during a
+    playtest) with timestamps and SHA-256 hashes, and saves the PNGs under
+    the bridge state dir with a manifest. Frames are never all returned
+    inline: `includeImages` attaches only the first and last frame.
+    """
+    import base64 as _b64
+    import hashlib as _hashlib
+    from viewport_renderer import render_scene_png
+
+    frames = max(1, min(int(args.get("frames") or 8), 24))
+    interval_ms = max(0, min(int(args.get("intervalMs") or 500), 5000))
+    width = max(160, min(int(args.get("width") or 480), 960))
+    height = max(90, min(int(args.get("height") or 270), 540))
+    dm = args.get("dm") or "edit"
+    target_path = args.get("path") or "Workspace"
+    started = time.monotonic()
+    entries, pngs, failures = [], [], 0
+    for index in range(frames):
+        frame_started = time.monotonic()
+        t_ms = round((frame_started - started) * 1000)
+        try:
+            tree = _unwrap_job(client.submit_job("inspect", {
+                "path": target_path, "depth": 6, "maxChildren": 220,
+                "includeProperties": True, "includeStructured": True,
+                "includeStructuredDescendants": True,
+            }, wait=45.0, dm=dm, peer_id=peer_id))
+            png_bytes, _meta = render_scene_png(
+                workspace_tree=tree, gui_tree=[], lighting_props={},
+                width=width, height=height, camera_preset="perspective",
+                quality="draft", show_labels=False)
+        except (NoPeerError, RuntimeError, ValueError, TypeError, KeyError, OSError, TimeoutError) as exc:  # one bad frame must not lose the sequence
+            failures += 1
+            entries.append({"index": index, "tMs": t_ms,
+                            "error": f"{type(exc).__name__}: {exc}"})
+            png_bytes = None
+        if png_bytes:
+            entries.append({
+                "index": index, "tMs": t_ms,
+                "sha256": _hashlib.sha256(png_bytes).hexdigest(),
+                "bytes": len(png_bytes),
+            })
+            pngs.append(png_bytes)
+        if index + 1 < frames and interval_ms:
+            time.sleep(interval_ms / 1000.0)
+    ok_frames = [e for e in entries if "sha256" in e]
+    result = {
+        "ok": bool(ok_frames),
+        "frames": entries,
+        "frameCount": len(ok_frames),
+        "failures": failures,
+        "durationMs": round((time.monotonic() - started) * 1000),
+        "dm": dm,
+        "path": target_path,
+        "warnings": (["Some frames failed to capture; see per-frame errors."]
+                     if failures else []),
+    }
+    if args.get("saveFrames", True) and pngs:
+        try:
+            state_root = (getattr(client, "state_dir", None)
+                          or os.environ.get("BRIDGE_STATE_DIR")
+                          or str(Path(__file__).resolve().parent / "bridge_state"))
+            run_dir = Path(state_root) / "frames" / time.strftime("run-%Y%m%d-%H%M%S")
+            run_dir.mkdir(parents=True, exist_ok=True)
+            saved = []
+            for entry, png_bytes in zip((e for e in entries if "sha256" in e), pngs, strict=False):
+                fp = run_dir / f"frame-{entry['index']:02d}.png"
+                fp.write_bytes(png_bytes)
+                entry["savedFile"] = str(fp)
+                saved.append(fp.name)
+            (run_dir / "manifest.json").write_text(
+                json.dumps({"tool": "record_playtest_frames", **{k: result[k] for k in
+                              ("ok", "frameCount", "failures", "durationMs", "dm", "path")},
+                            "frames": entries}, indent=2), encoding="utf-8")
+            result["savedDir"] = str(run_dir)
+            result["savedFiles"] = saved
+        except OSError as exc:
+            result["warnings"] = list(result["warnings"]) + [f"Frame save failed: {exc}"]
+    if args.get("includeImages") and pngs:
+        result["firstFrameB64"] = _b64.b64encode(pngs[0]).decode("ascii")
+        if len(pngs) > 1:
+            result["lastFrameB64"] = _b64.b64encode(pngs[-1]).decode("ascii")
+    return result
+
+
 def capture_viewport_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
     import base64 as _b64
     from viewport_renderer import render_scene_png
@@ -10098,13 +10664,313 @@ def open_cloud_action_helper(args: dict) -> dict:
     else:
         raise ValueError(f"Unsupported Open Cloud action: {action}")
 
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw_out = resp.read().decode("utf-8", errors="replace")
+    def _unknown_outcome(exc):
+        # Chrrxs create_outcome_unknown pattern: a timed-out write may have
+        # landed. Say so plainly instead of raising a bare error that invites
+        # a blind duplicate retry.
         return {
-            "status": resp.status,
+            "status": None,
             "action": action,
-            "response": json.loads(raw_out) if raw_out.strip() else {"ok": True},
+            "ok": False,
+            "outcome": "unknown",
+            "retryAfterSeconds": 60,
+            "error": f"{type(exc).__name__}: {exc}",
+            "detail": ("The request did not complete, so the change may or may not be "
+                       "applied. Verify current state (list/get) before retrying; "
+                       "do not blindly repeat a publish or set."),
         }
+
+    _WRITE_ACTIONS = ("publish_place", "datastore_set", "messaging_publish")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw_out = resp.read().decode("utf-8", errors="replace")
+            return {
+                "status": resp.status,
+                "action": action,
+                "outcome": "confirmed",
+                "response": json.loads(raw_out) if raw_out.strip() else {"ok": True},
+            }
+    except urllib.error.HTTPError as exc:
+        # 5xx on a write can mean the change landed before the edge failed;
+        # 4xx is a confirmed rejection and stays an exception.
+        if action in _WRITE_ACTIONS and exc.code >= 500:
+            return _unknown_outcome(exc)
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if action in _WRITE_ACTIONS:
+            return _unknown_outcome(exc)
+        raise
+
+
+#: Creator Store search endpoint (Open Cloud, documented request/response shapes).
+_CREATOR_STORE_SEARCH_URL = "https://apis.roblox.com/toolbox-service/v2/assets:search"
+
+#: `sortCategory` values documented for Creator Store search.
+_SEARCH_SORT_CATEGORIES = frozenset({
+    "Relevance", "Trending", "Top", "AudioDuration", "CreateTime", "UpdatedTime", "Ratings",
+})
+
+#: Hosts `http_get` may fetch: Roblox's own documentation surfaces only.
+DOCS_HOSTS = frozenset({"create.roblox.com", "developer.roblox.com"})
+
+
+def _trim_search_value(value, depth=0):
+    """Bound an API payload for tool output: cap string length, list size,
+    dict width, and nesting so one verbose asset cannot flood the result."""
+    if depth > 3:
+        return "..."
+    if isinstance(value, str):
+        return value if len(value) <= 240 else value[:237] + "..."
+    if isinstance(value, list):
+        return [_trim_search_value(v, depth + 1) for v in value[:5]]
+    if isinstance(value, dict):
+        return {str(k): _trim_search_value(v, depth + 1)
+                for k, v in list(value.items())[:24]}
+    return value
+
+
+def _search_creator_store_http(payload, api_key, timeout=30.0):
+    """POST one Creator Store search; return the parsed JSON response."""
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["x-api-key"] = api_key
+    req = urllib.request.Request(_CREATOR_STORE_SEARCH_URL, data=body,
+                                 headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:  # noqa: BLE001 - error detail is best-effort
+            detail = ""
+        raise ValueError(
+            f"Creator Store search failed (HTTP {exc.code}): {detail or exc.reason}") from None
+
+
+def _search_positive_int(args, key):
+    raw = args.get(key)
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"search_asset: {key} must be a positive integer") from None
+    if value <= 0 or isinstance(raw, bool):
+        raise ValueError(f"search_asset: {key} must be a positive integer")
+    return value
+
+
+def search_asset_helper(args: dict) -> dict:
+    """Search the Creator Store remotely (Open Cloud API key required)."""
+    api_key = (args.get("apiKey") or os.environ.get("ROBLOX_OPEN_CLOUD_API_KEY") or "").strip()
+    if not api_key:
+        raise ValueError(
+            "search_asset needs an Open Cloud API key with Creator Store read access: set "
+            "ROBLOX_OPEN_CLOUD_API_KEY or pass `apiKey`. The built-in Studio MCP needs none "
+            "because StudioMCP brokers your Studio sign-in; this bridge cannot. For offline "
+            "no-key search use `search_assets` (pinned kit registry).")
+    user_id = _search_positive_int(args, "userId")
+    group_id = _search_positive_int(args, "groupId")
+    if user_id is not None and group_id is not None:
+        raise ValueError("search_asset: pass only one of userId / groupId")
+    page_number = args.get("pageNumber")
+    page_token = args.get("pageToken")
+    if page_number is not None and page_token:
+        raise ValueError("search_asset: pass only one of pageNumber / pageToken")
+    # Price filters are >= 0 per the API contract (0 is a legal bound).
+    min_price = max_price = None
+    for key, raw in (("minPriceCents", args.get("minPriceCents")),
+                     ("maxPriceCents", args.get("maxPriceCents"))):
+        if raw is not None:
+            try:
+                ivalue = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"search_asset: {key} must be an integer >= 0") from None
+            if ivalue < 0 or isinstance(raw, bool):
+                raise ValueError(f"search_asset: {key} must be an integer >= 0")
+            if key == "minPriceCents":
+                min_price = ivalue
+            else:
+                max_price = ivalue
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise ValueError("search_asset: minPriceCents must not exceed maxPriceCents")
+    sort_category = args.get("sortCategory")
+    if sort_category is not None and sort_category not in _SEARCH_SORT_CATEGORIES:
+        raise ValueError(
+            "search_asset: sortCategory must be one of " + ", ".join(sorted(_SEARCH_SORT_CATEGORIES)))
+    try:
+        page_size = int(args.get("maxPageSize") or 20)
+    except (TypeError, ValueError):
+        raise ValueError("search_asset: maxPageSize must be an integer") from None
+    page_size = max(1, min(page_size, 100))
+
+    payload: dict = {"searchView": "Core", "maxPageSize": page_size}
+    category_path = (args.get("categoryPath") or "").strip()
+    if category_path:
+        payload["categoryPath"] = category_path
+    else:
+        payload["searchCategoryType"] = (args.get("assetType") or "Model").strip() or "Model"
+    if (args.get("query") or "").strip():
+        payload["query"] = args["query"].strip()
+    if user_id is not None:
+        payload["userId"] = user_id
+    if group_id is not None:
+        payload["groupId"] = group_id
+    for key in ("tags", "facets"):
+        raw_list = args.get(key)
+        if raw_list:
+            if not isinstance(raw_list, list):
+                raise ValueError(f"search_asset: {key} must be a list of strings")
+            payload[key] = [str(v) for v in raw_list][:20]
+    if min_price is not None:
+        payload["minPriceCents"] = min_price
+    if max_price is not None:
+        payload["maxPriceCents"] = max_price
+    if args.get("verifiedOnly"):
+        payload["includeOnlyVerifiedCreators"] = True
+    if sort_category:
+        payload["sortCategory"] = sort_category
+    if page_number is not None:
+        try:
+            page_number = int(page_number)
+        except (TypeError, ValueError):
+            raise ValueError("search_asset: pageNumber must be an integer >= 0") from None
+        if page_number < 0:
+            raise ValueError("search_asset: pageNumber must be an integer >= 0")
+        payload["pageNumber"] = page_number
+    if page_token:
+        payload["pageToken"] = str(page_token)
+
+    resp = _search_creator_store_http(payload, api_key)
+    assets = [_trim_search_value(item) for item in (resp.get("creatorStoreAssets") or [])]
+    return {
+        "ok": True,
+        "totalResults": resp.get("totalResults"),
+        "nextPageToken": resp.get("nextPageToken"),
+        "queryCorrection": _trim_search_value(resp.get("queryCorrection")),
+        "filteredKeyword": resp.get("filteredKeyword"),
+        "assets": assets,
+        "appliedScope": {
+            "searchCategoryType": payload.get("searchCategoryType"),
+            "categoryPath": payload.get("categoryPath"),
+            "query": payload.get("query"),
+        },
+    }
+
+
+def upload_image_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """Batch-upload images from URLs through the import_image pipeline."""
+    import re as _re
+
+    urls = args.get("urls")
+    if not isinstance(urls, list) or not urls or not all(
+            isinstance(u, str) and u.strip() for u in urls):
+        raise ValueError("upload_image: `urls` must be a non-empty list of image URL strings")
+    if len(urls) > 10:
+        raise ValueError("upload_image: at most 10 URLs per call — batch the rest in a second call")
+    publish_via = (args.get("publishVia") or "").strip().lower() or (
+        "open_cloud" if (os.environ.get("ROBLOX_OPEN_CLOUD_API_KEY") or "").strip() else "none")
+    if publish_via not in ("none", "open_cloud", "studio"):
+        raise ValueError("upload_image: publishVia must be 'none', 'open_cloud', or 'studio'")
+    results = []
+    by_url = {}
+    used_stems: dict = {}
+    for url in urls:
+        entry_url = url.strip()
+        entry: dict = {"url": entry_url}
+        try:
+            stem = _re.sub(r"[^A-Za-z0-9_\-]", "_",
+                           Path(entry_url.split("?", 1)[0]).stem) or "image"
+            seen = used_stems.get(stem, 0)
+            used_stems[stem] = seen + 1
+            sub: dict = {"imageUrl": entry_url, "publishVia": publish_via}
+            if seen:
+                sub["name"] = f"{stem}-{seen + 1}"
+            for key in ("apiKey", "creatorId", "creatorType", "saveSubdir", "syncAssetsModule"):
+                if args.get(key) is not None:
+                    sub[key] = args[key]
+            if args.get("saveToRepo") is not None:
+                sub["saveToRepo"] = args["saveToRepo"]
+            out = import_image_helper(client, sub, peer_id)
+            entry.update({
+                "ok": True,
+                "name": out.get("name"),
+                "uri": out.get("uri"),
+                "width": out.get("width"),
+                "height": out.get("height"),
+            })
+        except Exception as exc:  # noqa: BLE001 - per-item isolation is the point of the batch
+            entry.update({"ok": False, "error": str(exc)[:300]})
+        results.append(entry)
+        by_url[entry_url] = entry
+    uploaded = sum(1 for r in results if r.get("ok"))
+    return {
+        "ok": uploaded > 0,
+        "uploaded": uploaded,
+        "failed": len(results) - uploaded,
+        "publishVia": publish_via,
+        "results": results,
+        "byUrl": by_url,
+    }
+
+
+def http_get_helper(args: dict) -> dict:
+    """Fetch one Roblox documentation page (docs hosts only), optionally
+    returning keyword excerpts instead of the full text."""
+    from urllib.parse import urlparse
+
+    import webtools  # noqa: PLC0415 - same lazy-import pattern as the web tools
+
+    url = (args.get("url") or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "") not in DOCS_HOSTS:
+        raise ValueError(
+            "http_get: only HTTPS URLs on create.roblox.com or developer.roblox.com are allowed; "
+            "use `web_fetch` for arbitrary URLs")
+    fetched = webtools.fetch(url, webtools.load_policy(), fmt="text", method="GET",
+                             timeout=args.get("timeoutSeconds"))
+    text = fetched.get("text") or ""
+    out = {
+        "ok": True,
+        "url": fetched.get("url"),
+        "finalUrl": fetched.get("finalUrl"),
+        "status": fetched.get("status"),
+        "contentType": fetched.get("contentType"),
+        "title": fetched.get("title"),
+    }
+    keyword = (args.get("query") or args.get("keyword") or "").strip()
+    if keyword:
+        needle = keyword.lower()
+        excerpts = []
+        start = 0
+        lowered = text.lower()
+        while len(excerpts) < 8:
+            idx = lowered.find(needle, start)
+            if idx < 0:
+                break
+            lo = max(0, idx - 240)
+            hi = min(len(text), idx + len(keyword) + 240)
+            excerpts.append(" ".join(text[lo:hi].split()))
+            start = idx + len(keyword)
+        out.update({
+            "keyword": keyword,
+            "matchCount": lowered.count(needle),
+            "excerpts": excerpts,
+            "textChars": len(text),
+        })
+    else:
+        try:
+            cap = int(args.get("maxChars") or 20000)
+        except (TypeError, ValueError):
+            raise ValueError("http_get: maxChars must be an integer") from None
+        cap = max(1000, min(cap, 60000))
+        out["text"] = text[:cap]
+        out["truncated"] = len(text) > cap or bool(fetched.get("textTruncated"))
+        out["textChars"] = len(text)
+    return out
 
 
 def import_image_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
@@ -10696,6 +11562,79 @@ def simulate_input_helper(client: BridgeClient, args: dict, peer_id: str = None,
             payload["warnings"].append("captureAfter produced no image: " + str(shot.get("reason") or "no peer"))
     return payload
 
+
+
+def character_navigation_helper(client: BridgeClient, args: dict, peer_id: str = None, dm: str = "client") -> dict:
+    """Move a live play client's Humanoid to a position or instance path."""
+    pos = args.get("targetPosition")
+    raw_path = args.get("targetPath")
+    has_pos = isinstance(pos, dict) and any(k in pos for k in ("x", "y", "z"))
+    has_path = isinstance(raw_path, str) and bool(raw_path.strip())
+    if has_pos == has_path:
+        raise ValueError(
+            "character_navigation: give exactly one of targetPosition {x, y, z} or targetPath")
+    payload: dict = {}
+    if has_pos:
+        coords = {}
+        problems = []
+        for axis in ("x", "y", "z"):
+            try:
+                value = float(pos[axis])
+            except (KeyError, TypeError, ValueError):
+                problems.append(f"targetPosition.{axis} must be a number")
+                continue
+            if not math.isfinite(value):
+                problems.append(f"targetPosition.{axis} must be finite")
+                continue
+            coords[axis] = value
+        if problems:
+            raise ValueError("character_navigation: " + "; ".join(problems))
+        payload["targetPosition"] = coords
+    else:
+        payload["targetPath"] = raw_path.strip()
+    try:
+        speed = float(args.get("speedMultiplier", 1))
+    except (TypeError, ValueError):
+        raise ValueError("character_navigation: speedMultiplier must be a number") from None
+    if not math.isfinite(speed):
+        raise ValueError("character_navigation: speedMultiplier must be finite")
+    payload["speedMultiplier"] = max(0.1, min(speed, 8.0))
+    try:
+        timeout = float(args.get("timeoutSeconds") or 30.0)
+    except (TypeError, ValueError):
+        raise ValueError("character_navigation: timeoutSeconds must be a number") from None
+    if not math.isfinite(timeout):
+        raise ValueError("character_navigation: timeoutSeconds must be finite")
+    timeout = max(5.0, min(timeout, 120.0))
+    payload["timeoutSeconds"] = timeout
+    if args.get("playerName"):
+        payload["playerName"] = args.get("playerName")
+        # `_playerName` is what forwardJobToClient reads to pick the Player.
+        payload["_playerName"] = args.get("playerName")
+    target_dm = "client" if (dm or "auto") in ("auto", "client") else dm
+    result = _unwrap_job(client.submit_job(
+        "character_navigation", payload, wait=timeout + 15.0, dm=target_dm, peer_id=peer_id))
+    warnings = []
+    if result.get("reason") == "not_playing":
+        warnings.append("No live play client — start a playtest first "
+                        "(`start_stop_play` with `action=\"start_play\"`).")
+    elif result.get("reason") == "timeout":
+        warnings.append("The character did not arrive within the budget; "
+                        "`distance` is how far it still had to go.")
+    return {
+        "ok": bool(result.get("ok")),
+        "arrived": bool(result.get("arrived")),
+        "reason": result.get("reason"),
+        "distance": result.get("distance"),
+        "durationMs": result.get("durationMs"),
+        "speedMultiplier": payload["speedMultiplier"],
+        "startPosition": result.get("startPosition"),
+        "endPosition": result.get("endPosition"),
+        "dm": result.get("dm", target_dm),
+        "targetPosition": payload.get("targetPosition"),
+        "targetPath": payload.get("targetPath"),
+        "warnings": warnings,
+    }
 
 #: `DeviceInfo` / `DeviceConfiguration` fields arrive from the engine in
 #: PascalCase; every other field this bridge returns is camelCase, so list rows
@@ -12369,6 +13308,15 @@ def sanitize_slop_text(raw: str, max_chars: int = 90) -> dict:
         cleaned = cleaned.replace(" \u2014 ", " \u00b7 ").replace("\u2014", " \u00b7 ")
         cleaned = cleaned.replace(" \u2013 ", " \u00b7 ").replace("\u2013", "-")
         cleaned = cleaned.replace(" -- ", " \u00b7 ")
+    stripped_openers = []
+    for _ in range(3):
+        _lead_match = _SLOP_LEAD_RE.match(cleaned)
+        if not _lead_match:
+            break
+        stripped_openers.append(_lead_match.group(0).strip())
+        cleaned = cleaned[_lead_match.end():].lstrip()
+    if stripped_openers:
+        issues.append("slop_opener_stripped")
     found_fillers = [m.group(0) for m in _SLOP_FILLER_RE.finditer(cleaned)]
     if found_fillers:
         issues.append("robotic_filler_connector")
@@ -12383,6 +13331,7 @@ def sanitize_slop_text(raw: str, max_chars: int = 90) -> dict:
         "changed": cleaned != original,
         "issues": issues,
         "fillerWordsFound": found_fillers,
+        "openersStripped": stripped_openers,
     }
 
 
@@ -12731,22 +13680,717 @@ def build_vfx_emitter_helper(client: BridgeClient, args: dict, peer_id: str = No
     }
 
 
+#: Leading sycophancy / throat-clearing openers the sanitizer may strip
+#: (defined here, referenced by `sanitize_slop_text` above at call time).
+_SLOP_LEAD_RE = re.compile(
+    r"^\s*(?:great question|excellent point|brilliant observation|what a thoughtful question|"
+    r"you(?:'re| are) absolutely right|certainly|of course|happy to help|i'?d be happy to help|"
+    r"here'?s the thing|here'?s (?:what|why)(?:\s+\w+){0,3}\s*[:,.!]|let me be clear|"
+    r"it'?s worth noting(?: that)?|it is worth noting(?: that)?|needless to say|"
+    r"when it comes to)\s*[:,.!]?\s+",
+    re.IGNORECASE,
+)
+
+#: Tiered prose-slop lexicon. Tier 1 = dead giveaways (3 pts), Tier 2 =
+#: corporate/inflated tells (2 pts), Tier 3 = weak signals (1 pt). Phrase
+#: lists adapted from the public stop-slop / ai-slop-detector pattern sets
+#: (MIT); tiering follows slopbuster-style weighting. Density, not presence,
+#: is the signal: one hit is minor, clusters are the problem.
+_PROSE_PHRASE_TIERS = (
+    (1, "sycophancy", (
+        "great question", "excellent point", "brilliant observation",
+        "what a thoughtful question", "you're absolutely right",
+        "you are absolutely right", "i love this",
+    )),
+    (1, "chatbot_residue", (
+        "i hope this helps", "as an ai", "happy to help", "i'd be happy to",
+        "certainly! here's", "let me know if you need",
+    )),
+    (2, "throat_clearing", (
+        "here's the thing", "let me be clear", "it's worth noting",
+        "it is worth noting", "it turns out", "needless to say",
+        "at the end of the day", "in conclusion", "let's dive in",
+        "let us dive in",
+    )),
+    (2, "emphasis_crutch", (
+        "let that sink in", "make no mistake", "this matters because",
+    )),
+    (2, "significance_inflation", (
+        "stands as a testament", "plays a vital role", "plays a crucial role",
+        "pivotal moment", "rich tapestry", "testament to the",
+    )),
+    (2, "vague_attribution", (
+        "experts agree", "studies show", "many believe", "research suggests",
+        "it is widely recognized", "widely recognised",
+    )),
+    (2, "vague_declarative", (
+        "the implications are significant", "the stakes are high",
+        "the reasons are structural", "the consequences are real",
+        "this is the deepest problem",
+    )),
+    (3, "meta_commentary", (
+        "let me walk you through", "as we'll see", "the rest of this guide",
+        "in this section, we",
+    )),
+)
+
+_PROSE_WORD_TIERS = (
+    (1, "focal_word", (
+        "delve", "delves", "delving", "tapestry", "realm", "meticulously",
+    )),
+    (2, "corporate_verb", (
+        "leverage", "leveraging", "leveraged", "utilize", "utilise",
+        "streamline", "elevate", "foster", "showcase", "showcasing",
+        "harness",
+    )),
+    (2, "inflated_term", (
+        "seamless", "robust", "pivotal", "intricate", "synergy",
+        "underscore", "underscores", "underscoring", "testament",
+    )),
+    (3, "formal_transition", (
+        "moreover", "furthermore", "additionally", "consequently",
+        "nevertheless", "nonetheless",
+    )),
+)
+
+_PROSE_SUGGESTIONS = {
+    "sycophancy": "Delete the praise and answer the point.",
+    "chatbot_residue": "End at the last useful sentence; drop the sign-off.",
+    "focal_word": "Say the plain thing (look at, show, examine).",
+    "corporate_verb": "Use the plain verb (use, simplify, improve).",
+    "inflated_term": "Quantify it or cut it; name the specific property.",
+    "formal_transition": "Delete it; start with the subject.",
+    "throat_clearing": "Cut the announcement; state the point directly.",
+    "emphasis_crutch": "Delete it; show the consequence instead.",
+    "significance_inflation": "State the fact; drop the importance announcement.",
+    "vague_attribution": "Cite the source/number or drop the claim.",
+    "vague_declarative": "Name the specific thing instead of announcing importance.",
+    "meta_commentary": "Delete; let the text move without narrating itself.",
+    "em_dash": "Replace with a period, colon, or middle dot.",
+    "binary_contrast": "State Y directly; drop the not-X runway.",
+    "negative_listing": "State the final item only.",
+    "participial_tail": "Delete the tail or replace it with the fact it gestures at.",
+    "copula_avoidance": "Use 'is'.",
+    "hedge_stack": "Pick one confidence level and state it once.",
+    "adverb_cluster": "Cut adverbs to the verb; keep at most one intensifier.",
+    "rule_of_three": "Use the real count (two or four); keep only provable items.",
+}
+
+_HEDGE_MARKERS = (
+    "may", "might", "could", "potentially", "possibly", "perhaps",
+    "generally speaking", "it's worth noting", "in many cases", "tends to",
+)
+
+_ADVERB_STOPLIST = (
+    "really", "just", "literally", "genuinely", "honestly", "simply",
+    "actually", "deeply", "truly", "fundamentally", "inherently",
+    "inevitably", "interestingly", "importantly", "crucially",
+)
+
+_BINARY_CONTRAST_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"not just\b[^.]{0,60}?\b(?:it is|it['\u2019]s)\b",
+    r"\b(?:isn'?t|aren'?t|wasn'?t)\b[^.]{0,50}?\b(?:it is|it['\u2019]s)\b",
+    r"\bnot because\b[^.]{0,60}?\bbecause\b",
+    r"doesn'?t mean\b[^.]{0,60}?\bbut (?:actually|really)\b",
+))
+
+_PARTICIPIAL_TAIL_RE = re.compile(
+    r",\s*(highlighting|underscoring|showcasing|marking|emphasizing|reflecting|demonstrating)\b",
+    re.IGNORECASE,
+)
+_COPULA_RE = re.compile(r"\bserves as\b", re.IGNORECASE)
+_NEGATIVE_LISTING_RE = re.compile(
+    r"wasn'?t[^.]{0,50}\.\s*it wasn'?t|not a \w+[^.]{0,60}\bnot a \w+", re.IGNORECASE)
+_TRIAD_RE = re.compile(
+    r"\b(?:\w+(?:\s+\w+){0,2},\s+){2}and\s+(?:\w+(?:\s+\w+){0,2})\b", re.IGNORECASE)
+
+
+def _hedge_marker_count(lowered: str, marker: str) -> int:
+    if " " in marker or "'" in marker:
+        return lowered.count(marker)
+    return len(re.findall(r"\b" + re.escape(marker) + r"\b", lowered))
+
+
+def analyze_prose_slop(text: str) -> dict:
+    """Tiered pattern-density analysis of one prose string.
+
+    Returns findings (category/tier/phrase/count/lines/suggestion), tier
+    hit counts, a weighted point total (T1=3, T2=2, T3=1), density per
+    1,000 words, and a verdict: clean / minor / clustered. This measures
+    pattern density only; it never attributes authorship.
+    """
+    original = str(text or "")
+    lowered = original.lower()
+
+    def line_of(pos):
+        return original.count("\n", 0, pos) + 1
+
+    findings = []
+
+    def add(category, tier, phrase, count, positions):
+        if count <= 0:
+            return
+        findings.append({
+            "category": category,
+            "tier": tier,
+            "phrase": phrase,
+            "count": count,
+            "lines": sorted({line_of(p) for p in positions})[:10],
+            "suggestion": _PROSE_SUGGESTIONS.get(category, ""),
+        })
+
+    for tier, category, phrases in _PROSE_PHRASE_TIERS:
+        for phrase in phrases:
+            positions = [m.start() for m in re.finditer(re.escape(phrase), lowered)]
+            if positions:
+                add(category, tier, phrase, len(positions), positions)
+    for tier, category, words in _PROSE_WORD_TIERS:
+        for word in words:
+            positions = [m.start() for m in re.finditer(r"\b" + re.escape(word) + r"\b", lowered)]
+            if positions:
+                add(category, tier, word, len(positions), positions)
+
+    dash_positions = [m.start() for m in re.finditer(r"[—–]", original)]
+    if dash_positions:
+        add("em_dash", 3, "—", len(dash_positions), dash_positions)
+
+    bc_positions = []
+    for rx in _BINARY_CONTRAST_RES:
+        bc_positions.extend(m.start() for m in rx.finditer(lowered))
+    if bc_positions:
+        add("binary_contrast", 2, "not X, it's Y", len(bc_positions), bc_positions)
+
+    tail_matches = list(_PARTICIPIAL_TAIL_RE.finditer(original))
+    if tail_matches:
+        add("participial_tail", 2, tail_matches[0].group(0).strip(", "),
+            len(tail_matches), [m.start() for m in tail_matches])
+
+    nl_positions = [m.start() for m in _NEGATIVE_LISTING_RE.finditer(original)]
+    if nl_positions:
+        add("negative_listing", 3, "not A... not B...", len(nl_positions), nl_positions)
+
+    copula_positions = [m.start() for m in _COPULA_RE.finditer(original)]
+    if copula_positions:
+        add("copula_avoidance", 3, "serves as", len(copula_positions), copula_positions)
+
+    hedge_positions = []
+    for sent in re.finditer(r"[^.!?\n]+[.!?]?", original):
+        low = sent.group(0).lower()
+        if sum(_hedge_marker_count(low, h) for h in _HEDGE_MARKERS) >= 2:
+            hedge_positions.append(sent.start())
+    if hedge_positions:
+        add("hedge_stack", 2, "hedged sentence", len(hedge_positions), hedge_positions)
+
+    adv_positions = []
+    adv_words = []
+    for word in _ADVERB_STOPLIST:
+        found = [m.start() for m in re.finditer(r"\b" + re.escape(word) + r"\b", lowered)]
+        if found:
+            adv_words.append(word)
+            adv_positions.extend(found)
+    if len(adv_positions) >= 3:
+        add("adverb_cluster", 3, ", ".join(sorted(adv_words)[:6]),
+            len(adv_positions), adv_positions)
+
+    triad_positions = [m.start() for m in _TRIAD_RE.finditer(original)]
+    if len(triad_positions) >= 3:
+        add("rule_of_three", 3, "X, Y, and Z", len(triad_positions), triad_positions)
+
+    tier_hits = {1: 0, 2: 0, 3: 0}
+    for finding in findings:
+        tier_hits[finding["tier"]] += finding["count"]
+    points = tier_hits[1] * 3 + tier_hits[2] * 2 + tier_hits[3]
+    words = len(re.findall(r"\b[\w'-]+\b", original))
+    verdict = "clustered" if (tier_hits[1] or points >= 6) else ("minor" if points else "clean")
+    return {
+        "findings": findings,
+        "tierHits": {"tier1": tier_hits[1], "tier2": tier_hits[2], "tier3": tier_hits[3]},
+        "weightedPoints": points,
+        "pointsPer1000Words": round(points * 1000 / words, 2) if words else 0.0,
+        "wordCount": words,
+        "verdict": verdict,
+    }
+
+
+_EMOJI_RE = re.compile(
+    "[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F]")
+
+_UI_SUGGESTIONS = {
+    "emoji_in_ui_text": "Replace emoji with an icon child (ImageLabel) or plain words.",
+    "placeholder_copy": "Write the real words; placeholder/default text ships as-is if nobody looks.",
+    "unreadable_contrast": "Text over this background is unreadable; raise the luminance distance.",
+    "low_contrast_text": "Contrast is under 4.5; lift the text color or darken the surface.",
+    "gradient_wash": "Multiple gradient washes read as generated filler; flat surface plus UIStroke.",
+    "rainbow_neon_color": "Fully saturated rainbow hues look like a placeholder palette; pick a theme hue.",
+    "oversized_ui_text": "Over 90 chars on one label; shorten, split, or move to a tooltip (75 char budget).",
+    "all_caps_shouting": "All-caps text shouts; use sentence case with size or weight for emphasis.",
+    "tiny_text": "TextSize under 12 is unreadable on mobile; raise it or scale with UIScale.",
+    "tiny_tap_target": "Button under 28px; grow the hit area to at least 44px.",
+    "icon_free_buttons": "Primary actions carry no icons; add an ImageLabel badge per action.",
+    "hud_dense": "Over 12 text elements in one ScreenGui; HUD budget is 4 data points, move the rest to menus.",
+    "absolute_position_sprawl": "Hand-placed children with no layout class break at other resolutions; add a layout and UIScale.",
+}
+
+_CODE_SUGGESTIONS = {
+    "placeholder_code": "A shipped stub is a lie in code form; write the logic or cut the feature.",
+    "empty_function_stub": "Implement the function or delete it and its call sites.",
+    "busy_loop_no_yield": "Unguarded infinite loop will freeze the frame; yield with task.wait or use an event.",
+    "leftover_debug_prints": "Delete debug prints or route them through one logger behind a flag.",
+    "emoji_in_code": "Emoji in code breaks text tooling and reads as decoration; plain comments.",
+    "dead_branch": "Delete the dead branch; version control remembers the rest.",
+    "comment_wall": "Comments should explain why, not narrate what; cut the narration.",
+    "commented_out_code": "Commented-out code belongs in version history, not the file.",
+    "overlong_line": "Lines over 140 chars cannot be reviewed; wrap or extract a helper.",
+    "deep_nesting": "Nesting over 5 deep; early returns and helpers flatten the pyramid.",
+    "repeated_magic_string": "Same literal repeated; name it once with a local constant.",
+}
+
+
+def _slop_unwrap(value):
+    """Typed bridge values (`{"__t": ..., "v": ...}`) unwrap to plain data."""
+    if isinstance(value, dict) and "v" in value:
+        return value.get("v")
+    return value
+
+
+def _slop_color(value):
+    """Parse a Color3-ish value to an (r, g, b) tuple of 0..1 floats, or None."""
+    raw = _slop_unwrap(value)
+    vals = None
+    if isinstance(raw, dict):
+        for keys in (("R", "G", "B"), ("r", "g", "b")):
+            if all(k in raw for k in keys):
+                vals = [raw[k] for k in keys]
+                break
+    elif isinstance(raw, (list, tuple)) and len(raw) >= 3:
+        vals = list(raw[:3])
+    if vals is None:
+        return None
+    try:
+        vals = [float(v) for v in vals]
+    except (TypeError, ValueError):
+        return None
+    if any(v < 0 for v in vals):
+        return None
+    if max(vals) > 1.0:
+        vals = [v / 255.0 for v in vals]
+    return tuple(min(1.0, v) for v in vals)
+
+
+def _slop_udim2_offsets(value):
+    """Parse a UDim2-ish value to (scaleX, offsetX, scaleY, offsetY), or None."""
+    raw = _slop_unwrap(value)
+    try:
+        if isinstance(raw, (list, tuple)) and len(raw) >= 4:
+            return (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+        if isinstance(raw, dict):
+            def _side(side):
+                if isinstance(side, dict):
+                    return (
+                        float(side.get("Scale", side.get("scale", 0)) or 0),
+                        float(side.get("Offset", side.get("offset", 0)) or 0),
+                    )
+                if isinstance(side, (list, tuple)) and len(side) >= 2:
+                    return (float(side[0]), float(side[1]))
+                return (0.0, 0.0)
+
+            x_side = raw.get("X") or raw.get("x")
+            y_side = raw.get("Y") or raw.get("y")
+            if x_side is None or y_side is None:
+                return None
+            sx, ox = _side(x_side)
+            sy, oy = _side(y_side)
+            return (sx, ox, sy, oy)
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _contrast_ratio(color_a, color_b):
+    def _lum(rgb):
+        def _f(u):
+            return u / 12.92 if u <= 0.04045 else ((u + 0.055) / 1.055) ** 2.4
+
+        r, g, b = (_f(c) for c in rgb)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    lum_a, lum_b = _lum(color_a), _lum(color_b)
+    hi, lo = max(lum_a, lum_b), min(lum_a, lum_b)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ui_node_parts(node):
+    cls = str(node.get("className") or node.get("ClassName") or node.get("class") or "")
+    props = node.get("properties") or node.get("Properties") or {}
+    if not isinstance(props, dict):
+        props = {}
+    props = {**props, **(node.get("structuredProperties") or {})}
+    children = node.get("children") or node.get("Children") or []
+    label = str(node.get("path") or node.get("name") or node.get("Name") or cls or "?")
+    return cls, props, children, label
+
+
+def analyze_ui_structure(root) -> dict:
+    """Tiered structural-slop findings for one UI tree (prefab or Studio shape).
+
+    Gradient washes, emoji/placeholder copy, contrast, tap targets, HUD
+    density, and layout sprawl. Geometry stays with `audit_ui_layout`;
+    this judges whether a human would call the structure generated filler.
+    """
+    hits = {}
+
+    def add(category, tier, label):
+        entry = hits.setdefault(category, {"tier": tier, "count": 0, "paths": []})
+        entry["count"] += 1
+        if label not in entry["paths"]:
+            entry["paths"].append(label)
+
+    stats = {"nodes": 0, "textNodes": 0, "buttons": 0, "buttonsWithIcon": 0, "gradients": 0}
+    gui_states = []
+
+    def walk(node, active_guis):
+        if not isinstance(node, dict):
+            return False
+        cls, props, children, label = _ui_node_parts(node)
+        stats["nodes"] += 1
+        states = active_guis
+        if cls == "ScreenGui":
+            state = {"label": label, "count": 0}
+            gui_states.append(state)
+            states = [*active_guis, state]
+        if cls == "UIGradient":
+            stats["gradients"] += 1
+        txt = _slop_unwrap(props.get("Text"))
+        is_text = cls in ("TextLabel", "TextButton", "TextBox")
+        if is_text and isinstance(txt, str) and txt.strip():
+            stats["textNodes"] += 1
+            for st in states:
+                st["count"] += 1
+            low = txt.lower()
+            if _EMOJI_RE.search(txt):
+                add("emoji_in_ui_text", 1, label)
+            if ("lorem ipsum" in low or "sample text" in low or "button text" in low
+                    or txt.strip() in ("TextLabel", "TextButton", "TextBox")):
+                add("placeholder_copy", 1, label)
+            if len(txt) > 90:
+                add("oversized_ui_text", 3, label)
+            letters = [c for c in txt if c.isalpha()]
+            if len(letters) >= 12 and all(c.isupper() for c in letters):
+                add("all_caps_shouting", 3, label)
+            fg = _slop_color(props.get("TextColor3"))
+            bg = _slop_color(props.get("BackgroundColor3"))
+            try:
+                bg_transp = float(_slop_unwrap(props.get("BackgroundTransparency")) or 0)
+            except (TypeError, ValueError):
+                bg_transp = 0.0
+            if fg and bg and bg_transp < 0.9:
+                ratio = _contrast_ratio(fg, bg)
+                if ratio < 3.0:
+                    add("unreadable_contrast", 1, label)
+                elif ratio < 4.5:
+                    add("low_contrast_text", 2, label)
+            if not _slop_unwrap(props.get("TextScaled")):
+                try:
+                    text_size = float(_slop_unwrap(props.get("TextSize")))
+                except (TypeError, ValueError):
+                    text_size = None
+                if text_size is not None and text_size < 12:
+                    add("tiny_text", 3, label)
+        if cls in ("TextButton", "ImageButton"):
+            stats["buttons"] += 1
+            has_icon = any(
+                isinstance(c, dict) and _ui_node_parts(c)[0] in ("ImageLabel", "ImageButton")
+                for c in children
+            )
+            if has_icon:
+                stats["buttonsWithIcon"] += 1
+            offsets = _slop_udim2_offsets(props.get("Size"))
+            if offsets:
+                sx, ox, sy, oy = offsets
+                if sx == 0 and sy == 0 and ox > 0 and oy > 0 and (ox < 28 or oy < 28):
+                    add("tiny_tap_target", 3, label)
+        for prop_key in ("BackgroundColor3", "TextColor3"):
+            rgb = _slop_color(props.get(prop_key))
+            if rgb and max(rgb) >= 0.999 and min(rgb) <= 0.001:
+                add("rainbow_neon_color", 2, label)
+        has_layout = cls in ("UIListLayout", "UIGridLayout", "UIPageLayout")
+        for child in children:
+            if walk(child, states):
+                has_layout = True
+        if len(children) >= 6 and not has_layout:
+            add("absolute_position_sprawl", 3, label)
+        return has_layout
+
+    if isinstance(root, dict):
+        walk(root, [])
+    for state in gui_states:
+        if state["count"] > 12:
+            add("hud_dense", 3, state["label"])
+    if stats["gradients"] >= 2:
+        entry = hits.setdefault("gradient_wash", {"tier": 2, "count": 0, "paths": []})
+        entry["count"] = stats["gradients"]
+    if stats["buttons"] >= 3 and stats["buttonsWithIcon"] == 0:
+        add("icon_free_buttons", 3, f"{stats['buttons']} buttons, none with an icon")
+
+    findings = []
+    tier_hits = {1: 0, 2: 0, 3: 0}
+    for category in sorted(hits, key=lambda c: (hits[c]["tier"], c)):
+        entry = hits[category]
+        tier_hits[entry["tier"]] += entry["count"]
+        findings.append({
+            "category": category,
+            "tier": entry["tier"],
+            "count": entry["count"],
+            "paths": entry["paths"][:10],
+            "suggestion": _UI_SUGGESTIONS.get(category, ""),
+        })
+    points = tier_hits[1] * 3 + tier_hits[2] * 2 + tier_hits[3]
+    verdict = "clustered" if (tier_hits[1] or points >= 6) else ("minor" if points else "clean")
+    return {
+        "findings": findings,
+        "tierHits": {"tier1": tier_hits[1], "tier2": tier_hits[2], "tier3": tier_hits[3]},
+        "weightedPoints": points,
+        "verdict": verdict,
+        "stats": stats,
+    }
+
+
+_CODE_PLACEHOLDER_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"lorem ipsum",
+    r"todo\b[^\n]{0,40}\bimplement",
+    r"\bimplement me\b",
+    r"your code here",
+    r"not implemented",
+    r"to be implemented",
+    r"fill (?:this|me) in",
+))
+_CODE_YIELD_RE = re.compile(
+    r"task\.(?:wait|defer|delay)\s*\(|\bwait\s*\(|Heartbeat|Stepped|RenderStepped|coroutine\.yield")
+_CODE_STRING_RE = re.compile(r'"(?:[^"\\\n]|\\.)*"|' + r"'(?:[^'\\\n]|\\.)*'")
+
+
+def analyze_code_slop(code: str, filename: str = "snippet.lua", run_sanity: bool = True) -> dict:
+    """Tiered code-slop findings for one Luau snippet, plus a sanity block.
+
+    Pattern checks are pure Python and always run. The sanity block comes
+    from `check_luau_source` (compiler syntax, undefined globals) and says
+    so plainly when no Luau toolchain is available on this machine.
+    """
+    source = str(code or "")
+    lines = source.splitlines()
+    hits = {}
+
+    def add(category, tier, line_no, phrase=""):
+        entry = hits.setdefault(category, {"tier": tier, "count": 0, "lines": [], "phrases": []})
+        entry["count"] += 1
+        if line_no and len(entry["lines"]) < 10:
+            entry["lines"].append(line_no)
+        if phrase and phrase not in entry["phrases"] and len(entry["phrases"]) < 3:
+            entry["phrases"].append(phrase)
+
+    def line_no_of(pos):
+        return source.count("\n", 0, pos) + 1
+
+    for rx in _CODE_PLACEHOLDER_RES:
+        for m in rx.finditer(source):
+            add("placeholder_code", 1, line_no_of(m.start()), m.group(0).strip()[:40])
+
+    comment_lines = 0
+    nonblank = 0
+    print_count = 0
+    code_only_lines = []
+    literal_counts = {}
+    literal_first_line = {}
+    in_block = False
+    block_start = 0
+    block_code_lines = 0
+    comment_run = 0
+    run_code_like = 0
+    max_indent = 0
+
+    for idx, raw_line in enumerate(lines, 1):
+        stripped = raw_line.strip()
+        if stripped:
+            nonblank += 1
+        if _EMOJI_RE.search(raw_line):
+            add("emoji_in_code", 2, idx)
+        expanded = raw_line.expandtabs(4)
+        max_indent = max(max_indent, (len(expanded) - len(expanded.lstrip(" "))) // 4)
+        if in_block:
+            comment_lines += 1
+            if re.search(r"\b(local|function|end|return|Instance\.new|if|for|while)\b", raw_line):
+                block_code_lines += 1
+            if "]]" in raw_line:
+                in_block = False
+                if idx - block_start + 1 >= 8 and block_code_lines >= 3:
+                    add("commented_out_code", 3, block_start)
+                block_code_lines = 0
+            continue
+        if stripped.startswith("--[["):
+            in_block = True
+            block_start = idx
+            block_code_lines = 0
+            comment_lines += 1
+            if "]]" in stripped[4:]:
+                in_block = False
+            continue
+        if stripped.startswith("--"):
+            comment_lines += 1
+            comment_run += 1
+            if re.search(r"\b(local|function|end|return|Instance\.new|if|for|while)\b", raw_line):
+                run_code_like += 1
+            if comment_run >= 5 and run_code_like >= 5 and comment_run == run_code_like:
+                add("commented_out_code", 3, idx - comment_run + 1)
+                comment_run = 0
+                run_code_like = 0
+            continue
+        comment_run = 0
+        run_code_like = 0
+        code_only = _CODE_STRING_RE.sub('""', raw_line)
+        code_only = code_only.split("--", 1)[0]
+        code_only_lines.append((idx, code_only.strip()))
+        print_count += len(re.findall(r"\bprint\s*\(", code_only))
+        if re.search(r"\bif\s+(?:false|true)\s+then\b", code_only):
+            add("dead_branch", 2, idx)
+        if re.search(r"function\b[^\n(]*\([^)]*\)\s*end\s*$", code_only):
+            add("empty_function_stub", 1, idx)
+        for lit_match in _CODE_STRING_RE.finditer(raw_line):
+            literal = lit_match.group(0)[1:-1]
+            if len(literal) >= 4:
+                literal_counts[literal] = literal_counts.get(literal, 0) + 1
+                literal_first_line.setdefault(literal, idx)
+        if len(raw_line) > 140:
+            add("overlong_line", 3, idx)
+
+    for _pos, (_ln, _text_line) in enumerate(code_only_lines):
+        if re.search(r"\bfunction\b", _text_line) and "(" in _text_line and not re.search(r"\bend\b", _text_line):
+            _next = code_only_lines[_pos + 1][1] if _pos + 1 < len(code_only_lines) else ""
+            if re.match(r"end\b", _next):
+                add("empty_function_stub", 1, _ln)
+
+    while_idx = [i for i, line in enumerate(lines) if re.search(r"\bwhile\s+true\s+do\b", line)]
+    for wi in while_idx:
+        window = "\n".join(lines[wi + 1: wi + 13])
+        if not _CODE_YIELD_RE.search(window):
+            add("busy_loop_no_yield", 1, wi + 1)
+
+    if print_count >= 4:
+        entry = hits.setdefault("leftover_debug_prints", {"tier": 2, "count": 0, "lines": [], "phrases": []})
+        entry["count"] = print_count
+    if nonblank >= 20 and comment_lines / max(1, nonblank) > 0.35:
+        add("comment_wall", 3, 0)
+    if max_indent > 5:
+        add("deep_nesting", 3, 0, f"max indent depth {max_indent}")
+    repeated = [(lit, n) for lit, n in literal_counts.items() if n >= 4]
+    if repeated:
+        repeated.sort(key=lambda kv: -kv[1])
+        for lit, n in repeated:
+            entry = hits.setdefault("repeated_magic_string", {"tier": 3, "count": 0, "lines": [], "phrases": []})
+            entry["count"] += n
+            if len(entry["lines"]) < 10:
+                entry["lines"].append(literal_first_line.get(lit, 0))
+            if len(entry["phrases"]) < 3:
+                entry["phrases"].append(f"{lit!r} x{n}")
+
+    findings = []
+    tier_hits = {1: 0, 2: 0, 3: 0}
+    for category in sorted(hits, key=lambda c: (hits[c]["tier"], c)):
+        entry = hits[category]
+        tier_hits[entry["tier"]] += entry["count"]
+        findings.append({
+            "category": category,
+            "tier": entry["tier"],
+            "count": entry["count"],
+            "lines": sorted(set(entry["lines"]))[:10],
+            "phrase": ", ".join(entry["phrases"]),
+            "suggestion": _CODE_SUGGESTIONS.get(category, ""),
+        })
+    points = tier_hits[1] * 3 + tier_hits[2] * 2 + tier_hits[3]
+    verdict = "clustered" if (tier_hits[1] or points >= 6) else ("minor" if points else "clean")
+
+    if run_sanity:
+        try:
+            chk = check_luau_source(source, filename)
+            sanity = {
+                "backend": chk.get("backend"),
+                "toolchainAvailable": chk.get("toolchainAvailable"),
+                "syntaxOk": chk.get("syntaxOk"),
+                "undefinedGlobals": [g.get("symbol") for g in (chk.get("undefinedGlobals") or [])][:20],
+                "compileErrors": (chk.get("compileErrors") or [])[:5],
+            }
+        except Exception:  # noqa: BLE001 - sanity is best-effort; pattern checks already ran
+            sanity = {"backend": "unavailable", "toolchainAvailable": False, "syntaxOk": None,
+                      "undefinedGlobals": [], "compileErrors": []}
+    else:
+        sanity = {"backend": "skipped-bulk-scan", "toolchainAvailable": False, "syntaxOk": None,
+                  "undefinedGlobals": [], "compileErrors": []}
+
+    return {
+        "findings": findings,
+        "tierHits": {"tier1": tier_hits[1], "tier2": tier_hits[2], "tier3": tier_hits[3]},
+        "weightedPoints": points,
+        "verdict": verdict,
+        "lineCount": len(lines),
+        "sanity": sanity,
+    }
+
+
 def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
     """Audit UI copy, inline strings, and 3D scene nodes for AI-slop artifacts and blocky primitive overuse."""
     max_len = max(20, min(500, int(args.get("maxTextLength") or 90)))
     auto_fix = bool(args.get("autoFix", False))
     findings = []
     sanitized_texts = []
+    prose_analyses = []
 
     for idx, raw_txt in enumerate(args.get("texts") or []):
         res = sanitize_slop_text(raw_txt, max_chars=max_len)
+        res["prose"] = analyze_prose_slop(res["original"])
+        prose_analyses.append(res["prose"])
         sanitized_texts.append(res)
-        if res["issues"]:
-            findings.append({
+        if res["issues"] or res["prose"]["tierHits"]["tier1"]:
+            finding = {
                 "path": f"texts[{idx}]",
-                "issues": res["issues"],
+                "issues": res["issues"] or ["prose_slop_tier1"],
                 "original": res["original"],
                 "suggested": res["cleaned"],
+            }
+            if res["prose"]["weightedPoints"]:
+                finding["proseTierHits"] = res["prose"]["tierHits"]
+            findings.append(finding)
+
+    code_analyses = []
+    ui_analyses = []
+    studio_scripts_scanned = 0
+
+    for idx, raw_code in enumerate(args.get("codeTexts") or []):
+        analysis = analyze_code_slop(str(raw_code), filename=f"codeTexts[{idx}].lua")
+        analysis["path"] = f"codeTexts[{idx}]"
+        code_analyses.append(analysis)
+        for _f in analysis["findings"]:
+            findings.append({
+                "path": f"codeTexts[{idx}]",
+                "className": "LuauSource",
+                "issues": [_f["category"]],
+                "tier": _f["tier"],
+                "count": _f["count"],
+                "lines": _f["lines"],
+                "suggested": _f["suggestion"],
+            })
+
+    for idx, spec in enumerate(args.get("uiSpecs") or []):
+        analysis = analyze_ui_structure(spec)
+        analysis["path"] = f"uiSpecs[{idx}]"
+        ui_analyses.append(analysis)
+        for _f in analysis["findings"]:
+            findings.append({
+                "path": f"uiSpecs[{idx}]",
+                "className": "UiSpec",
+                "issues": [_f["category"]],
+                "tier": _f["tier"],
+                "count": _f["count"],
+                "paths": _f["paths"],
+                "suggested": _f["suggestion"],
             })
 
     studio_scanned = False
@@ -12776,13 +14420,27 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
                     txt = txt.get("v") or txt.get("value") or ""
                 if isinstance(txt, str) and txt.strip():
                     s_res = sanitize_slop_text(txt, max_chars=max_len)
+                    prose = analyze_prose_slop(txt)
+                    tier_hits = prose["tierHits"]
                     if s_res["issues"]:
-                        findings.append({
+                        finding = {
                             "path": node.get("path") or node.get("name"),
                             "className": cls,
                             "issues": s_res["issues"],
                             "original": s_res["original"],
                             "suggested": s_res["cleaned"],
+                        }
+                        if prose["weightedPoints"]:
+                            finding["proseTierHits"] = tier_hits
+                        findings.append(finding)
+                    elif tier_hits["tier1"]:
+                        findings.append({
+                            "path": node.get("path") or node.get("name"),
+                            "className": cls,
+                            "issues": ["prose_slop_tier1"],
+                            "original": s_res["original"],
+                            "suggested": s_res["cleaned"],
+                            "proseTierHits": tier_hits,
                         })
                         if auto_fix and node.get("path"):
                             try:
@@ -12840,6 +14498,88 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
         if ws_tree:
             _walk_ws(ws_tree)
 
+        if ui_tree:
+            _studio_ui = analyze_ui_structure(ui_tree)
+            _studio_ui["path"] = "StarterGui"
+            ui_analyses.append(_studio_ui)
+            for _f in _studio_ui["findings"]:
+                findings.append({
+                    "path": "StarterGui",
+                    "className": "GuiTree",
+                    "issues": [_f["category"]],
+                    "tier": _f["tier"],
+                    "count": _f["count"],
+                    "paths": _f["paths"],
+                    "suggested": _f["suggestion"],
+                })
+
+        if args.get("scanScripts", True):
+            def _walk_scripts(node):
+                nonlocal studio_scripts_scanned
+                if not isinstance(node, dict) or studio_scripts_scanned >= 40:
+                    return
+                cls = node.get("className") or ""
+                if cls in ("Script", "LocalScript", "ModuleScript"):
+                    sprops = {**(node.get("properties") or {}), **(node.get("structuredProperties") or {})}
+                    src = _slop_unwrap(sprops.get("Source"))
+                    if isinstance(src, str) and src.strip():
+                        label = node.get("path") or node.get("name") or cls
+                        analysis = analyze_code_slop(src[:60000], filename=f"{label}.lua", run_sanity=False)
+                        analysis["path"] = label
+                        code_analyses.append(analysis)
+                        studio_scripts_scanned += 1
+                        for _f in analysis["findings"]:
+                            findings.append({
+                                "path": label,
+                                "className": cls,
+                                "issues": [_f["category"]],
+                                "tier": _f["tier"],
+                                "count": _f["count"],
+                                "lines": _f["lines"],
+                                "suggested": _f["suggestion"],
+                            })
+                for ch in node.get("children") or []:
+                    _walk_scripts(ch)
+
+            for _svc in ("ServerScriptService", "StarterPlayer"):
+                try:
+                    _svc_tree = _unwrap_job(client.submit_job(
+                        "get_tree", {"path": _svc, "depth": 5}, wait=20.0, dm="edit", peer_id=peer_id
+                    )).get("tree")
+                except Exception:  # noqa: BLE001 - a missing service tree must not fail the audit
+                    _svc_tree = None
+                if _svc_tree:
+                    _walk_scripts(_svc_tree)
+
+    _ptier = {1: 0, 2: 0, 3: 0}
+    _pwords = 0
+    for _analysis in prose_analyses:
+        for _tier in (1, 2, 3):
+            _ptier[_tier] += _analysis["tierHits"][f"tier{_tier}"]
+        _pwords += _analysis["wordCount"]
+    _ppoints = _ptier[1] * 3 + _ptier[2] * 2 + _ptier[3]
+    prose_summary = {
+        "textsAnalyzed": len(prose_analyses),
+        "tierHits": {"tier1": _ptier[1], "tier2": _ptier[2], "tier3": _ptier[3]},
+        "weightedPoints": _ppoints,
+        "pointsPer1000Words": round(_ppoints * 1000 / _pwords, 2) if _pwords else 0.0,
+        "verdict": "clustered" if (_ptier[1] or _ppoints >= 6) else ("minor" if _ppoints else "clean"),
+    }
+    def _tier_summary(analyses, count_key):
+        _t = {1: 0, 2: 0, 3: 0}
+        for _a in analyses:
+            for _i in (1, 2, 3):
+                _t[_i] += _a["tierHits"][f"tier{_i}"]
+        _pts = _t[1] * 3 + _t[2] * 2 + _t[3]
+        return {
+            count_key: len(analyses),
+            "tierHits": {"tier1": _t[1], "tier2": _t[2], "tier3": _t[3]},
+            "weightedPoints": _pts,
+            "verdict": "clustered" if (_t[1] or _pts >= 6) else ("minor" if _pts else "clean"),
+        }
+
+    code_summary = _tier_summary(code_analyses, "snippetsAnalyzed")
+    ui_summary = _tier_summary(ui_analyses, "treesAnalyzed")
     total_3d = mesh_count + primitive_count
     mesh_ratio = round(mesh_count / total_3d, 3) if total_3d > 0 else 1.0
     clarity_score = max(0, 100 - len(findings) * 12)
@@ -12847,6 +14587,12 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
     return {
         "ok": True,
         "visualClarityScore": clarity_score,
+        "proseSummary": prose_summary,
+        "codeAnalyses": code_analyses,
+        "codeSummary": code_summary,
+        "uiAnalyses": ui_analyses,
+        "uiSummary": ui_summary,
+        "studioScriptsScanned": studio_scripts_scanned,
         "findingsCount": len(findings),
         "findings": findings,
         "sanitizedTexts": sanitized_texts,
@@ -14031,6 +15777,55 @@ def take_subscription_stream(rpc_out) -> dict:
     return None
 
 
+
+# --compact rendering (pattern from Chrrxs/robloxstudio-mcp): when enabled, the
+# *text* block of a tool result is shortened (long strings capped, long lists
+# capped, JSON emitted without indentation) so tree/source-heavy results cost
+# fewer tokens. `structuredContent` always carries the complete result, and
+# image/resource_link blocks are never touched.
+COMPACT_TEXT_LIMIT = 8000
+_COMPACT_LIST_LIMIT = 100
+
+
+def _compact_value(value, str_limit):
+    if isinstance(value, str):
+        if len(value) > str_limit:
+            return value[:str_limit] + f"…[+{len(value) - str_limit} chars omitted by --compact]"
+        return value
+    if isinstance(value, list):
+        out = [_compact_value(item, str_limit) for item in value[:_COMPACT_LIST_LIMIT]]
+        if len(value) > _COMPACT_LIST_LIMIT:
+            out.append(f"[--compact: {len(value) - _COMPACT_LIST_LIMIT} more items omitted]")
+        return out
+    if isinstance(value, dict):
+        return {key: _compact_value(item, str_limit) for key, item in value.items()}
+    return value
+
+
+def compact_tool_text(text):
+    """Shorten one tool-result text block for --compact mode (see above)."""
+    if not isinstance(text, str) or len(text) <= COMPACT_TEXT_LIMIT:
+        return text
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return (text[:COMPACT_TEXT_LIMIT]
+                + f"\n[compact: truncated {len(text) - COMPACT_TEXT_LIMIT} chars; "
+                  "restart without --compact for full output]")
+    for str_limit in (400, 120):
+        compacted = _compact_value(data, str_limit)
+        if isinstance(compacted, dict):
+            compacted = dict(compacted)
+            compacted["_compact"] = {
+                "originalChars": len(text),
+                "note": "Text rendering compacted by --compact; structuredContent is complete.",
+            }
+        out = json.dumps(compacted, separators=(",", ":"))
+        if len(out) <= COMPACT_TEXT_LIMIT:
+            return out
+    return out[:COMPACT_TEXT_LIMIT] + "…[compact: truncated]"
+
+
 class MCPDispatcher:
     """Era-aware JSON-RPC 2.0 handler for stdio & Streamable HTTP.
 
@@ -14048,7 +15843,8 @@ class MCPDispatcher:
     """
 
     def __init__(self, client: BridgeClient, gate=None, auto_task_ms: float = None,
-                 legacy_wait_seconds: float = None, notifier=None):
+                 legacy_wait_seconds: float = None, compact=None, notifier=None,
+                 defer_tools=None, toolsets=None):
         self.client = client
         # Task-augmented tool calls (the 2026-07-28 tasks extension, and the
         # 2025-11-25 in-core experiment) map onto a background execution of the
@@ -14069,6 +15865,18 @@ class MCPDispatcher:
             except (TypeError, ValueError):
                 legacy_wait_seconds = 45.0
         self.legacy_wait_seconds = max(0.0, min(float(legacy_wait_seconds or 0), 300.0))
+        if compact is None:
+            compact = os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+        self.compact = bool(compact)
+        # --defer-tools (Chrrxs pattern): advertise only the core tool set
+        # until `search_tools` reveals specialized tools for this process.
+        if defer_tools is None:
+            defer_tools = os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on")
+        self.defer_tools = bool(defer_tools)
+        self.toolset_presets, self.toolsets = _normalize_toolsets(
+            toolsets if toolsets is not None else os.environ.get("BRIDGE_TOOLSETS", ""))
+        self._deferred_revealed = set()
+        self._defer_lock = threading.Lock()
         self.notifier = notifier
         self.subscriptions = {}
         self._sub_lock = threading.Lock()
@@ -14076,18 +15884,64 @@ class MCPDispatcher:
 
     # -- visibility ----------------------------------------------------------
 
+    def tool_list_estimate(self) -> dict:
+        """Size of the currently advertised catalog (token-budget readout)."""
+        tools = self.visible_tools()
+        chars = len(json.dumps(tools))
+        return {
+            "tools": len(tools),
+            "totalTools": len(TOOL_SPECS),
+            "chars": chars,
+            "approxTokens": chars // 4,
+            "deferTools": bool(self.defer_tools),
+            "toolsets": list(self.toolset_presets),
+        }
+
     def visible_tools(self) -> list:
-        if not self.client.read_only:
-            return TOOL_SPECS
-        # In Inspector mode advertise read-only tools and mixed tools with safe
-        # actions, preserving their original (conservative) annotations.
-        allowed = []
-        for t in TOOL_SPECS:
-            if t["annotations"].get("readOnlyHint") or t["name"] in INSPECTOR_MIXED_TOOLS:
-                copy_t = dict(t)
-                copy_t["annotations"] = dict(t["annotations"])
-                allowed.append(copy_t)
-        return allowed
+        if self.client.read_only:
+            # In Inspector mode advertise read-only tools and mixed tools with safe
+            # actions, preserving their original (conservative) annotations.
+            tools = []
+            for t in TOOL_SPECS:
+                if t["annotations"].get("readOnlyHint") or t["name"] in INSPECTOR_MIXED_TOOLS:
+                    copy_t = dict(t)
+                    copy_t["annotations"] = dict(t["annotations"])
+                    tools.append(copy_t)
+        else:
+            tools = list(TOOL_SPECS)
+        if self.toolsets:
+            tools = [t for t in tools if t["name"] in self.toolsets]
+        if self.defer_tools:
+            with self._defer_lock:
+                revealed = set(self._deferred_revealed)
+            keep = DEFERRED_CORE_TOOLS | revealed
+            tools = [t for t in tools if t["name"] in keep]
+        return tools
+
+    def _reveal_deferred_tools(self, tname, data):
+        """After a `search_tools` call, list the tools it found.
+
+        Newly revealed names join this dispatcher's advertised set and a
+        `notifications/tools/list_changed` goes out (direct sink plus any
+        subscription that opted in), so a client re-reads `tools/list` and
+        gains the full schemas. Reveal is per-process and never persisted.
+        """
+        if not getattr(self, "defer_tools", False) or tname != "search_tools" or not isinstance(data, dict):
+            return
+        names = [row["name"] for row in data.get("results") or []
+                 if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"] in TOOL_MAP]
+        with self._defer_lock:
+            fresh = [n for n in names
+                     if n not in DEFERRED_CORE_TOOLS and n not in self._deferred_revealed
+                     and (not self.toolsets or n in self.toolsets)]
+            self._deferred_revealed.update(names)
+        data["deferredReveal"] = {"revealed": fresh, "visibleToolCount": len(self.visible_tools())}
+        if fresh:
+            self._notify_subscribers("notifications/tools/list_changed", {})
+            if self.notifier:
+                with contextlib.suppress(Exception):  # a dead stream must not fail the call
+                    self.notifier({"jsonrpc": "2.0", "method": "notifications/tools/list_changed",
+                                   "params": {}})
 
     # -- entry points --------------------------------------------------------
 
@@ -14291,7 +16145,9 @@ class MCPDispatcher:
     def capabilities(self, modern: bool = False) -> dict:
         if not modern:
             return {
-                "tools": {"listChanged": False},
+                # The advertised set really does change when deferred tools
+                # get revealed by search_tools, so say so in both eras.
+                "tools": {"listChanged": bool(getattr(self, "defer_tools", False))},
                 "resources": {"subscribe": False, "listChanged": False},
                 "prompts": {"listChanged": False},
                 "completions": {},
@@ -14309,7 +16165,10 @@ class MCPDispatcher:
             "prompts": {"listChanged": False},
             "completions": {},
             "subscriptions": {"types": list(SUBSCRIPTION_TYPES)},
-            "extensions": {TASKS_EXTENSION_KEY: {"requests": {"tools": {"call": {}}}, "cancel": {}}},
+            "extensions": {
+                TASKS_EXTENSION_KEY: {"requests": {"tools": {"call": {}}}, "cancel": {}},
+                UI_EXTENSION_KEY: {"mimeTypes": [UI_MIME_TYPE]},
+            },
             # Kept for clients that still read the 2025-11-25 capability name.
             "tasks": {
                 "cancel": {},
@@ -14347,6 +16206,19 @@ class MCPDispatcher:
                 "`resultType: \"input_required\"` and a signed `requestState`; re-issue the same call "
                 "with `inputResponses` (or have the operator approve it) to run it."
             )
+        if getattr(self, "defer_tools", False):
+            lines.append(
+                "Deferred tool loading is active (--defer-tools): tools/list shows the core "
+                "tools plus any tools `search_tools` has revealed in this session; hidden tools "
+                "stay callable by name. Call `search_tools` to load a specialized tool, then "
+                "re-list to read its schema."
+            )
+        if getattr(self, "toolset_presets", ()):
+            lines.append(
+                f"Toolset preset(s) active (--toolsets={','.join(self.toolset_presets)}): "
+                "tools/list is limited to those presets; CLEAR the flag (or restart without "
+                "it) for the full catalog."
+            )
         return " ".join(lines)
 
     def discover_result(self) -> dict:
@@ -14359,6 +16231,7 @@ class MCPDispatcher:
             "serverInfo": dict(server_info),
             "_meta": {META_SERVER_INFO: dict(server_info)},
             "instructions": self._instructions(),
+            "toolList": self.tool_list_estimate(),
             "ttlMs": 300000,
             "cacheScope": "public",
             "extensions": [
@@ -14366,6 +16239,11 @@ class MCPDispatcher:
                     "name": TASKS_EXTENSION_KEY,
                     "version": "1.0",
                     "methods": ["tasks/get", "tasks/update", "tasks/cancel"],
+                },
+                {
+                    "name": UI_EXTENSION_KEY,
+                    "version": "2026-01-26",
+                    "mimeTypes": [UI_MIME_TYPE],
                 }
             ],
             "subscriptions": {
@@ -15315,6 +17193,9 @@ class MCPDispatcher:
             "pending": [row["requestId"] for row in self.gate.status()["pending"]],
         }
 
+    def _maybe_compact(self, text):
+        return compact_tool_text(text) if self.compact else text
+
     def _invoke_tool(self, tname: str, targs: dict) -> dict:
         """Run one tool call and return the MCP CallToolResult payload.
 
@@ -15336,7 +17217,7 @@ class MCPDispatcher:
         if local is not None:
             return {
                 "isError": False,
-                "content": [{"type": "text", "text": json.dumps(local, indent=2)}],
+                "content": [{"type": "text", "text": self._maybe_compact(json.dumps(local, indent=2))}],
                 "structuredContent": local,
             }
         try:
@@ -15344,6 +17225,7 @@ class MCPDispatcher:
             if isinstance(data, dict):
                 data.setdefault("ok", True)
                 data.setdefault("warnings", [])
+            self._reveal_deferred_tools(tname, data)
             img_b64 = data.pop("_mcp_image_png_b64", None) if isinstance(data, dict) else None
             live_chat_banner = None
             if isinstance(data, dict) and tname not in ("operator_chat", "agent_bus") and self.client is not None:
@@ -15364,7 +17246,7 @@ class MCPDispatcher:
                                 "Acknowledge and answer with `operator_chat(action='reply', message='...')`."
                             ),
                         }
-                        lines = ["🔴 LIVE OPERATOR DIRECT CHAT MESSAGE(S) — DO NOT IGNORE:"]
+                        lines = ["LIVE OPERATOR DIRECT CHAT MESSAGE(S): DO NOT IGNORE:"]
                         for m in unread_ops:
                             lines.append(f"  • [{m.get('priority', 'high').upper()}] {m.get('sender', 'Operator')}: {m.get('text', '')}")
                         lines.append("Reply directly using `operator_chat(action='reply', message='...')`.")
@@ -15386,7 +17268,7 @@ class MCPDispatcher:
                                 "`agent_bus {action:'channel_post', channelId:'…', text:'…'}`."
                             ),
                         }
-                        feed_lines = ["💬 AGENT CHAT (recent channel messages):"]
+                        feed_lines = ["AGENT CHAT (recent channel messages):"]
                         for m in feed:
                             feed_lines.append(
                                 f"  • [{m.get('channelName') or m.get('channelId') or '?'}] "
@@ -15399,7 +17281,7 @@ class MCPDispatcher:
                         live_chat_banner = (live_chat_banner + "\n" + banner) if live_chat_banner else banner
                 except Exception:
                     pass
-            content_items = [{"type": "text", "text": json.dumps(data, indent=2)}]
+            content_items = [{"type": "text", "text": self._maybe_compact(json.dumps(data, indent=2))}]
             if live_chat_banner:
                 content_items.insert(0, {"type": "text", "text": live_chat_banner})
             if img_b64:
@@ -15425,7 +17307,7 @@ class MCPDispatcher:
             data = {"ok": False, "reason": "tool_error", "error": str(tool_exc), "warnings": []}
             return {
                 "isError": True,
-                "content": [{"type": "text", "text": json.dumps(data, indent=2)}],
+                "content": [{"type": "text", "text": self._maybe_compact(json.dumps(data, indent=2))}],
                 "structuredContent": data,
             }
 
@@ -15518,6 +17400,8 @@ class MCPDispatcher:
                     return self._ok(msg_id, gated)
 
                 estimated_ms = LONG_RUNNING_TOOL_ESTIMATES_MS.get(tname, 0)
+                if tname == "record_playtest_frames":
+                    estimated_ms = int(targs.get("frames") or 8) * (int(targs.get("intervalMs") or 500) + 4000)
                 if (estimated_ms > SAFE_HTTP_CALL_WINDOW_MS and ctx.get("modern")
                         and not params.get("requestState")):
                     # Some edge proxies terminate ordinary POST responses around

@@ -8,7 +8,7 @@ BRIDGE := roblox-bridge
 
 .DEFAULT_GOAL := help
 
-.PHONY: help test test-fast test-unit launcher-test sandbox-test sandbox web-test external-tools-test prompt-test chat-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness browser-guard-test secrets release-zip v7-plan chat-harness ci
+.PHONY: help test test-fast test-unit launcher-test sandbox-test sandbox web-test external-tools-test prompt-test chat-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness browser-guard-test secrets release-zip v7-plan chat-harness deslop compact-test research-test ci
 
 help:	## print these targets
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -25,6 +25,8 @@ test:	## full regression suite plus sandbox/relay, web, curated browser/YouTube,
 	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
 	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
 	cd $(BRIDGE) && $(PYTHON) -B test_state_backup.py
+	cd $(BRIDGE) && $(PYTHON) -B test_compact_mode.py
+	cd $(BRIDGE) && $(PYTHON) -B test_research_upgrades.py
 
 test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --fast
@@ -38,6 +40,8 @@ test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_imagemesh.py
 	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
 	cd $(BRIDGE) && $(PYTHON) -B test_state_backup.py
+	cd $(BRIDGE) && $(PYTHON) -B test_compact_mode.py
+	cd $(BRIDGE) && $(PYTHON) -B test_research_upgrades.py
 
 test-unit:	## offline classes only: no port is bound, 63 tests in ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --unit
@@ -69,6 +73,16 @@ image-test:	## image -> silhouette -> mesh -> skinned rig -> Luau, ~28 s
 workflow-test:	## workflow canvas: board model, push/pull/review, brief, HTTP, MCP, ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
 	cd $(BRIDGE) && $(PYTHON) -B test_state_backup.py
+	cd $(BRIDGE) && $(PYTHON) -B test_compact_mode.py
+
+compact-test: ## --compact tool-result rendering (text only; structuredContent stays complete)
+	cd $(BRIDGE) && $(PYTHON) -B test_compact_mode.py
+
+research-test: ## --defer-tools, property suggestions, tunnel doctor
+	cd $(BRIDGE) && $(PYTHON) -B test_research_upgrades.py
+
+deslop: ## UI de-slop gate: no gradient/glow CSS or em-dash/filler copy in shipped UI
+	$(PYTHON) -B tools/check_ui_slop.py
 
 sandbox:	## run a virtual Studio sandbox in the foreground (no Roblox install)
 	cd $(BRIDGE) && $(PYTHON) -B sandbox_up.py
@@ -111,4 +125,4 @@ release-zip:	## build and SHA-256-verify the curated source distribution archive
 v7-plan:	## offline V7 release-gate preview (B1–B6 requirements + local B7 Luau 0.748 check)
 	$(PYTHON) -B jobs/live_acceptance.py --v7-plan
 
-ci: luau lint verify kit docs-check harness browser-guard-test chat-harness secrets test	## every gate, in CI order
+ci: luau lint verify kit docs-check harness browser-guard-test chat-harness secrets deslop test	## every gate, in CI order
