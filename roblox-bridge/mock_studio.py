@@ -318,7 +318,7 @@ class MockWorld:
         mutating = kind in {
             "build", "write_script", "batch_write", "multi_edit", "set_properties",
             "mass_set_properties", "clone_instance", "reparent_instance", "delete",
-            "terrain", "insert_asset", "import_image",
+            "terrain", "insert_asset", "import_image", "save_place",
         } or (kind == "find_replace_scripts" and not p.get("dryRun")) \
           or (kind == "attributes" and p.get("action") in ("set", "delete")) \
           or (kind == "tags" and p.get("action") in ("add", "remove")) \
@@ -326,6 +326,10 @@ class MockWorld:
 
         if mutating:
             self.record_undo()
+
+        if kind == "save_place":
+            return {"ok": True, "saved": True, "via": "mock", "dm": effective_dm,
+                    "probed": ["mock"], "warnings": []}
 
         if kind == "ping":
             return {

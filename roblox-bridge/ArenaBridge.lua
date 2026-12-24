@@ -2520,6 +2520,50 @@ handlers["history"] = function(p)
 	}
 end
 
+handlers["save_place"] = function(p)
+	-- Probe-first save (built-in MCP parity): only call a save API when this
+	-- Studio build actually exposes one to plugins; never guess silently.
+	local probed: { string } = {}
+	local function attempt(label: string, fn: () -> any): (boolean, any)
+		local okCall, result = pcall(fn)
+		table.insert(probed, label .. (okCall and ":ok" or ":error"))
+		return okCall, result
+	end
+	if DM_MODE ~= "edit" then
+		return {
+			ok = false,
+			reason = "edit_only",
+			dm = DM_MODE,
+			probed = probed,
+			detail = "save_place needs the Edit DataModel; run it against the edit peer.",
+		}
+	end
+	if type((game :: any).SavePlace) == "function" then
+		local okCall = attempt("DataModel.SavePlace", function()
+			return (game :: any):SavePlace()
+		end)
+		if okCall then
+			return { ok = true, saved = true, via = "DataModel.SavePlace", probed = probed }
+			end
+	end
+	if type((plugin :: any).SavePlace) == "function" then
+		local okCall = attempt("Plugin.SavePlace", function()
+			return (plugin :: any):SavePlace()
+		end)
+		if okCall then
+			return { ok = true, saved = true, via = "Plugin.SavePlace", probed = probed }
+			end
+	end
+	return {
+		ok = false,
+		reason = "save_place_unsupported",
+		dm = DM_MODE,
+		probed = probed,
+		detail = "This Studio build exposes no save call to plugins. Use Ctrl+S in Studio, "
+			.. "or the built-in MCP server save_place for this place.",
+	}
+end
+
 handlers["terrain"] = function(p)
 	local terrain = workspace.Terrain
 	local action = p.action or "materials"
@@ -4381,19 +4425,19 @@ local function pollOnce()
 
 	if not ok then
 		task.wait(3)
-		return
+		return false
 	end
 	if not response.Success then
 		log("poll HTTP %d", response.StatusCode)
 		task.wait(3)
-		return
+		return false
 	end
 
 	local decodedOk, decoded = pcall(function()
 		return HttpService:JSONDecode(response.Body)
 	end)
 	if not decodedOk or not decoded.job then
-		return
+		return false
 	end
 
 	local job = decoded.job
@@ -4415,13 +4459,25 @@ local function pollOnce()
 		pcall(refreshDashboardUI)
 	end
 	postResult(job, success, result, err)
+	return true
 end
+
+local idlePolls = 0
 
 local function loop()
 	while running do
-		pollOnce()
+		local ranJob = pollOnce()
 		if running then
-			task.wait(POLL_INTERVAL)
+			if ranJob then
+				idlePolls = 0
+				task.wait(POLL_INTERVAL)
+			else
+				-- Idle backoff with jitter: an idle Studio should not spin
+				-- requests at a fixed rate forever.
+				idlePolls += 1
+				local backoff = math.min(5, POLL_INTERVAL * (2 ^ math.min(idlePolls, 4)))
+				task.wait(backoff + math.random() * 0.25)
+			end
 		end
 	end
 end
@@ -4735,7 +4791,7 @@ if DM_MODE == "edit" then
 		addLabel(titleBlock, "Title", "Arena Bridge", UDim2.new(1, 0, 0, 22),
 			UDim2.fromOffset(0, 4), Enum.Font.GothamBold, 14, Color3.fromRGB(232, 234, 237))
 		addLabel(titleBlock, "Subtitle", "Roblox Studio plugin · v" .. PLUGIN_VERSION,
-			UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 27), Enum.Font.GothamMedium, 9,
+			UDim2.new(1, 0, 0, 18), UDim2.fromOffset(0, 27), Enum.Font.GothamMedium, 10,
 			Color3.fromRGB(154, 161, 171))
 
 		local statusPill = Instance.new("TextLabel")
@@ -4755,7 +4811,7 @@ if DM_MODE == "edit" then
 
 		local connectionCard = addCard(content, "ConnectionCard", 2, 91)
 		addLabel(connectionCard, "SectionTitle", "CONNECTION", UDim2.new(1, -26, 0, 15),
-			UDim2.fromOffset(13, 9), Enum.Font.GothamBold, 9, Color3.fromRGB(154, 161, 171))
+			UDim2.fromOffset(13, 9), Enum.Font.GothamBold, 10, Color3.fromRGB(154, 161, 171))
 		local connectionState = addLabel(connectionCard, "ConnectionState", "Registering Studio peer…",
 			UDim2.new(1, -26, 0, 18), UDim2.fromOffset(13, 26), Enum.Font.GothamBold, 12,
 			Color3.fromRGB(210, 216, 224))
@@ -4791,7 +4847,7 @@ if DM_MODE == "edit" then
 			stroke.Transparency = 0.24
 			stroke.Parent = card
 			addLabel(card, "MetricTitle", title, UDim2.new(1, -20, 0, 14),
-				UDim2.fromOffset(11, 8), Enum.Font.GothamBold, 8, Color3.fromRGB(154, 161, 171))
+				UDim2.fromOffset(11, 8), Enum.Font.GothamBold, 10, Color3.fromRGB(154, 161, 171))
 			return addLabel(card, "MetricValue", value, UDim2.new(1, -20, 0, 26),
 				UDim2.fromOffset(11, 25), Enum.Font.GothamBold, 20, color)
 		end
@@ -4803,12 +4859,12 @@ if DM_MODE == "edit" then
 
 		local activityCard = addCard(content, "ActivityCard", 4, 64)
 		addLabel(activityCard, "ActivityTitle", "LATEST ACTIVITY", UDim2.new(1, -26, 0, 14),
-			UDim2.fromOffset(13, 8), Enum.Font.GothamBold, 9, Color3.fromRGB(154, 161, 171))
+			UDim2.fromOffset(13, 8), Enum.Font.GothamBold, 10, Color3.fromRGB(154, 161, 171))
 		local activityValue = addLabel(activityCard, "ActivityValue", lastJobType,
 			UDim2.new(1, -26, 0, 18), UDim2.fromOffset(13, 24), Enum.Font.GothamBold, 12,
 			Color3.fromRGB(232, 234, 237))
 		local activityMeta = addLabel(activityCard, "ActivityMeta", "Playtest · IDLE",
-			UDim2.new(1, -26, 0, 14), UDim2.fromOffset(13, 44), Enum.Font.GothamMedium, 9,
+			UDim2.new(1, -26, 0, 14), UDim2.fromOffset(13, 44), Enum.Font.GothamMedium, 10,
 			Color3.fromRGB(154, 161, 171))
 
 		local toggleBtn = Instance.new("TextButton")

@@ -225,7 +225,8 @@ WHERE EVERYTHING IS — capability map, one entry call each
 - Virtual drafts/animation: `virtual_studio` creates, statically checks, previews
   and exports an offline place draft (not Roblox physics/replication); `build_rig_animation`
   generates Motor6D Luau clips, not uploaded Roblox Animation assets.
-- Platform: `open_cloud_action` (DataStores, Messaging, publishing),
+- Platform: `open_cloud_action` (DataStores, Messaging, publishing), `save_place`
+  (probe-first save of the open place via the plugin; built-in MCP parity),
   `export_place_rbxlx`, `import_place_rbxlx`, `export_rbxmx`, `import_rbxmx`,
   `publish_staged_place` (fresh passing preflight for the exact hash, explicit
   confirmation and host API key required; `Published` promotes live).

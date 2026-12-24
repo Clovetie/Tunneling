@@ -221,6 +221,147 @@ class TestTunnelDoctor(unittest.TestCase):
         ops = state.ops_report()
         self.assertIn("doctor", ops["tunnel"])
 
+    def test_quick_tunnel_url_stability_warns_about_rotation(self):
+        state = self._state()
+        state.tunnel.state = "online"
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v7.5.0)"})
+        state.tunnel.public_url = "https://example-quick.trycloudflare.com"
+        checks = {c["id"]: c for c in state.tunnel_report()["doctor"]["checks"]}
+        self.assertIn("urlStability", checks)
+        self.assertEqual(checks["urlStability"]["status"], "warn")
+        self.assertIn("rotates", checks["urlStability"]["detail"])
+
+
+class TestToolsetsAndPresets(unittest.TestCase):
+    """Bundle B: --toolsets filtering + launch presets + cost estimate."""
+
+    def test_toolsets_filter_visible_tools(self):
+        d = MCPDispatcherStub(toolsets="web")
+        names = visible_names(d)
+        self.assertTrue(names)
+        self.assertTrue(set(names) <= set(mcp_core.TOOLSETS["web"]))
+
+    def test_toolsets_union_and_estimate(self):
+        d = MCPDispatcherStub(toolsets="qa,web")
+        est = d.tool_list_estimate()
+        self.assertEqual(est["totalTools"], len(mcp_core.TOOL_SPECS))
+        self.assertEqual(est["tools"], len(visible_names(d)))
+        self.assertGreater(est["approxTokens"], 0)
+        expected = set(mcp_core.TOOLSETS["qa"]) | set(mcp_core.TOOLSETS["web"])
+        self.assertEqual(set(visible_names(d)), expected)
+
+    def test_toolsets_unknown_preset_rejected(self):
+        with self.assertRaises(ValueError):
+            mcp_core._normalize_toolsets("web,bogus")
+
+    def test_every_toolset_reference_exists_in_catalog(self):
+        catalog = {t["name"] for t in mcp_core.TOOL_SPECS}
+        for preset, members in mcp_core.TOOLSETS.items():
+            self.assertEqual(set(members) - catalog, set(), preset)
+
+    def test_toolsets_intersect_with_defer_and_inspector(self):
+        inspector = MCPDispatcherStub(toolsets="ops,core", read_only_via="inspector")
+        names = visible_names(inspector)
+        mutating = {"write_script", "set_properties", "multi_edit"}
+        self.assertTrue(set(names).isdisjoint(mutating), names)
+
+    def test_launch_preset_matrix(self):
+        self.assertEqual(mcp_core.resolve_launch_preset("safe"), (True, "all"))
+        self.assertEqual(mcp_core.resolve_launch_preset("balanced"), (False, "destructive"))
+        self.assertEqual(mcp_core.resolve_launch_preset("full"), (False, "off"))
+        # Explicit flags win over the preset.
+        self.assertEqual(
+            mcp_core.resolve_launch_preset("balanced", read_only=True), (True, "destructive"))
+        self.assertEqual(
+            mcp_core.resolve_launch_preset("full", require_confirm="all"), (False, "all"))
+        with self.assertRaises(ValueError):
+            mcp_core.resolve_launch_preset("yolo")
+
+
+def MCPDispatcherStub(toolsets=None, defer_tools=False, read_only_via=None):
+    client = StubClient()
+    if read_only_via == "inspector":
+        client.read_only = True
+    return mcp_core.MCPDispatcher(client, toolsets=toolsets, defer_tools=defer_tools)
+
+
+class TestSavePlace(unittest.TestCase):
+    """Bundle C: save_place probe-first tool + mock dispatch."""
+
+    def test_save_place_spec_exists_and_is_confirm_gated(self):
+        spec = next(t for t in mcp_core.TOOL_SPECS if t["name"] == "save_place")
+        self.assertFalse(spec["annotations"]["readOnlyHint"])
+        self.assertIn("save_place", mcp_core.CONFIRM_GATED_TOOLS)
+
+    def test_mock_save_place_roundtrip(self):
+        import mock_studio
+        studio = mock_studio.MockWorld()
+        result = studio.execute({"type": "save_place", "payload": {}})
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["saved"])
+
+
+class TestCloudOutcomeUnknown(unittest.TestCase):
+    """Bundle C: timed-out writes report outcome unknown, not a bare error."""
+
+    def test_datastore_timeout_is_outcome_unknown(self):
+        import urllib.error
+        import urllib.request
+
+        def boom(req, timeout=None):
+            raise urllib.error.URLError("timed out")
+
+        with mock.patch.object(urllib.request, "urlopen", boom):
+            out = mcp_core.open_cloud_action_helper({
+                "action": "datastore_set",
+                "apiKey": "test-key",
+                "universeId": 123,
+                "datastoreName": "inv",
+                "entryKey": "p1",
+                "value": {"gold": 3},
+            })
+        self.assertEqual(out["outcome"], "unknown")
+        self.assertIsNone(out["status"])
+        self.assertGreater(out["retryAfterSeconds"], 0)
+        self.assertIn("may or may not", out["detail"])
+
+    def test_list_timeout_still_raises(self):
+        import urllib.error
+        import urllib.request
+
+        def boom(req, timeout=None):
+            raise urllib.error.URLError("timed out")
+
+        with mock.patch.object(urllib.request, "urlopen", boom):
+            with self.assertRaises(urllib.error.URLError):
+                mcp_core.open_cloud_action_helper({
+                    "action": "datastore_list",
+                    "apiKey": "test-key",
+                    "universeId": 123,
+                    "datastoreName": "inv",
+                })
+
+
+class TestVersionSingleSource(unittest.TestCase):
+    """Bundle extras: every Python stamp is _version.VERSION."""
+
+    def test_python_stamps_import_the_single_source(self):
+        import _version
+        import auth_core
+        import bus_core
+        import confirm_gate
+        import telemetry
+        import tunnel_manager
+        expected = _version.VERSION
+        self.assertEqual(auth_core.AUTH_VERSION, expected)
+        self.assertEqual(bus_core.BUS_VERSION, expected)
+        self.assertEqual(confirm_gate.GATE_VERSION, expected)
+        self.assertEqual(telemetry.TELEMETRY_VERSION, expected)
+        self.assertEqual(tunnel_manager.TUNNEL_VERSION, expected)
+        self.assertEqual(mcp_core.MCP_SERVER_VERSION, expected)
+        import server as server_mod
+        self.assertEqual(server_mod.VERSION, expected)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

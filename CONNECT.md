@@ -8,7 +8,7 @@
 > credentials/state, and optional six-hour Task Scheduler updates. Supervised tunnels now
 > refresh requested HTTP MCP configurations with their verified public URL, and named
 > tokens stay out of child process arguments.
-> Current surface: **129 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> Current surface: **130 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
 > skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
 > (+20 `.rbxmx` models) and 4,320 licensed kit assets.
 

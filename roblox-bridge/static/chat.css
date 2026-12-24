@@ -257,7 +257,7 @@ a { color: var(--link); }
 }
 .avatar.is-offline { filter: grayscale(1); opacity: 0.55; }
 .avatar.small { width: 28px; height: 28px; font-size: 11px; }
-.avatar.tiny { width: 20px; height: 20px; font-size: 9px; }
+.avatar.tiny { width: 20px; height: 20px; font-size: 10px; }
 
 /* ---------- chat main ---------- */
 .chat-main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--main); }
@@ -360,7 +360,7 @@ a { color: var(--link); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.msg-reply-ref .avatar { width: 16px; height: 16px; font-size: 8px; }
+.msg-reply-ref .avatar { width: 16px; height: 16px; font-size: 10px; }
 .msg-pinned { font-size: 11px; color: var(--yellow); margin-left: 6px; font-weight: 600; }
 .msg-actions {
   position: absolute;
@@ -572,4 +572,15 @@ body.is-embedded .app.is-loading .channel-sidebar { opacity: 1; }
 :focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+/* Research tranche 3: tabular figures, focus offset, coarse targets, forced colors. */
+body {font-variant-numeric: tabular-nums}
+:focus-visible {scroll-margin-top: 80px}
+@media (pointer: coarse) {
+  button {min-height: 38px}
+  input, textarea {min-height: 38px}
+}
+@media (forced-colors: active) {
+  button, input, textarea {border: 1px solid ButtonText}
 }

@@ -106,6 +106,26 @@ def html_findings(path):
     return out
 
 
+#: Inline `style=` budget for the console markup (research tranche 3).
+#: Inline styles bypass the token system and the forced-colors/coarse-pointer
+#: packs, so new layout belongs in dashboard.css. The budget is the count when
+#: the gate landed; lowering it is welcome, raising it needs a reason here.
+INLINE_STYLE_BUDGET = {"index.html": 189, "chat.html": 0}
+
+
+def inline_style_findings():
+    out = []
+    for name, budget in INLINE_STYLE_BUDGET.items():
+        text = re.sub(r"<!--.*?-->", "", (STATIC / name).read_text(encoding="utf-8"), flags=re.S)
+        count = text.count('style="')
+        if count > budget:
+            out.append(
+                f"{name}: {count} inline style= attributes exceed the budget of {budget} "
+                "(move new layout into dashboard.css; see INLINE_STYLE_BUDGET)"
+            )
+    return out
+
+
 def lua_findings(path):
     out = []
     in_dashboard = False
@@ -141,6 +161,7 @@ def main():
     for name in ("index.html", "chat.html"):
         findings += html_findings(STATIC / name)
     findings += lua_findings(BRIDGE / "ArenaBridge.lua")
+    findings += inline_style_findings()
     if findings:
         print("UI slop gate FAILED (%d):" % len(findings))
         for f in findings:

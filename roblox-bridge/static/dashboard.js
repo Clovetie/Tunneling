@@ -3247,6 +3247,21 @@ async function refreshOps(){
       (t.remedy && !t.publicUrl ? ' · Fix: ' + t.remedy : '') +
       (t.doctor && t.doctor.worstDetail ? ' · Tunnel doctor: ' + t.doctor.worstDetail : '');
     document.getElementById('ops-tunnel-lan').textContent = (t.lanUrls || []).length ? 'LAN: ' + t.lanUrls.join('  ·  ') : '';
+    const kpiTunnel = document.getElementById('c-tunnel-kpi');
+    if(kpiTunnel){
+      const doc = t.doctor || {};
+      kpiTunnel.textContent = (t.state || 'unknown')
+        + (doc.publicReady ? ' · ready' : (doc.failing ? ' · ' + doc.failing + ' failing' : (doc.warnings ? ' · ' + doc.warnings + ' warning(s)' : '')));
+    }
+    const costEl = document.getElementById('cfg-tool-cost');
+    if(costEl && ops.mcpTools){
+      const m = ops.mcpTools;
+      costEl.textContent = 'Advertised tools: ' + m.tools + ' of ' + m.totalTools
+        + '\ntools/list size: ' + m.chars + ' chars (approx ' + m.approxTokens + ' tokens)'
+        + (m.deferTools ? '\nDeferred loading: on. Call search_tools to reveal specialized tools.' : '')
+        + (m.toolsets && m.toolsets.length ? '\nToolsets: ' + m.toolsets.join(', ') : '')
+        + '\nTip: --defer-tools and --toolsets keep the advertised list small.';
+    }
     const histEl = document.getElementById('ops-tunnel-history');
     if(histEl){
       const hist = (t.urlHistory || []).slice(-3).reverse();

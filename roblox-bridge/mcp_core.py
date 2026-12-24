@@ -60,7 +60,7 @@ from confirm_gate import (  # noqa: E402  (v5.4.0 human-in-the-loop gate)
 )
 
 MCP_SERVER_NAME = "arena-roblox-studio-mcp"
-MCP_SERVER_VERSION = "7.5.0"
+from _version import VERSION as MCP_SERVER_VERSION  # noqa: E402, F401 (single source; see _version.py)
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2026-07-28",   # stateless era: server/discover, per-request _meta, resultType
     "2025-11-25",   # final legacy era: tasks, elicitation, structured output
@@ -240,6 +240,8 @@ CONFIRM_GATED_TOOLS = (
     "open_cloud_action", "publish_staged_place", "build_rig_animation",
     "start_stop_play", "run_studio_tests", "simulate_input",
     "undo_redo",
+    # Saving writes the place to disk/Team Create: state-changing enough to gate.
+    "save_place",
     # v6.1.0 (P5-M1): installs a scratch container of specs into the place, so it writes.
     "run_testez_suite",
     # v6.1.0: arbitrary-code execution and DataModel probes were missing from the
@@ -294,6 +296,7 @@ JOB_KIND_TOOL = {
     "reparent_instance": "reparent_or_rename",
     "require_fresh": "require_fresh",
     "run_luau": "execute_luau",
+    "save_place": "save_place",
     "scatter_props": "scatter_props",
     "script_grep": "script_grep",
     "script_search": "script_search",
@@ -2806,13 +2809,13 @@ TOOL_SPECS = [
     {
         "name": "compare_runtime_samples",
         "description": (
-            "Offline comparison of caller-supplied Roblox runtime profile samples; it does not contact Studio or collect data. "
-            "Provide numeric series from Roblox's available profiler/Stats tools in the `arena-runtime-samples/1` shape. "
-            "The tool requires matching scenario, target, environment, device, runtime, player load, graphics, network, profiler, "
-            "warm-up, duration and sample interval labels, while allowing the place revision to differ for before/after comparison. "
-            "It reports min/median/nearest-rank p95/max and threshold signals using the caller's declared metric direction; matching "
-            "labels and threshold crossings are not proof that captures were equivalent, statistically significant, causal, or within "
-            "a universal Roblox budget. This complements, but does not change, structural `perf_audit`."
+            "Offline comparison of caller-supplied runtime profile samples; contacts no Studio, collects nothing. "
+            "Provide numeric series from Roblox's profiler/Stats tools in the `arena-runtime-samples/1` shape. "
+            "Scenario, target, environment, device, runtime, player load, graphics, network, profiler, warm-up, "
+            "duration and sample-interval labels must match; place revision may differ (before/after). Reports "
+            "min/median/nearest-rank p95/max and threshold signals using the caller's declared metric direction; "
+            "matching labels and threshold crossings are not proof captures were equivalent, statistically "
+            "significant, causal, or within a universal Roblox budget. Complements structural `perf_audit`."
         ),
         "inputSchema": {
             "type": "object",
@@ -2913,6 +2916,16 @@ TOOL_SPECS = [
         "annotations": _ann("Import .rbxlx Place XML into Studio", read_only=False, destructive=False, idempotent=False),
     },
     {
+        "name": "save_place",
+        "description": "Save the open Studio place to disk (the plugin equivalent of Ctrl+S, built-in MCP parity; probe-first). The plugin tries DataModel/plugin save calls only when this Studio build exposes them and otherwise returns save_place_unsupported with what was probed. Edit DataModel only; publishing to Roblox stays a separate gated Open Cloud step.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"dm": DM_PROP, "peerId": PEER_PROP},
+            "additionalProperties": False,
+        },
+        "annotations": _ann("Save Place", read_only=False, destructive=False, idempotent=True),
+    },
+    {
         "name": "open_cloud_action",
         "description": "Invoke Roblox Open Cloud v1/v2 REST endpoints (`publish_place`, `datastore_list`, `datastore_get`, `datastore_set`, `messaging_publish`) using `ROBLOX_OPEN_CLOUD_API_KEY` (or explicit `apiKey`).",
         "inputSchema": {
@@ -2942,23 +2955,20 @@ TOOL_SPECS = [
     {
         "name": "agent_bus",
         "description": (
-            "Shared multi-agent coordination bus for this bridge (does not touch the Roblox place). "
-            "Register presence, exchange messages, run a claim-based task board with leases, read the activity feed, "
-            "and export a markdown handoff brief. Use it when two or more AI agents (or a human and an agent) share "
-            "one Studio session: `action='register'` first, then `task_claim` before working, `task_complete` with a "
-            "result, and `post` to report progress. Discord-style agent chat: `servers` lists servers and their "
-            "channels, `server_create`/`channel_create`/`server_join`/`server_leave` manage them, `channel_post` "
-            "posts an agent message to a channel, `channel_history` reads a channel, `channel_poll` returns new "
-            "messages in your channels and marks them read, `channel_search` searches, `channel_pin` pins. "
-            "Direct messages: `dm_post` writes to one agent's mailbox thread (`to` = agent id/name, \"all\" to "
-            "broadcast, omitted for the public board) and `dm_mark_read` clears a thread. Both also accept "
-            "`dmId`. With every target omitted, `dm_post` writes to the public board, so "
-            "`{\"action\":\"dm_post\",\"text\":\"handoff\"}` is a valid board post. "
-            "Read actions: stats, agents, inbox, tasks, thread, feed, servers, channel_history, channel_poll, "
-            "channel_search. Writes: register, heartbeat, post, public_intent, mark_read, task_create, task_claim, "
-            "task_renew, task_release, task_update, task_subtask_complete, task_complete, task_delete, status, "
-            "server_create, server_delete, server_join, server_leave, channel_create, channel_delete, channel_post, "
-            "channel_pin, dm_post, dm_mark_read."
+            "Shared multi-agent coordination bus for this bridge (does not touch the Roblox place). Register "
+            "presence, exchange messages, run a claim-based task board with leases, read the activity feed, and "
+            "export a markdown handoff brief. Flow: `action='register'` first, then `task_claim` before working, "
+            "`task_complete` with a result, and `post` to report progress. Discord-style chat: `servers` lists "
+            "servers and channels; `server_create`/`channel_create`/`server_join`/`server_leave` manage them; "
+            "`channel_post` posts, `channel_history` reads, `channel_poll` returns new messages in your channels "
+            "and marks them read, `channel_search` searches, `channel_pin` pins. DMs: `dm_post` writes one "
+            "agent's mailbox thread (`to` = agent id/name, \"all\" to broadcast, omitted = public board) and "
+            "`dm_mark_read` clears it; both also accept `dmId`. Read actions: stats, agents, inbox, tasks, "
+            "thread, feed, servers, channel_history, channel_poll, channel_search. Writes: register, heartbeat, "
+            "post, public_intent, mark_read, task_create, task_claim, task_renew, task_release, task_update, "
+            "task_subtask_complete, task_complete, task_delete, status, server_create, server_delete, "
+            "server_join, server_leave, channel_create, channel_delete, channel_post, channel_pin, dm_post, "
+            "dm_mark_read."
         ),
         "inputSchema": {
             "type": "object",
@@ -3035,10 +3045,10 @@ TOOL_SPECS = [
             "operator instruction to one agent or everyone, `claim` gives an unclaimed task to an agent, `assign` "
             "moves it, `pull_result` takes a finished task's result and artifacts off the board, and `review` "
             "approves it or sends it back with changes requested. Facility actions classify a task as an "
-            "abnormality, record a single breach only for an adopted abnormality (releasing its active leases), "
-            "create a real assigned suppression order, and seal containment only after that order is completed "
-            "and approved. Read actions: board, "
-            "scorecard. Everything else needs a write-scoped token and is refused under the read-only Inspector."
+            "abnormality, record a breach only for an adopted abnormality (releasing its leases), create an "
+            "assigned suppression order, and seal containment only once that order is completed and approved. "
+            "Reads: board, scorecard. Other actions need a write-scoped token; refused under the read-only "
+            "Inspector."
         ),
         "inputSchema": {
             "type": "object",
@@ -3739,14 +3749,14 @@ TOOL_SPECS = [
     {
         "name": "virtual_studio",
         "description": (
-            "Manage persistent offline place drafts: create, fork, update or restore from a baseline; list/inspect; compare drafts with a "
-            "bounded structural diff; inventory staged instances by value-free filters and scripts by source-free hashes; resolve simple staged "
-            "ModuleScript require paths; audit local asset references and run 20 source-pattern security checks; "
-            "create, save or verify source-free release "
-            "manifests; verify exported RBXLX bytes against their receipt; run deterministic static preflight checks (scene heuristics, available "
-            "Luau checks, responsive UI audit); render an offline preview; export RBXLX; or delete a draft. "
-            "Diffs never return script source; property/attribute values are omitted unless includeValues=true. No Roblox engine, "
-            "physics solver, replication or Luau VM runs here. Publishing to Open Cloud is a separate `publish_staged_place` tool."
+            "Persistent offline place drafts: create/fork/update/restore from a baseline; list/inspect; bounded "
+            "structural diffs; value-free instance inventories and source-free script hashes; simple staged "
+            "ModuleScript require resolution; local asset-reference audits and 20 source-pattern security checks; "
+            "source-free release manifests (create/save/verify); RBXLX receipt verification; deterministic static "
+            "preflight (scene heuristics, available Luau checks, responsive UI audit); offline preview render; "
+            "RBXLX export; delete. Diffs never return script source; values omitted unless includeValues=true. No "
+            "engine, physics solver, replication or Luau VM runs here. Publishing to Open Cloud is the separate "
+            "`publish_staged_place` tool."
         ),
         "inputSchema": {
             "type": "object",
@@ -4250,6 +4260,122 @@ DEFERRED_CORE_TOOLS = frozenset((
     "set_properties", "search_tools", "search_skills", "bridge_ops",
     "studio_fleet", "agent_bus", "operator_chat", "undo_redo",
 ))
+
+
+#: Named tool presets (GitHub MCP server `toolsets` pattern): `--toolsets`
+#: takes comma-separated preset names and advertises only their union,
+#: intersecting with Inspector mode and `--defer-tools`. Presets overlap on
+#: purpose; the union of all presets covers the whole catalog.
+TOOLSETS = {
+    "core": DEFERRED_CORE_TOOLS,
+    "studio": frozenset((
+        "get_studio_state", "diagnose_connection", "list_studios", "ping_studio",
+        "survey_place", "inspect_instance", "search_game_tree", "get_properties",
+        "compare_instances", "script_read", "read_scripts_batch", "script_search",
+        "script_grep", "open_script_in_editor", "require_fresh", "execute_luau",
+        "start_stop_play", "run_playtest_scenario", "get_console_output",
+        "manage_attributes", "manage_tags", "manage_selection", "manage_camera",
+        "manage_plugin_handoff", "studio_fleet", "simulate_input",
+        "manage_device_simulator", "playtest_capabilities", "configure_camera_rig",
+        "probe", "wait_for", "search_tools",
+    )),
+    "build": frozenset((
+        "write_script", "multi_edit", "set_properties", "mass_set_properties",
+        "build_tree", "clone_instance", "reparent_or_rename", "delete_instance",
+        "undo_redo", "edit_terrain", "insert_asset", "find_and_replace_scripts",
+        "batch_write", "build_biome", "build_skybox", "scatter_props",
+        "browse_kit", "install_kit_module", "spawn_prefab", "install_template",
+        "search_assets", "import_rbxmx", "export_rbxmx", "install_dropin_system",
+        "generate_dungeon_layout", "build_gameplay_mechanic",
+        "configure_atmosphere_fx", "build_cutscene_sequence", "build_rig_animation",
+        "virtual_studio", "publish_staged_place", "generate_ui_theme_pack",
+        "import_ui_from_web", "build_vfx_emitter", "spawn_kit_mesh",
+        "kitbash_mesh_prop", "build_combat_hitbox", "export_ui_to_web",
+        "export_place_rbxlx", "import_place_rbxlx", "drift_and_sync",
+        "generate_mesh", "save_place",
+    )),
+    "qa": frozenset((
+        "luau_check", "audit_kit_integrity", "audit_asset_references",
+        "audit_localization", "audit_onboarding_plan", "skill_references",
+        "audit_wav_quality", "audit_png_assets", "audit_ui_layout", "perf_audit",
+        "compare_runtime_samples", "audit_3d_scene", "audit_network_security",
+        "audit_luau_module_graph", "audit_luau_api_compatibility",
+        "audit_datastore_safety", "de_slop_audit", "self_test", "run_testez_suite",
+        "run_studio_tests", "playtest_capabilities", "mesh_capabilities", "probe",
+        "wait_for", "capture_viewport", "render_offline", "screenshot_gui",
+        "virtual_studio", "require_fresh",
+    )),
+    "media": frozenset((
+        "import_image", "import_images_batch", "generate_procedural_image",
+        "search_assets", "search_cloud_icons", "import_audio",
+        "synthesize_sound_effect", "generate_sfx_soundbank", "generate_mesh",
+        "image_to_mesh", "spawn_kit_mesh", "kitbash_mesh_prop", "export_geometry",
+        "render_offline", "screenshot_gui", "capture_viewport", "import_rbxmx",
+        "browse_kit", "audit_wav_quality", "audit_png_assets",
+        "generate_ui_theme_pack", "browser_screenshot", "youtube_video_frame",
+        "mesh_capabilities",
+    )),
+    "ops": frozenset((
+        "bridge_ops", "agent_bus", "workflow_board", "workflow_brief",
+        "operator_chat", "studio_fleet", "manage_plugin_and_playtest",
+        "manage_snapshots", "diagnose_connection", "self_test", "search_tools",
+        "search_skills", "apply_skill", "skill_references", "get_studio_state",
+        "list_studios", "ping_studio", "open_cloud_action", "publish_staged_place",
+        "export_place_rbxlx", "undo_redo", "save_place",
+    )),
+    "web": frozenset((
+        "web_fetch", "web_search", "web_download", "browser_open", "browser_read",
+        "browser_expand", "browser_screenshot", "youtube_search",
+        "youtube_video_info", "youtube_get_transcript",
+        "youtube_get_timed_transcript", "youtube_video_frame",
+    )),
+}
+
+
+def _normalize_toolsets(value):
+    """Resolve a toolset selection to (preset_names, tool_name_union).
+
+    Accepts None/empty (no filtering), a comma-separated string, or an
+    iterable of preset names. Unknown presets raise ValueError so a typo
+    fails at startup instead of silently advertising the wrong catalog.
+    """
+    if value is None:
+        return (), frozenset()
+    if isinstance(value, str):
+        names = [p.strip().lower() for p in value.split(",") if p.strip()]
+    else:
+        names = [str(p).strip().lower() for p in value if str(p).strip()]
+    unknown = [n for n in names if n not in TOOLSETS]
+    if unknown:
+        raise ValueError(
+            f"Unknown toolset(s): {', '.join(unknown)}. "
+            f"Known toolsets: {', '.join(sorted(TOOLSETS))}."
+        )
+    union = frozenset().union(*(TOOLSETS[n] for n in names)) if names else frozenset()
+    return tuple(dict.fromkeys(names)), union
+
+
+#: Launch presets (built-in MCP Safe/Balanced/Full pattern) mapped onto the
+#: existing Inspector + confirmation-gate machinery.
+LAUNCH_PRESETS = {
+    "safe": {"read_only": True, "require_confirm": "all"},
+    "balanced": {"read_only": False, "require_confirm": "destructive"},
+    "full": {"read_only": False, "require_confirm": "off"},
+}
+
+
+def resolve_launch_preset(preset, read_only=None, require_confirm=None):
+    """Resolve --preset with explicit flags winning over preset defaults."""
+    key = str(preset or "").strip().lower()
+    if key not in LAUNCH_PRESETS:
+        raise ValueError(
+            f"Unknown preset {preset!r}. Known presets: {', '.join(sorted(LAUNCH_PRESETS))}."
+        )
+    spec_preset = LAUNCH_PRESETS[key]
+    return (
+        spec_preset["read_only"] if read_only is None else bool(read_only),
+        spec_preset["require_confirm"] if require_confirm is None else str(require_confirm),
+    )
 
 
 
@@ -6430,6 +6556,11 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
     if name == "import_place_rbxlx":
         return import_place_rbxlx_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "save_place":
+        return _unwrap_job(client.submit_job(
+            "save_place", {}, wait=60.0,
+            dm=args.get("dm") or "edit", peer_id=peer_id))
 
     if name == "open_cloud_action":
         return open_cloud_action_helper(args=args)
@@ -10185,13 +10316,42 @@ def open_cloud_action_helper(args: dict) -> dict:
     else:
         raise ValueError(f"Unsupported Open Cloud action: {action}")
 
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw_out = resp.read().decode("utf-8", errors="replace")
+    def _unknown_outcome(exc):
+        # Chrrxs create_outcome_unknown pattern: a timed-out write may have
+        # landed. Say so plainly instead of raising a bare error that invites
+        # a blind duplicate retry.
         return {
-            "status": resp.status,
+            "status": None,
             "action": action,
-            "response": json.loads(raw_out) if raw_out.strip() else {"ok": True},
+            "ok": False,
+            "outcome": "unknown",
+            "retryAfterSeconds": 60,
+            "error": f"{type(exc).__name__}: {exc}",
+            "detail": ("The request did not complete, so the change may or may not be "
+                       "applied. Verify current state (list/get) before retrying; "
+                       "do not blindly repeat a publish or set."),
         }
+
+    _WRITE_ACTIONS = ("publish_place", "datastore_set", "messaging_publish")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw_out = resp.read().decode("utf-8", errors="replace")
+            return {
+                "status": resp.status,
+                "action": action,
+                "outcome": "confirmed",
+                "response": json.loads(raw_out) if raw_out.strip() else {"ok": True},
+            }
+    except urllib.error.HTTPError as exc:
+        # 5xx on a write can mean the change landed before the edge failed;
+        # 4xx is a confirmed rejection and stays an exception.
+        if action in _WRITE_ACTIONS and exc.code >= 500:
+            return _unknown_outcome(exc)
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if action in _WRITE_ACTIONS:
+            return _unknown_outcome(exc)
+        raise
 
 
 def import_image_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
@@ -14185,7 +14345,7 @@ class MCPDispatcher:
 
     def __init__(self, client: BridgeClient, gate=None, auto_task_ms: float = None,
                  legacy_wait_seconds: float = None, compact=None, notifier=None,
-                 defer_tools=None):
+                 defer_tools=None, toolsets=None):
         self.client = client
         # Task-augmented tool calls (the 2026-07-28 tasks extension, and the
         # 2025-11-25 in-core experiment) map onto a background execution of the
@@ -14214,6 +14374,8 @@ class MCPDispatcher:
         if defer_tools is None:
             defer_tools = os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on")
         self.defer_tools = bool(defer_tools)
+        self.toolset_presets, self.toolsets = _normalize_toolsets(
+            toolsets if toolsets is not None else os.environ.get("BRIDGE_TOOLSETS", ""))
         self._deferred_revealed = set()
         self._defer_lock = threading.Lock()
         self.notifier = notifier
@@ -14222,6 +14384,19 @@ class MCPDispatcher:
         self._sub_seq = 0
 
     # -- visibility ----------------------------------------------------------
+
+    def tool_list_estimate(self) -> dict:
+        """Size of the currently advertised catalog (token-budget readout)."""
+        tools = self.visible_tools()
+        chars = len(json.dumps(tools))
+        return {
+            "tools": len(tools),
+            "totalTools": len(TOOL_SPECS),
+            "chars": chars,
+            "approxTokens": chars // 4,
+            "deferTools": bool(self.defer_tools),
+            "toolsets": list(self.toolset_presets),
+        }
 
     def visible_tools(self) -> list:
         if self.client.read_only:
@@ -14235,6 +14410,8 @@ class MCPDispatcher:
                     tools.append(copy_t)
         else:
             tools = list(TOOL_SPECS)
+        if self.toolsets:
+            tools = [t for t in tools if t["name"] in self.toolsets]
         if self.defer_tools:
             with self._defer_lock:
                 revealed = set(self._deferred_revealed)
@@ -14256,7 +14433,8 @@ class MCPDispatcher:
                  if isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"] in TOOL_MAP]
         with self._defer_lock:
             fresh = [n for n in names
-                     if n not in DEFERRED_CORE_TOOLS and n not in self._deferred_revealed]
+                     if n not in DEFERRED_CORE_TOOLS and n not in self._deferred_revealed
+                     and (not self.toolsets or n in self.toolsets)]
             self._deferred_revealed.update(names)
         data["deferredReveal"] = {"revealed": fresh, "visibleToolCount": len(self.visible_tools())}
         if fresh:
@@ -14533,6 +14711,12 @@ class MCPDispatcher:
                 "stay callable by name. Call `search_tools` to load a specialized tool, then "
                 "re-list to read its schema."
             )
+        if getattr(self, "toolset_presets", ()):
+            lines.append(
+                f"Toolset preset(s) active (--toolsets={','.join(self.toolset_presets)}): "
+                "tools/list is limited to those presets; CLEAR the flag (or restart without "
+                "it) for the full catalog."
+            )
         return " ".join(lines)
 
     def discover_result(self) -> dict:
@@ -14545,6 +14729,7 @@ class MCPDispatcher:
             "serverInfo": dict(server_info),
             "_meta": {META_SERVER_INFO: dict(server_info)},
             "instructions": self._instructions(),
+            "toolList": self.tool_list_estimate(),
             "ttlMs": 300000,
             "cacheScope": "public",
             "extensions": [

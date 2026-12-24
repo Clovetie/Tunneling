@@ -509,7 +509,7 @@ check('delegated listeners are registered for every action event', () => {
    test that says which side to update, instead of silently testing a shape the
    bridge no longer emits.
    --------------------------------------------------------------------------- */
-const POLICY_REPORT_KEYS = ['version', 'generatedAt', 'riskLevel', 'actionableRisks',
+const POLICY_REPORT_KEYS = ['version', 'generatedAt', 'mcpTools', 'riskLevel', 'actionableRisks',
   'exposed', 'risks', 'auth', 'confirmGate', 'network', 'tunnel', 'web', 'surface'];
 
 function policyFixture(over) {
@@ -537,6 +537,8 @@ function policyFixture(over) {
            searchProviders: [], searchFallback: 'duckduckgo',
            blockPrivateNetworks: true, warning: null },
     surface: { mcpTools: 107, mcpResources: 14, mcpResourceTemplates: 3, mcpPrompts: 16 },
+    mcpTools: { tools: 130, totalTools: 130, chars: 200110, approxTokens: 50027,
+                deferTools: false, toolsets: [] },
   };
   return Object.assign(base, over || {});
 }
@@ -554,7 +556,7 @@ check('Control Center groups the expanded workbenches with accessible tabs', () 
     assert(new RegExp(`id="tab-${name}"[^>]*role="tabpanel"[^>]*aria-labelledby="nav-${name}"`).test(html), `missing labelled panel ${name}`);
   }
   assert(/\.nav-group/.test(css) && /@media\(max-width:760px\)/.test(css), 'grouped navigation has no responsive treatment');
-  assert(/id="tab-quality"/.test(html) && /129 MCP tools/.test(html), 'Quality Bench or current tool count is missing');
+  assert(/id="tab-quality"/.test(html) && /130 MCP tools/.test(html), 'Quality Bench or current tool count is missing');
   assert(!/118 Total MCP Tools|33 reusable Luau modules/.test(html), 'stale dashboard counts remain visible');
   return '13 named panels, grouped navigation, roving tab semantics and current tool inventory';
 });

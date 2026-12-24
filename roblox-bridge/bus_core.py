@@ -27,7 +27,7 @@ import uuid
 from collections import deque
 from pathlib import Path
 
-BUS_VERSION = "7.5.0"
+from _version import VERSION as BUS_VERSION  # noqa: F401 (single source; see _version.py)
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "bridge_state"
 
 AGENT_STATUSES = ("online", "busy", "idle", "offline")

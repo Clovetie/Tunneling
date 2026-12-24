@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlparse, urlsplit
@@ -73,10 +74,11 @@ from auth_core import PLACEHOLDER_TOKEN, ROLE_RANK, TokenStore, path_scope
 from bus_core import AgentBus
 import workflow_core
 from telemetry import Telemetry
+from mcp_core import resolve_launch_preset
 from tunnel_manager import TunnelManager
 import webtools
 
-VERSION = "7.5.0"
+from _version import VERSION  # noqa: F401 (single source; see _version.py)
 #: What to actually do about a tunnel that is not publishing, keyed by the
 #: machine-readable reason the manager reports. A state name ("blocked",
 #: "unavailable") tells the operator nothing they can act on; this does.
@@ -316,6 +318,7 @@ class BridgeState:
         read_only: bool = False,
         compact: bool = None,
         defer_tools: bool = None,
+        toolsets=None,
         guard_place_id: int = None,
         state_dir: str = None,
         auto_tunnel: bool = False,
@@ -343,6 +346,7 @@ class BridgeState:
         if defer_tools is None:
             defer_tools = os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on")
         self.defer_tools = bool(defer_tools)
+        self._toolsets_requested = toolsets  # normalized by MCPDispatcher
         self.guard_place_id = int(guard_place_id) if guard_place_id else None
         self.started = _now()
         self.state_dir = Path(state_dir) if state_dir else (HERE / "bridge_state")
@@ -423,7 +427,10 @@ class BridgeState:
             legacy_wait_seconds=confirm_wait_seconds,
             compact=self.compact,
             defer_tools=self.defer_tools,
+            toolsets=self._toolsets_requested,
         )
+        self.toolsets = self.mcp_dispatcher.toolsets
+        self.toolset_presets = self.mcp_dispatcher.toolset_presets
 
         # --- v5 ops platform -------------------------------------------------
         self.telemetry = Telemetry(self.state_dir)
@@ -2099,6 +2106,20 @@ class BridgeState:
                   "Tunnel is still starting; no verified public URL yet.")
         else:
             check("publicHealth", "Public health", "info", "No verified public URL yet.")
+        if report.get("named"):
+            check("urlStability", "URL stability", "pass",
+                  "Named tunnel keeps a stable hostname across restarts; remote MCP configs stay valid.")
+        elif report.get("managed"):
+            if public_url:
+                check("urlStability", "URL stability", "warn",
+                      "Quick-tunnel URL rotates whenever the tunnel restarts. Update remote MCP configs "
+                      "after each restart, or configure a named tunnel for a stable endpoint.")
+            else:
+                check("urlStability", "URL stability", "info",
+                      "Quick-tunnel URLs rotate on restart once published.")
+        else:
+            check("urlStability", "URL stability", "info",
+                  "External tunnel URL; its stability is managed outside the bridge.")
         if "*" in self.allowed_origins:
             check("cors", "CORS allowlist", "fail",
                   "BRIDGE_ALLOWED_ORIGINS contains '*', so any web origin can drive the bridge. Remove it.")
@@ -2383,6 +2404,7 @@ class BridgeState:
         return {
             "version": VERSION,
             "generatedAt": now,
+            "mcpTools": self.mcp_dispatcher.tool_list_estimate(),
             "riskLevel": worst,
             "actionableRisks": len(actionable),
             "exposed": bool(auth_mode == "open" or bind_public or (public_url and auth_mode == "open")),
@@ -2498,6 +2520,7 @@ class BridgeState:
             "uptimeSeconds": round(_now() - self.started, 1),
             "health": health,
             "tunnel": self.tunnel_report(),
+            "mcpTools": self.mcp_dispatcher.tool_list_estimate(),
             "metrics": {
                 "counters": {f"{c['name']}{json.dumps(c['labels'], sort_keys=True) if c['labels'] else ''}": c["value"] for c in metrics["counters"][:80]},
                 "histograms": metrics["histograms"][:20],
@@ -4828,6 +4851,7 @@ def create_http_server(
     read_only: bool = False,
     compact: bool = None,
     defer_tools: bool = None,
+    toolsets=None,
     guard_place_id: int = None,
     state_dir: str = None,
     auto_tunnel: bool = False,
@@ -4878,6 +4902,7 @@ def create_http_server(
         read_only=read_only,
         compact=compact,
         defer_tools=defer_tools,
+        toolsets=toolsets,
         guard_place_id=guard_place_id,
         state_dir=state_dir,
         auto_tunnel=False,  # started after the socket is bound, so the port is known
@@ -5039,6 +5064,11 @@ def main():
     ap.add_argument("--defer-tools", action="store_true",
                     default=os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on"),
                     help="Advertise only the core tools until search_tools reveals specialized ones (hidden tools stay callable by name)")
+    ap.add_argument("--toolsets", default=os.environ.get("BRIDGE_TOOLSETS", ""),
+                    help="Comma-separated tool presets to advertise (core, studio, build, qa, media, ops, web); empty = all tools")
+    ap.add_argument("--preset", choices=["safe", "balanced", "full"],
+                    default=os.environ.get("BRIDGE_PRESET") or None,
+                    help="Launch preset: safe (Inspector + gate all), balanced (token + gate destructive), full (gate off). Explicit --read-only/--require-confirm win.")
     ap.add_argument("--state-dir", default=os.environ.get("BRIDGE_STATE_DIR"),
                     help="Directory for bus/token/audit/tunnel state (default: roblox-bridge/bridge_state)")
     ap.add_argument("--web", choices=["off", "read", "write"], default=None,
@@ -5070,11 +5100,18 @@ def main():
     if args.web_max_bytes:
         os.environ["BRIDGE_WEB_MAX_BYTES"] = str(args.web_max_bytes)
 
+    effective_read_only, effective_require_confirm = args.read_only, args.require_confirm
+    if args.preset:
+        effective_read_only, effective_require_confirm = resolve_launch_preset(
+            args.preset,
+            read_only=True if "--read-only" in sys.argv else None,
+            require_confirm=args.require_confirm if "--require-confirm" in sys.argv else None,
+        )
     srv, state = create_http_server(
         host=args.host,
         port=args.port,
         token=args.token,
-        read_only=args.read_only,
+        read_only=effective_read_only,
         guard_place_id=args.place_id,
         state_dir=args.state_dir,
         auto_tunnel=args.tunnel,
@@ -5085,13 +5122,14 @@ def main():
         public_url=args.public_url,
         sweep_interval=args.sweep_interval,
         sweep_offline_seconds=args.sweep_offline,
-        require_confirm=args.require_confirm,
+        require_confirm=effective_require_confirm,
         confirm_ttl_seconds=args.confirm_ttl,
         confirm_allowance_seconds=args.confirm_allowance,
         confirm_wait_seconds=args.confirm_wait,
         auto_task_ms=args.auto_task_ms,
         compact=args.compact,
         defer_tools=args.defer_tools,
+        toolsets=args.toolsets or None,
         # v7.0.2 made authentication opt-in, but `not bool(args.auth)` alone meant
         # that a credential the caller *explicitly supplied* was thrown away:
         # `--token X` (and `setup.py --tunnel`, which always passes one) still
@@ -5109,6 +5147,8 @@ def main():
     ro_str = " [READ-ONLY INSPECTOR]" if state.read_only else ""
     compact_str = " [COMPACT]" if getattr(state, "compact", False) else ""
     defer_str = " [DEFER-TOOLS]" if getattr(state, "defer_tools", False) else ""
+    toolsets_str = (" [TOOLSETS:" + ",".join(getattr(state, "toolset_presets", ()) or ()) + "]"
+                    if getattr(state, "toolset_presets", ()) else "")
     bound_port = srv.server_address[1]
     if not state.token:
         # v6.1.0 (P0-S5): open mode is an explicit choice now, so it is recorded
@@ -5125,7 +5165,7 @@ def main():
         except Exception:  # noqa: BLE001 - telemetry must never stop startup
             pass
     print(
-        f"[bridge] v{VERSION}{ro_str}{compact_str}{defer_str} listening on {args.host}:{bound_port} "
+        f"[bridge] v{VERSION}{ro_str}{compact_str}{defer_str}{toolsets_str} listening on {args.host}:{bound_port} "
         f"(token {'set' if state.token else 'DISABLED (open admin)'}, "
         f"Control Center http://127.0.0.1:{bound_port}/, "
         f"MCP http://127.0.0.1:{bound_port}/mcp, ops http://127.0.0.1:{bound_port}/#ops)",

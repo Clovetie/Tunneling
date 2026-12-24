@@ -86,19 +86,21 @@
         <button class="sm primary" data-act="showTab" data-args='["quality"]'>Open Quality Bench</button>
       </div>
     </div>
-    <div class="console-hero">
-      <div class="console-hero-copy">
-        <h2>Build in Studio.</h2>
-        <p>Connected peers, queued jobs, tunnel status, and agent tasks.</p>
-      </div>
-    </div>
     <div class="grid monitor-stats">
       <div class="card"><div class="k">Studio Peers</div><div class="v" id="c-peers">0 online</div></div>
       <div class="card"><div class="k">MCP Tools</div><div class="v" id="c-tools">·</div></div>
       <div class="card"><div class="k">Queued</div><div class="v" id="c-queued">0</div></div>
       <div class="card"><div class="k">Completed</div><div class="v" id="c-done">0</div></div>
       <div class="card"><div class="k">Failed</div><div class="v" id="c-fail">0</div></div>
+      <div class="card"><div class="k">Tunnel</div><div class="v" id="c-tunnel-kpi">·</div></div>
       <div class="card"><div class="k">Saved Snapshots</div><div class="v" id="c-snaps">0</div></div>
+    </div>
+
+    <div class="console-hero">
+      <div class="console-hero-copy">
+        <h2>Build in Studio.</h2>
+        <p>Connected peers, queued jobs, tunnel status, and agent tasks.</p>
+      </div>
     </div>
 
     <div class="toolbar">
@@ -302,7 +304,7 @@
               </select>
             </div>
           </div>
-          <canvas id="dungeon-canvas" width="520" height="185" style="width:100%;height:185px;background:#070a10;border:1px solid var(--border);border-radius:8px"></canvas>
+          <canvas id="dungeon-canvas" width="520" height="185" role="img" aria-label="Procedural dungeon preview. The generated layout description and warnings appear in the text beside this preview." style="width:100%;height:185px;background:#070a10;border:1px solid var(--border);border-radius:8px"></canvas>
           <div id="dungeon-meta" class="sub">Legend: <span style="color:#45e0a0">&#9632; spawn</span> · <span style="color:#8dc6af">&#9632; saferoom</span> · <span style="color:#ffc857">&#9632; treasure</span> · <span style="color:#5cc8ff">&#9632; puzzle</span> · <span style="color:#eb4b4b">&#9632; boss</span> · dashed = loop escape corridor</div>
         </div>
       </div>
@@ -537,6 +539,13 @@
 
       <div class="prompt-card">
         <div class="prompt-head">
+          <div><h3>MCP tool-list cost</h3><div class="sub">Live advertised catalog size from <code>/api/ops</code>. Use <code>--defer-tools</code> and <code>--toolsets</code> to keep it small for remote agents.</div></div>
+        </div>
+        <pre id="cfg-tool-cost">Reading tool-list cost…</pre>
+      </div>
+
+      <div class="prompt-card">
+        <div class="prompt-head">
           <div><h3><code>.mcp.json</code> / Cursor / Claude Desktop (Full Access)</h3><div class="sub">Full tool access (subject to authorization and peer availability) (multi-agent bus + tunnel ops + 3D viewport vision + 3D physics QA + .rbxlx + UI linter + LiveOps + sync)</div></div>
           <button class="primary sm" data-act="copyById" data-args='["cfg-json"]'>Copy</button>
         </div>
@@ -637,6 +646,7 @@
       </div>
       <div id="policy-risks"><span class="sub">Reading the posture report&hellip;</span></div>
       <div class="sub" id="policy-meta"></div>
+      <div class="sub" id="policy-presets" style="margin-top:6px">Launch presets: <code>server.py --preset safe</code> runs the read-only Inspector with gate <code>all</code>. <code>--preset balanced</code> uses scoped tokens with gate <code>destructive</code> (the remote-agent default). <code>--preset full</code> turns the gate off; only for a trusted local session. Explicit <code>--read-only</code> and <code>--require-confirm</code> flags win over the preset.</div>
     </div>
 
     <div class="grid">
@@ -823,7 +833,7 @@
     <div class="prompt-card" style="margin-bottom:14px">
       <div class="prompt-head">
         <div>
-          <h3>Feature quick-launcher <span class="pill info-pill">129 MCP tools</span></h3>
+          <h3>Feature quick-launcher <span class="pill info-pill">130 MCP tools</span></h3>
           <div class="sub">Preview selected UI, mesh, VFX, combat, camera and audio-generation tools here. The full catalog is available in Tool Runner; the new offline localization, Luau, DataStore, PNG, WAV and runtime-sample checks are grouped in Quality Bench.</div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">

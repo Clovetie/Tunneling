@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 
-AUTH_VERSION = "7.5.0"
+from _version import VERSION as AUTH_VERSION  # noqa: F401 (single source; see _version.py)
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "bridge_state"
 
 #: The demo credential that ships inside `ArenaBridge.lua` so an unconfigured
