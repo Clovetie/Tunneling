@@ -1,5 +1,17 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
+> **v8.1 note (2026-12-24):** the bridge is now `8.1.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: MCP Apps views (SEP-1865) — `capture_viewport`,
+> `record_playtest_frames`, and `workflow_board` results carry `_meta.ui` pointing at
+> self-contained `ui://arena/viewport.html` / `ui://arena/workflow.html` views that
+> Apps-capable hosts render in a sandboxed iframe (other clients get the usual
+> text/image results). Also: exact-duplicate CSS rules removed from the Control Center
+> and the direct-chat renderer rebuilt on DOM APIs instead of `innerHTML` (the other
+> dashboard sinks were audited and already escape their interpolations).
+> Current surface: **131 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
 > **v8.0 note (2026-12-24):** the bridge is now `8.0.0`, and so is the `ArenaBridge.lua`
 > Studio plugin. New: outbound webhooks for bus/tunnel events (HMAC-signed, managed via
 > `bridge_ops` webhook actions and `/api/webhooks`), `record_playtest_frames` motion

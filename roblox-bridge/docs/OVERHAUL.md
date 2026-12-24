@@ -140,6 +140,13 @@ Researched against the Dec 2026 ecosystem (built-in MCP `video_capture`/`save_pl
 - **Release mechanics:** 8.0.0 across `_version.py`, Lua, mock, facility, launcher/workflow stamps, docs current-claims, CONNECT v8 note, CHANGELOG. Historical dated notes retained. `docs/FACTS.md` regenerated (131 tools).
 - Deferred: `open_place`/`close_place` (no plugin API exists; headless Studio only), CSS dedup + dashboard innerHTML migration (unchanged from tranche 3 rationale), MCP Apps host-rendered UI (the Control Center is the UI).
 
+## v8.1.0 tranche: MCP Apps views, CSS dedupe, chat DOM migration (2026-12-24)
+
+- **MCP Apps (SEP-1865).** `capture_viewport`, `record_playtest_frames`, and `workflow_board` declare `_meta.ui.resourceUri`; two self-contained `ui://arena/*.html` views (mime `text/html;profile=mcp-app`) render images/board snapshots in Apps-capable hosts and refresh through the host's JSON-RPC bridge. The `io.modelcontextprotocol/ui` extension is advertised in `server/discover` + modern capabilities. Non-Apps clients are unaffected (metadata ignored; standard content returned). Templates contain no external references and set all dynamic text via `textContent`. Resources 14 → 16.
+- **CSS exact-duplicate dedupe.** A depth-aware scan found 11 top-level rules duplicated verbatim (including the second `:root`). Removing the *earlier* copy of an exact duplicate is cascade-identical by construction (the later identical rule still wins), so those were deleted; near-duplicates with different declarations and rules inside `@media`/`@keyframes` were left untouched. Brace balance and the deslop/harness gates verify the result; no browser visual check exists in this environment, which is why only the provably-safe subset was taken.
+- **innerHTML audit + chat migration.** The five highest-risk sinks (asset gallery, cloud icons, peers table, jobs table, bus tasks/agents) were audited line-by-line: every interpolation of bridge/peer data already goes through `esc()` or `actData()` JSON encoding, so no live hole was found. The direct-chat renderer (free text from any agent/operator) was migrated to DOM building with `textContent`, preserving structure/classes/styles; remaining sinks stay behind the escaping helpers.
+- **Release mechanics:** 8.1.0 across all stamps (same single-source + targeted-Lua process as 8.0.0), CONNECT v8.1 note, CHANGELOG entry, FACTS regenerated (131 tools / 16 resources).
+
 ## Next candidates (research pass, 2026-12-24)
 
 Ordered by evidence from the repo audit and the current MCP/Roblox ecosystem.

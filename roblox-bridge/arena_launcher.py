@@ -30,7 +30,7 @@ from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-LAUNCHER_VERSION = "8.0.0"
+LAUNCHER_VERSION = "8.1.0"
 DEFAULT_REPOSITORY = "Clovetie/Tunneling"
 UPDATE_TASK_NAME = "ArenaRobloxBridgeAutoUpdate"
 METADATA_FILE = ".arena-update.json"

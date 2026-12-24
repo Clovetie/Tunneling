@@ -40,7 +40,7 @@ class TestLauncherUpdater(unittest.TestCase):
 
     def test_branch_archive_is_verified_against_complete_git_tree(self):
         files = {
-            "roblox-bridge/server.py": b'VERSION = "8.0.0"\n',
+            "roblox-bridge/server.py": b'VERSION = "8.1.0"\n',
             "roblox-bridge/new.py": b"print('new')\n",
         }
         tree = {"tree": [{"type": "blob", "path": path, "sha": git_blob(data)}
@@ -60,7 +60,7 @@ class TestLauncherUpdater(unittest.TestCase):
             launcher.extract_verified_branch_archive(archive, self.tmp / "bad-stage", tree)
 
     def test_release_archive_checksum_and_manifest_are_required(self):
-        payload = b'VERSION = "8.0.0"\n'
+        payload = b'VERSION = "8.1.0"\n'
         archive = self.tmp / "release.zip"
         manifest = f"{hashlib.sha256(payload).hexdigest()}  roblox-bridge/server.py\n"
         with zipfile.ZipFile(archive, "w") as zf:
@@ -84,13 +84,13 @@ class TestLauncherUpdater(unittest.TestCase):
         (self.tmp / launcher.MANAGED_FILES_FILE).write_text("old.py\nroblox-bridge/server.py\n", encoding="utf-8")
 
         stage = self.tmp / "stage"
-        self.write_server(stage, "8.0.0")
+        self.write_server(stage, "8.1.0")
         (stage / "roblox-bridge" / "new.py").write_text("new", encoding="utf-8")
         managed = ["roblox-bridge/server.py", "roblox-bridge/new.py"]
         launcher.install_stage(self.tmp, stage, managed)
         self.assertEqual(token.read_text(), "keep-this-secret")
         self.assertEqual((self.tmp / "bridge_state" / "bus.json").read_text(), "state")
-        self.assertIn('8.0.0', (self.tmp / "roblox-bridge" / "server.py").read_text())
+        self.assertIn('8.1.0', (self.tmp / "roblox-bridge" / "server.py").read_text())
         self.assertFalse((self.tmp / "old.py").exists())
         self.assertIn("roblox-bridge/new.py", (self.tmp / launcher.MANAGED_FILES_FILE).read_text())
 
@@ -99,7 +99,7 @@ class TestLauncherUpdater(unittest.TestCase):
         token = self.tmp / "bridge.token"
         token.write_text("secret", encoding="utf-8")
         stage = self.tmp / "stage"
-        self.write_server(stage, "8.0.0")
+        self.write_server(stage, "8.1.0")
         (stage / "roblox-bridge" / "blocked").write_text("replacement", encoding="utf-8")
         (self.tmp / "roblox-bridge" / "blocked").mkdir()
         with self.assertRaises(OSError):
@@ -111,7 +111,7 @@ class TestLauncherUpdater(unittest.TestCase):
 
     def test_branch_check_reads_remote_revision_and_version(self):
         self.write_server(self.tmp, "7.0.0")
-        remote_source = base64.b64encode(b'VERSION = "8.0.0"\n').decode()
+        remote_source = base64.b64encode(b'VERSION = "8.1.0"\n').decode()
         responses = {
             "commits/main": {"sha": "a" * 40},
             "contents/roblox-bridge/server.py": {"content": remote_source},
@@ -121,16 +121,16 @@ class TestLauncherUpdater(unittest.TestCase):
         )
         plan = updater.check()
         self.assertTrue(plan["updateAvailable"])
-        self.assertEqual(plan["latestVersion"], "8.0.0")
+        self.assertEqual(plan["latestVersion"], "8.1.0")
         self.assertEqual(plan["source"], "branch-zip")
 
     def test_branch_apply_installs_only_after_verification_and_smoke_stage(self):
         self.write_server(self.tmp, "7.0.0")
         (self.tmp / "bridge.token").write_text("secret", encoding="utf-8")
-        files = {"roblox-bridge/server.py": b'VERSION = "8.0.0"\n', "README.md": b"new release\n"}
+        files = {"roblox-bridge/server.py": b'VERSION = "8.1.0"\n', "README.md": b"new release\n"}
         tree = {"tree": [{"type": "blob", "path": path, "sha": git_blob(data)} for path, data in files.items()]}
         plan = {"source": "branch-zip", "repository": launcher.DEFAULT_REPOSITORY,
-                "updateAvailable": True, "latestRevision": "b" * 40, "latestVersion": "8.0.0",
+                "updateAvailable": True, "latestRevision": "b" * 40, "latestVersion": "8.1.0",
                 "channel": "branch"}
 
         def fake_download(_url, destination, _timeout):
@@ -142,7 +142,7 @@ class TestLauncherUpdater(unittest.TestCase):
                                         fetch_json=lambda _url, _timeout: tree)
         result = updater.apply(plan, smoke=False)
         self.assertTrue(result["changed"])
-        self.assertEqual(result["installedVersion"], "8.0.0")
+        self.assertEqual(result["installedVersion"], "8.1.0")
         self.assertEqual((self.tmp / "bridge.token").read_text(), "secret")
         self.assertEqual((self.tmp / "README.md").read_text(), "new release\n")
         self.assertEqual(launcher._metadata(self.tmp)["revision"], "b" * 40)
@@ -158,7 +158,7 @@ class TestLauncherUpdater(unittest.TestCase):
             "ls-remote": SimpleNamespace(stdout="b" * 40 + "\trefs/heads/main\n"),
         }
         run = lambda cmd, cwd=None, timeout=120, check=True: responses[cmd[1]]  # noqa: E731
-        fetch = lambda _url, _timeout: {"content": base64.b64encode(b'VERSION = "8.0.0"\n').decode()}  # noqa: E731
+        fetch = lambda _url, _timeout: {"content": base64.b64encode(b'VERSION = "8.1.0"\n').decode()}  # noqa: E731
         plan = launcher.ArenaUpdater(self.tmp, run=run, fetch_json=fetch).check()
         self.assertTrue(plan["updateAvailable"])
         responses["status"] = SimpleNamespace(stdout=" M server.py\n")
@@ -209,8 +209,8 @@ class TestLauncherUpdater(unittest.TestCase):
         run.assert_not_called()
 
     def test_current_stage_compiles_and_bridge_health_smoke_succeeds(self):
-        version = launcher.validate_stage(ROOT, expected_version="8.0.0", smoke=True)
-        self.assertEqual(version, "8.0.0")
+        version = launcher.validate_stage(ROOT, expected_version="8.1.0", smoke=True)
+        self.assertEqual(version, "8.1.0")
 
     def test_double_click_wrappers_are_present_and_do_not_store_tokens(self):
         start = (ROOT / "Start Arena Bridge.cmd").read_text(encoding="utf-8")

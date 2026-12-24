@@ -1102,7 +1102,7 @@ check('workflow canvas minimap and bounded layout export/import work safely', ()
 const fac = ctx.Facility;
 
 check('Facility starts lazy and stops polling when deactivated via showTab', () => {
-  assert(fac && fac.VERSION === '8.0.0', 'window.Facility version missing');
+  assert(fac && fac.VERSION === '8.1.0', 'window.Facility version missing');
   assert(fac.state.active === false && fac.state.mounted === false, 'Facility polled or mounted before tab activation');
   fac.activate(false);
   assert(fac.state.mounted === false && fac.state.timer === null, 'activate(false) must leave Facility unmounted and stopped');

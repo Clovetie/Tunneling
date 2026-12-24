@@ -248,7 +248,9 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `studio://console`, `studio://selection`, `studio://survey`, `studio://bus`,
   `studio://ops`, `studio://audit`, `studio://jobs`, `studio://studios`,
   `studio://handoff`, `mcp://kit/integrity`, `mcp://bridge/policy`,
-  `mcp://server-card.json`; templates `studio://scripts/{path}`,
+  `mcp://server-card.json`,
+  `ui://arena/viewport.html`, `ui://arena/workflow.html` (MCP Apps views for
+  hosts that render them; plain clients just read them as HTML); templates `studio://scripts/{path}`,
   `studio://instance/{path}`, `skill://{name}`. Prefer one resource read over
   three tool calls when it covers them (bus, policy, integrity, handoff).
 - Snapshots/sync: `manage_snapshots`, `drift_and_sync`, `undo_redo`.

@@ -100,6 +100,16 @@ META_SUBSCRIPTION_ID = "io.modelcontextprotocol/subscriptionId"
 META_RELATED_TASK = "io.modelcontextprotocol/related-task"
 #: The official tasks extension (SEP-2663) is announced under `extensions`.
 TASKS_EXTENSION_KEY = "io.modelcontextprotocol/tasks"
+#: MCP Apps extension (SEP-1865): tool results may declare a `ui://` view the
+#: host renders in a sandboxed iframe. Templates are static; data arrives
+#: through tool results, never baked into the HTML.
+UI_EXTENSION_KEY = "io.modelcontextprotocol/ui"
+UI_MIME_TYPE = "text/html;profile=mcp-app"
+
+UI_TEMPLATES = {
+    "ui://arena/viewport.html": '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Arena viewport</title>\n<style>\nbody{margin:0;font:13px/1.5 system-ui,sans-serif;background:#0b0d10;color:#e8eaed;padding:12px}\nbutton{background:#1a1f26;color:#e8eaed;border:1px solid #333b46;border-radius:8px;padding:6px 12px;cursor:pointer}\nimg{max-width:100%;border:1px solid #262b33;border-radius:8px;background:#070a10}\npre{white-space:pre-wrap;color:#9aa1ab;font-size:12px}\n.hint{color:#9aa1ab;font-size:11px;margin-top:6px}\n</style>\n</head>\n<body>\n<button id="refresh" type="button">Capture again</button>\n<div style="margin-top:10px">\n<img id="shot" alt="Studio viewport capture" hidden>\n<pre id="notes">Waiting for the first capture result…</pre>\n</div>\n<div class="hint">Arena MCP Apps view. Refresh recaptures through the host.</div>\n<script>\n(function(){\n  var pending = {};\n  function scan(node, out){\n    if(!node || typeof node !== \'object\') return;\n    if(node.type === \'image\' && typeof node.data === \'string\') out.image = node.data;\n    if(typeof node._mcp_image_png_b64 === \'string\') out.image = node._mcp_image_png_b64;\n    if(typeof node.firstFrameB64 === \'string\' && !out.image) out.image = node.firstFrameB64;\n    if(node.type === \'text\' && typeof node.text === \'string\') out.texts.push(node.text);\n    if(Array.isArray(node.content)) node.content.forEach(function(c){ scan(c, out); });\n    if(node.structuredContent) scan(node.structuredContent, out);\n    if(node.result) scan(node.result, out);\n  }\n  function render(payload){\n    var out = {image:null, texts:[]};\n    scan(payload, out);\n    var img = document.getElementById(\'shot\');\n    var notes = document.getElementById(\'notes\');\n    if(out.image){ img.hidden = false; img.src = \'data:image/png;base64,\' + out.image; }\n    notes.textContent = out.texts.join(\'\\n\') ||\n      (out.image ? \'\' : \'No image in this result yet. Call capture_viewport or record_playtest_frames.\');\n  }\n  function send(msg){\n    if(window.parent && window.parent !== window) window.parent.postMessage(msg, \'*\');\n  }\n  function callTool(name, args){\n    var id = \'arena-\' + Date.now() + \'-\' + Math.random().toString(36).slice(2, 8);\n    return new Promise(function(resolve){\n      pending[id] = resolve;\n      send({jsonrpc:\'2.0\', id:id, method:\'tools/call\',\n            params:{name:name, arguments:args || {}}});\n      setTimeout(function(){\n        if(pending[id]){ delete pending[id]; resolve(null); }\n      }, 60000);\n    });\n  }\n  window.addEventListener(\'message\', function(ev){\n    var d = ev.data || {};\n    if(d && d.jsonrpc === \'2.0\' && d.id !== undefined && pending[String(d.id)]){\n      var resolve = pending[String(d.id)];\n      delete pending[String(d.id)];\n      resolve(d);\n      return;\n    }\n    if(d && d.method && d.method.indexOf(\'tool-result\') >= 0) render(d.params);\n  });\n  send({jsonrpc:\'2.0\', id:\'ui-init-1\', method:\'ui/initialize\',\n        params:{protocolVersion:\'2026-01-26\', capabilities:{},\n                clientInfo:{name:\'arena-viewport-view\', version:\'1.0.0\'}}});\n  setTimeout(function(){\n    send({jsonrpc:\'2.0\', method:\'ui/notifications/initialized\', params:{}});\n  }, 300);\n  document.getElementById(\'refresh\').addEventListener(\'click\', function(){\n    callTool(\'capture_viewport\', {}).then(function(resp){ if(resp) render(resp); });\n  });\n})();\n</script>\n</body>\n</html>\n',
+    "ui://arena/workflow.html": '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1">\n<title>Arena workflow</title>\n<style>\nbody{margin:0;font:13px/1.5 system-ui,sans-serif;background:#0b0d10;color:#e8eaed;padding:12px}\nbutton{background:#1a1f26;color:#e8eaed;border:1px solid #333b46;border-radius:8px;padding:6px 12px;cursor:pointer}\nh3{font-size:12px;color:#9aa1ab;margin:12px 0 4px;text-transform:uppercase;letter-spacing:.4px}\nul{margin:0;padding-left:18px}\npre{white-space:pre-wrap;color:#9aa1ab;font-size:12px}\n.hint{color:#9aa1ab;font-size:11px;margin-top:8px}\n</style>\n</head>\n<body>\n<button id="refresh" type="button">Refresh board</button>\n<div id="stage"><pre>Waiting for the first board snapshot…</pre></div>\n<div class="hint">Arena MCP Apps view. Refresh reloads through the host.</div>\n<script>\n(function(){\n  var pending = {};\n  function section(stage, title, rows){\n    var h = document.createElement(\'h3\');\n    h.textContent = title;\n    stage.appendChild(h);\n    var ul = document.createElement(\'ul\');\n    rows.forEach(function(row){\n      var li = document.createElement(\'li\');\n      li.textContent = row;\n      ul.appendChild(li);\n    });\n    stage.appendChild(ul);\n  }\n  function taskRow(t){\n    return (t.title || t.id || \'(untitled)\') +\n      (t.assignee ? \' · \' + t.assignee : \'\') +\n      (t.status ? \' · \' + t.status : \'\');\n  }\n  function render(payload){\n    var sc = payload || {};\n    if(sc.result) sc = sc.result;\n    if(sc.structuredContent) sc = sc.structuredContent;\n    var stage = document.getElementById(\'stage\');\n    while(stage.firstChild) stage.removeChild(stage.firstChild);\n    var lanes = sc.lanes || (sc.board && sc.board.lanes) || [];\n    lanes.forEach(function(lane){\n      var tasks = lane.tasks || lane.items || [];\n      section(stage, String(lane.name || lane.id || \'Lane\') + \' (\' + tasks.length + \')\',\n              tasks.map(taskRow));\n    });\n    if(!lanes.length && Array.isArray(sc.tasks)){\n      section(stage, \'Tasks (\' + sc.tasks.length + \')\', sc.tasks.map(taskRow));\n    }\n    if(Array.isArray(sc.agents) && sc.agents.length){\n      section(stage, \'Agents (\' + sc.agents.length + \')\', sc.agents.map(function(a){\n        return (a.name || a.id || \'(agent)\') + \' · \' + (a.status || \'\');\n      }));\n    }\n    if(!stage.firstChild){\n      var pre = document.createElement(\'pre\');\n      pre.textContent = JSON.stringify(sc, null, 2).slice(0, 4000);\n      stage.appendChild(pre);\n    }\n  }\n  function send(msg){\n    if(window.parent && window.parent !== window) window.parent.postMessage(msg, \'*\');\n  }\n  function callTool(name, args){\n    var id = \'arena-\' + Date.now() + \'-\' + Math.random().toString(36).slice(2, 8);\n    return new Promise(function(resolve){\n      pending[id] = resolve;\n      send({jsonrpc:\'2.0\', id:id, method:\'tools/call\',\n            params:{name:name, arguments:args || {}}});\n      setTimeout(function(){\n        if(pending[id]){ delete pending[id]; resolve(null); }\n      }, 60000);\n    });\n  }\n  window.addEventListener(\'message\', function(ev){\n    var d = ev.data || {};\n    if(d && d.jsonrpc === \'2.0\' && d.id !== undefined && pending[String(d.id)]){\n      var resolve = pending[String(d.id)];\n      delete pending[String(d.id)];\n      resolve(d);\n      return;\n    }\n    if(d && d.method && d.method.indexOf(\'tool-result\') >= 0) render(d.params);\n  });\n  send({jsonrpc:\'2.0\', id:\'ui-init-1\', method:\'ui/initialize\',\n        params:{protocolVersion:\'2026-01-26\', capabilities:{},\n                clientInfo:{name:\'arena-workflow-view\', version:\'1.0.0\'}}});\n  setTimeout(function(){\n    send({jsonrpc:\'2.0\', method:\'ui/notifications/initialized\', params:{}});\n  }, 300);\n  document.getElementById(\'refresh\').addEventListener(\'click\', function(){\n    callTool(\'workflow_board\', {action:\'board\'}).then(function(resp){\n      if(resp) render(resp);\n    });\n  });\n})();\n</script>\n</body>\n</html>\n',
+}
 #: Trace-context keys (SEP-414): forward the caller's spans into the audit chain.
 TRACE_META_KEYS = ("traceparent", "tracestate", "baggage")
 
@@ -2678,6 +2688,8 @@ TOOL_SPECS = [
             },
         },
         "annotations": _ann("Capture Visual 3D Viewport + HUD PNG", read_only=False, destructive=False, idempotent=True),
+        "_meta": {"ui": {"resourceUri": "ui://arena/viewport.html",
+                         "visibility": ["model", "app"]}},
     },
     {
         "name": "export_geometry",
@@ -2965,6 +2977,8 @@ TOOL_SPECS = [
             "additionalProperties": False,
         },
         "annotations": _ann("Record Playtest Frames", read_only=True, destructive=False, idempotent=True),
+        "_meta": {"ui": {"resourceUri": "ui://arena/viewport.html",
+                         "visibility": ["model", "app"]}},
     },
     {
         "name": "open_cloud_action",
@@ -3139,6 +3153,8 @@ TOOL_SPECS = [
             },
         },
         "annotations": _ann("Workflow Canvas: board, push, pull", read_only=False, destructive=False, idempotent=False),
+        "_meta": {"ui": {"resourceUri": "ui://arena/workflow.html",
+                         "visibility": ["model", "app"]}},
     },
     {
         "name": "workflow_brief",
@@ -7000,6 +7016,20 @@ RESOURCES = [
         "description": "Machine-readable MCP Server Card metadata describing supported protocol versions, transports, capabilities, and auth requirements.",
         "mimeType": "application/json",
     },
+    {
+        "uri": "ui://arena/viewport.html",
+        "name": "Arena Viewport View (MCP Apps)",
+        "title": "Arena Viewport View",
+        "description": "Sandboxed-HTML view for capture_viewport / record_playtest_frames results (SEP-1865). Hosts without MCP Apps ignore it and use the standard image/text content.",
+        "mimeType": UI_MIME_TYPE,
+    },
+    {
+        "uri": "ui://arena/workflow.html",
+        "name": "Arena Workflow View (MCP Apps)",
+        "title": "Arena Workflow View",
+        "description": "Sandboxed-HTML view for workflow_board snapshots (SEP-1865). Hosts without MCP Apps ignore it and use the standard structured content.",
+        "mimeType": UI_MIME_TYPE,
+    },
 ]
 
 RESOURCE_TEMPLATES = [
@@ -7404,6 +7434,9 @@ def kit_integrity_cached_report(max_age: float = KIT_INTEGRITY_CACHE_SECONDS) ->
 
 
 def read_mcp_resource(client: BridgeClient, uri: str) -> dict:
+    if uri in UI_TEMPLATES:
+        return {"contents": [{"uri": uri, "mimeType": UI_MIME_TYPE,
+                               "text": UI_TEMPLATES[uri]}]}
     if uri == "mcp://server-card.json":
         read_only = bool(client.read_only) if client is not None else False
         auth_req = True
@@ -14820,7 +14853,10 @@ class MCPDispatcher:
             "prompts": {"listChanged": False},
             "completions": {},
             "subscriptions": {"types": list(SUBSCRIPTION_TYPES)},
-            "extensions": {TASKS_EXTENSION_KEY: {"requests": {"tools": {"call": {}}}, "cancel": {}}},
+            "extensions": {
+                TASKS_EXTENSION_KEY: {"requests": {"tools": {"call": {}}}, "cancel": {}},
+                UI_EXTENSION_KEY: {"mimeTypes": [UI_MIME_TYPE]},
+            },
             # Kept for clients that still read the 2025-11-25 capability name.
             "tasks": {
                 "cancel": {},
@@ -14891,6 +14927,11 @@ class MCPDispatcher:
                     "name": TASKS_EXTENSION_KEY,
                     "version": "1.0",
                     "methods": ["tasks/get", "tasks/update", "tasks/cancel"],
+                },
+                {
+                    "name": UI_EXTENSION_KEY,
+                    "version": "2026-01-26",
+                    "mimeTypes": [UI_MIME_TYPE],
                 }
             ],
             "subscriptions": {

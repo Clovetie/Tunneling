@@ -3723,23 +3723,46 @@ async function refreshDirectChat(){
         : `Direct Live (${msgs.length})`;
     }
     if(!msgs.length){
-      box.innerHTML = '<div class="sub">No direct chat messages yet. Send a message below to inject it directly into the agent&rsquo;s active tool loop.</div>';
+      const emptyMsg = document.createElement('div');
+      emptyMsg.className = 'sub';
+      emptyMsg.textContent = 'No direct chat messages yet. Send a message below to inject it directly into the agent\u2019s active tool loop.';
+      box.appendChild(emptyMsg);
       return;
     }
-    box.innerHTML = msgs.map(m => {
+    while(box.firstChild) box.removeChild(box.firstChild);
+    msgs.forEach(m => {
       const isOp = m.role === 'operator';
       const status = isOp
-        ? (m.repliedByAgent ? '✓ Replied by Agent' : (m.deliveredToAgent ? `✓ Delivered (${m.deliveredVia || 'tool'})` : '⏳ Queued for next tool call'))
+        ? (m.repliedByAgent ? '✓ Replied by Agent' : (m.deliveredToAgent ? '✓ Delivered (' + (m.deliveredVia || 'tool') + ')' : '⏳ Queued for next tool call'))
         : '✓ Agent Reply';
-      const pinBadge = m.pinned ? ' <span class="pill ro" style="font-size:10px;padding:1px 5px">PINNED</span>' : '';
-      return `<div style="padding:6px 8px;margin-bottom:6px;border-radius:6px;background:${isOp ? 'rgba(56,189,248,0.10)' : 'rgba(52,211,153,0.10)'};border-left:3px solid ${isOp ? '#38bdf8' : '#34d399'}">
-        <div style="display:flex;justify-content:space-between;font-size:11px">
-          <strong>${esc(m.sender || (isOp ? 'Operator' : 'Agent'))}${pinBadge}</strong>
-          <span class="sub">${esc(status)}</span>
-        </div>
-        <div style="margin-top:3px;color:#e2e8f0">${esc(m.text)}</div>
-      </div>`;
-    }).join('');
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'padding:6px 8px;margin-bottom:6px;border-radius:6px;background:' +
+        (isOp ? 'rgba(56,189,248,0.10)' : 'rgba(52,211,153,0.10)') +
+        ';border-left:3px solid ' + (isOp ? '#38bdf8' : '#34d399');
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;justify-content:space-between;font-size:11px';
+      const strong = document.createElement('strong');
+      strong.textContent = m.sender || (isOp ? 'Operator' : 'Agent');
+      if(m.pinned){
+        const pin = document.createElement('span');
+        pin.className = 'pill ro';
+        pin.style.cssText = 'font-size:10px;padding:1px 5px';
+        pin.textContent = 'PINNED';
+        strong.appendChild(document.createTextNode(' '));
+        strong.appendChild(pin);
+      }
+      const statusEl = document.createElement('span');
+      statusEl.className = 'sub';
+      statusEl.textContent = status;
+      head.appendChild(strong);
+      head.appendChild(statusEl);
+      const body = document.createElement('div');
+      body.style.cssText = 'margin-top:3px;color:#e2e8f0';
+      body.textContent = m.text || '';
+      wrap.appendChild(head);
+      wrap.appendChild(body);
+      box.appendChild(wrap);
+    });
     box.scrollTop = box.scrollHeight;
   } catch(_){}
 }

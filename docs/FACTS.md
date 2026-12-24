@@ -12,13 +12,13 @@ plugin against a 6.1.0 one, and 20 prefabs against 36.
 
 | Fact | Value | Source |
 |---|---|---|
-| `bridgeVersion` | 8.0.0 | `_version.py` VERSION (imported by every Python module stamp) |
-| `pluginVersion` | 8.0.0 | `ArenaBridge.lua` PLUGIN_VERSION |
-| `versionStamps` | ArenaBridge.lua 8.0.0, _version.py 8.0.0, mock_studio.py 8.0.0 | every version literal in the release |
+| `bridgeVersion` | 8.1.0 | `_version.py` VERSION (imported by every Python module stamp) |
+| `pluginVersion` | 8.1.0 | `ArenaBridge.lua` PLUGIN_VERSION |
+| `versionStamps` | ArenaBridge.lua 8.1.0, _version.py 8.1.0, mock_studio.py 8.1.0 | every version literal in the release |
 | `tools` | 131 | `len(mcp_core.TOOL_SPECS)` |
-| `resources` | 14 | `len(mcp_core.RESOURCES)` |
+| `resources` | 16 | `len(mcp_core.RESOURCES)` |
 | `resourceTemplates` | 3 | `len(mcp_core.RESOURCE_TEMPLATES)` |
-| `resourceUris` | studio://state, studio://peers, studio://console, studio://selection, studio://survey, studio://bus, studio://ops, studio://audit, studio://jobs, studio://studios, studio://handoff, mcp://kit/integrity, mcp://bridge/policy, mcp://server-card.json | `mcp_core.RESOURCES` |
+| `resourceUris` | studio://state, studio://peers, studio://console, studio://selection, studio://survey, studio://bus, studio://ops, studio://audit, studio://jobs, studio://studios, studio://handoff, mcp://kit/integrity, mcp://bridge/policy, mcp://server-card.json, ui://arena/viewport.html, ui://arena/workflow.html | `mcp_core.RESOURCES` |
 | `templateUris` | studio://scripts/{path}, studio://instance/{path}, skill://{name} | `mcp_core.RESOURCE_TEMPLATES` |
 | `prompts` | 16 | `len(mcp_core.PROMPTS)` |
 | `promptNames` | arena_entry, build_entry, research_entry, ops_entry, fleet_entry, no_pc_entry, survey_and_architecture, safe_module_edit, automated_playtest_debug, sync_repo_package, multi_agent_handoff, bus_standup, security_review, kit_integrity_triage, testez_first_workflow, task_triage | `mcp_core.PROMPTS` |

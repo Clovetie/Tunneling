@@ -4,6 +4,18 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.1.0 (2026-12-24)
+
+### Added
+- **MCP Apps views (SEP-1865)** — `capture_viewport`, `record_playtest_frames`, and `workflow_board` now declare `_meta.ui.resourceUri` pointing at self-contained `ui://arena/viewport.html` and `ui://arena/workflow.html` views (mime `text/html;profile=mcp-app`, advertised via the `io.modelcontextprotocol/ui` extension in `server/discover` and modern capabilities). Apps-capable hosts render the views in a sandboxed iframe beside the chat; the viewport view shows the captured image and refreshes through the host, the workflow view renders board lanes/agents and refreshes. Hosts without MCP Apps ignore the metadata and receive the standard text/image/structured results. Resources count is now 16. Templates are static HTML with no external references; all dynamic strings are set via `textContent`.
+
+### Changed
+- **Control Center CSS deduplication** — 11 exact-duplicate top-level rules (including the duplicated `:root` token block) removed by deleting the earlier copy of each pair, which is cascade-identical by construction; the later rule still wins. Near-duplicates with different declarations were left alone.
+- **Direct-chat renderer rebuilt without `innerHTML`** — operator/agent messages are now DOM-built with `textContent` (structure, classes, and inline styles preserved). The remaining dashboard `innerHTML` sinks were audited in this pass: every interpolation of bridge/peer data already goes through `esc()` or `actData()` JSON encoding, so they stay as defense-in-depth rather than behaviour changes.
+
+### Compatibility notes
+- Release stamps move to `8.1.0` (bridge, plugin, mock, launcher, workflow, facility). No tool or schema changes; MCP Apps metadata is additive and ignored by non-Apps clients.
+
 ## 8.0.0 (2026-12-24)
 
 ### Added

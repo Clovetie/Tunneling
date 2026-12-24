@@ -210,7 +210,7 @@ class TestTunnelDoctor(unittest.TestCase):
         state = self._state()
         state.tunnel.public_url = "https://example.trycloudflare.com"
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.0.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.1.0)"})
         doctor = state.tunnel_report()["doctor"]
         self.assertTrue(doctor["publicReady"])
         health = next(c for c in doctor["checks"] if c["id"] == "publicHealth")
@@ -224,7 +224,7 @@ class TestTunnelDoctor(unittest.TestCase):
     def test_quick_tunnel_url_stability_warns_about_rotation(self):
         state = self._state()
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.0.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.1.0)"})
         state.tunnel.public_url = "https://example-quick.trycloudflare.com"
         checks = {c["id"]: c for c in state.tunnel_report()["doctor"]["checks"]}
         self.assertIn("urlStability", checks)
@@ -539,6 +539,61 @@ class TestBridgeOpsFeedbackV8(unittest.TestCase):
                            "events": ["task_created"], "secret": "k"})
         self.assertEqual(captured["path"], "/api/webhooks")
         self.assertEqual(captured["body"]["action"], "add")
+
+
+class TestMcpAppsV81(unittest.TestCase):
+    """v8.1: MCP Apps (SEP-1865) ui:// views + tool _meta + advertisement."""
+
+    def test_ui_resources_registered_with_app_mime_type(self):
+        ui = [r for r in mcp_core.RESOURCES if r["uri"].startswith("ui://")]
+        self.assertEqual({r["uri"] for r in ui},
+                         {"ui://arena/viewport.html", "ui://arena/workflow.html"})
+        for entry in ui:
+            self.assertEqual(entry["mimeType"], "text/html;profile=mcp-app")
+
+    def test_ui_templates_are_self_contained_html5(self):
+        for uri, html in mcp_core.UI_TEMPLATES.items():
+            self.assertTrue(html.startswith("<!DOCTYPE html>"), uri)
+            self.assertIn("postMessage", html, uri)
+            self.assertIn("ui/initialize", html, uri)
+            self.assertNotIn("http://", html, uri)
+            self.assertNotIn("https://", html, uri)
+            self.assertNotIn("src=", html, uri)
+
+    def test_read_resource_serves_templates(self):
+        for uri, html in mcp_core.UI_TEMPLATES.items():
+            out = mcp_core.read_mcp_resource(StubClient(), uri)
+            item = out["contents"][0]
+            self.assertEqual(item["uri"], uri)
+            self.assertEqual(item["mimeType"], "text/html;profile=mcp-app")
+            self.assertEqual(item["text"], html)
+
+    def test_tools_declare_ui_meta(self):
+        expected = {
+            "capture_viewport": "ui://arena/viewport.html",
+            "record_playtest_frames": "ui://arena/viewport.html",
+            "workflow_board": "ui://arena/workflow.html",
+        }
+        by_name = {t["name"]: t for t in mcp_core.TOOL_SPECS}
+        for name, uri in expected.items():
+            meta = by_name[name].get("_meta") or {}
+            self.assertEqual((meta.get("ui") or {}).get("resourceUri"), uri, name)
+            self.assertEqual((meta.get("ui") or {}).get("visibility"),
+                             ["model", "app"], name)
+        plain = by_name["get_studio_state"]
+        self.assertNotIn("_meta", plain)
+
+    def test_discover_and_capabilities_advertise_ui_extension(self):
+        dispatcher = MCPDispatcherStub()
+        disc = dispatcher.discover_result()
+        names = [e["name"] for e in disc["extensions"]]
+        self.assertIn(mcp_core.UI_EXTENSION_KEY, names)
+        ui_entry = next(e for e in disc["extensions"]
+                        if e["name"] == mcp_core.UI_EXTENSION_KEY)
+        self.assertIn("text/html;profile=mcp-app", ui_entry["mimeTypes"])
+        caps = dispatcher.capabilities(modern=True)
+        self.assertEqual(caps["extensions"][mcp_core.UI_EXTENSION_KEY]["mimeTypes"],
+                         ["text/html;profile=mcp-app"])
 
 
 if __name__ == "__main__":
