@@ -113,12 +113,106 @@ This is an incremental plan, not a statement that the whole connector has been a
 - **Tunnel doctor + controls.** `BridgeState.tunnel_report()` now attaches a `doctor` checklist (credential, binary, named token, public health, CORS, gate posture, bind) with pass/warn/fail and `publicReady`; `/api/ops` serves the same report instead of raw manager status, so the panel, CLI, and API cannot disagree. The Operations tunnel card gains a Probe button and an Auto/HTTP/2/QUIC protocol select for start/restart, and its meta line surfaces the worst doctor finding. No token material appears in any doctor field.
 - Limits: deferral reveal is per-dispatcher-process (a stdio client and the HTTP bridge keep separate revealed sets); clients that ignore `tools/list_changed` need the flag off. Property suggestions are offline vocabulary matching, verified with stub jobs, not against a live Studio class. The tunnel doctor's public-health item trusts the supervisor's existing verified-URL probe; no new network call was added.
 
-## Next candidates
+## Next candidates (research pass, 2026-12-24)
 
-1. Continue auditing remaining tool schemas and action-specific classifications, including runtime side effects and REST/stdio parity; add targeted regression tests before changing compatibility-sensitive paths.
-2. Validate the opt-in diagnostic ping against authorized Studio peers and plugin-folder discovery on supported Windows/macOS hosts; keep this separate from the offline/mock CI claims.
-3. Validate onboarding and streaming guidance against real-world workflows where authorized; extend only after identifying non-duplicative gaps.
-4. Assess larger skill-reference search pagination and semantic/multilingual discovery without weakening the existing bounded local-file safeguards.
-5. Run live acceptance separately with the user's permission: test representative Studio versions, device inputs, multi-client behavior, latency and rollback. Offline and mock tests do not establish those results.
+Ordered by evidence from the repo audit and the current MCP/Roblox ecosystem.
+Effort: S = hours, M = a day-scale change with tests, L = multi-day refactor.
+
+### Systematic
+
+1. **Named toolsets + a published token budget (M).** Measured `tools/list`
+   payload: 129 tools = 200,110 chars (~50k tokens by chars/4), of which
+   descriptions are 47,391 chars and input schemas 123,364. `--defer-tools`
+   core is 39,937 chars (~10k tokens); Inspector is 148,685. Next step is the
+   GitHub-server pattern: `--toolsets` presets (core/studio/build/qa/web/
+   media/ops) intersecting like Inspector filtering, an estimated
+   `toolListTokens` in `server/discover`, a cost readout in the MCP Setup
+   pane, and a description diet for the largest specs (`agent_bus` 7,384
+   chars JSON, `workflow_board` 5,901, `virtual_studio` 5,545).
+2. **Permission presets (S-M).** Roblox's built-in server now ships per-game
+   Safe/Balanced/Full presets (Dec 2026). Map the same three bundles onto
+   machinery that already exists here: Safe = Inspector read-only + gate
+   `all`, Balanced = scoped tokens + gate `destructive`, Full = gate `off`
+   with the existing loud warnings. Ship as `setup.py`/server launch presets
+   and dashboard policy actions, not a new policy engine.
+3. **`save_place` tool, probe-first (M).** The built-in server added
+   `save_place` (Nov 2026); this bridge has no equivalent. Follow the
+   `playtest_capabilities` pattern: probe whether the plugin's DataModel
+   exposes a save call in this Studio build, expose the tool only behind
+   that probe, and classify it like other writes. Built-in-only neighbors
+   (`submit_feedback`, generation tools) stay out of scope.
+4. **Unknown-outcome semantics for cloud writes (M).** Chrrxs' monetization
+   tools return `create_outcome_unknown` + `retry_after` when a create times
+   out, instead of inviting a duplicate retry. Apply the same contract to
+   `open_cloud_action` publish/upload paths and image publishing: idempotency
+   keys where the API allows, unique artifact filenames on collision (the
+   profiler-capture lesson), and a structured `outcome` field on partial
+   failures.
+5. **Single-source Python version stamps (M).** `7.5.0` appears 75 times
+   across 20 files; the agreement test catches drift but every bump is a
+   20-file edit. Centralize Python modules on one `_version.py` import; keep
+   the Lua plugin and docs stamped (the plugin ships standalone) and keep
+   the agreement test over those surfaces.
+6. **Plugin poll backoff (S).** The plugin long-polls at a fixed 0.5 s idle
+   interval (8 s server wait, capped 15 s). Add idle backoff with jitter so
+   an idle Studio does not spin requests, mirroring the tunnel supervisor's
+   decorrelated backoff. Push transports remain gated on Studio networking
+   capabilities; probe before promising.
+7. **Decompose the two monoliths (L).** `execute_tool` is 1,125 lines;
+   `make_http_handler` is 1,828 (with `do_GET`/`do_POST` at 615/528), and
+   `test_bridge_mcp.py` is 13,236 lines. Extract per-domain dispatch tables
+   and split the test file by domain behind the same `make` targets; add a
+   CI coverage ratchet with a dev-only coverage tool (runtime stays
+   stdlib-only). No behavior change is the acceptance bar.
+8. **Tunnel doctor: URL stability item (S).** Quick tunnels rotate URLs on
+   restart; the doctor should say so explicitly (flavor + named vs quick)
+   next to the existing checks, so an MCP config handed to a remote agent
+   does not silently point at a dead hostname.
+
+### Visual
+
+1. **Overview KPI top zone (S-M).** Dashboard best practice is a 5-second
+   test: headline status first, detail below. The Overview pane leads with
+   product copy; put four KPI cards first (peers online, queue depth,
+   tunnel doctor worst item, jobs/errors) with tabular numbers, demote the
+   hero copy under them. `font-variant-numeric: tabular-nums` exists in 4
+   dashboard rules and 0 chat rules; apply it to every metric.
+2. **Type scale tokens (M).** `dashboard.css` uses 30 distinct font sizes
+   including 7 px (`.facility-history-result`) and 8-9 px facility labels.
+   Collapse to a token scale (11/12.5/14/18/24), floor labels at 10 px, and
+   run the same pass over `chat.css` (13 sizes) and the plugin DockWidget
+   (8-9 px metric titles).
+3. **Accessibility pack (S).** Contrast already passes WCAG AA on the token
+   pairs measured (muted on panel 6.9:1, red 4.85:1). Remaining gaps:
+   `scroll-margin-top` for focus targets under the sticky header (WCAG 2.2
+   focus-not-obscured; currently 0 usages), `role="img"` + label + text
+   alternative for the dungeon `canvas` (workflow cards already carry
+   aria-labels), 36 px minimum targets under `pointer: coarse` (sm buttons
+   are 29 px desktop / 32 px mobile; WCAG AA floor is 24 px), and a
+   `forced-colors` block for Windows High Contrast.
+4. **CSS consolidation, opportunistic (L).** `:root` is defined twice
+   (lines 1 and 563), base rules repeat in late override layers (`button`
+   at lines 52 and 899), and 13 distinct `max-width` breakpoints are in use.
+   Consolidate pane-by-pane behind the harness, keeping every pinned
+   selector and media string; do not attempt a big-bang rewrite.
+5. **Inline-style budget + innerHTML migration (M).** 188 `style="`
+   attributes in `index.html`: add a must-not-grow budget to
+   `check_ui_slop.py`, then migrate panes opportunistically. `dashboard.js`
+   still has 36 `innerHTML` sinks while `facility.js`, `chat.js`, and
+   `workflow_canvas.js` are at zero; migrate the remaining dashboard sinks
+   to textContent/DOM building pane-by-pane with harness coverage.
+6. **Plugin DockWidget legibility (S).** Metric titles at 8 px and
+   subtitles at 9 px are below comfortable Studio-panel sizes; raise to a
+   10 px floor and keep the 36-40 px action heights. Compile/globals
+   verified only, as before.
+
+### Kept separate
+
+- Live acceptance with the user's permission: representative Studio
+  versions, device inputs, multi-client behavior, tunnel latency, and
+  rollback. Offline and mock tests do not establish those results.
+- Deliberate non-goals remain as recorded in ECOSYSTEM.md (replacing the
+  built-in server, profiler capture, git place mirror) unless a future
+  probe changes the evidence.
 
 For every phase: retain MCP protocol compatibility, read-only enforcement, confirmation gates, peer routing, test coverage and clear rollback. Never edit a live place or production data without authorization.
