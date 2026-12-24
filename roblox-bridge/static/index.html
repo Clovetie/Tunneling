@@ -30,7 +30,7 @@
   <div class="grow">
     <strong id="auth-title">This dashboard needs the bridge token</strong>
     <div class="sub" id="auth-msg">Every <code>/api</code> call is authenticated. Opening the console from a
-      tunnel or LAN address cannot auto-load it — paste <code>bridge.token</code> (printed by setup.py).</div>
+      tunnel or LAN address cannot auto-load it. Paste <code>bridge.token</code> (printed by setup.py).</div>
   </div>
   <input id="auth-token" type="password" placeholder="paste the token" autocomplete="off">
   <button class="primary sm" data-act="saveToken">Use token</button>
@@ -88,16 +88,13 @@
     </div>
     <div class="console-hero">
       <div class="console-hero-copy">
-        <div class="hero-kicker"><span class="hero-pulse" aria-hidden="true"></span> LOCAL CONTROL PLANE <span class="hero-separator">/</span> STUDIO FLEET</div>
-        <h2>Build in Studio.<br><span>See the whole system.</span></h2>
-        <p>Peers, jobs, tunnel readiness, and agent work in one live workspace.</p>
-        <div class="hero-chips"><span>LIVE TELEMETRY</span><span>SAFE BY DEFAULT</span><span>ONE BRIDGE</span></div>
+        <h2>Build in Studio.</h2>
+        <p>Connected peers, queued jobs, tunnel status, and agent tasks.</p>
       </div>
-      <div class="hero-glow" aria-hidden="true"></div>
     </div>
     <div class="grid monitor-stats">
       <div class="card"><div class="k">Studio Peers</div><div class="v" id="c-peers">0 online</div></div>
-      <div class="card"><div class="k">MCP Tools</div><div class="v" id="c-tools">—</div></div>
+      <div class="card"><div class="k">MCP Tools</div><div class="v" id="c-tools">·</div></div>
       <div class="card"><div class="k">Queued</div><div class="v" id="c-queued">0</div></div>
       <div class="card"><div class="k">Completed</div><div class="v" id="c-done">0</div></div>
       <div class="card"><div class="k">Failed</div><div class="v" id="c-fail">0</div></div>
@@ -258,16 +255,16 @@
               </div>
             </div>
             <select id="mechanic-select" data-act="runMechanicBuilder" data-act-on="change" data-args='[false]' style="width:100%;margin-bottom:6px">
-              <option value="horror-director">horror-director — 5-Phase AI Director + Strikes + NightModifiers + Sanity HUD</option>
-              <option value="round-survival">round-survival — Co-op Generator Repair &amp; Extraction Survival Loop</option>
-              <option value="stamina-movement">stamina-movement — Sprint Stamina Pool + Stealth Crouch Noise Controller</option>
-              <option value="inventory-loot">inventory-loot — Slot Hotbar Inventory + Weighted Rarity Loot Chests</option>
-              <option value="combat-abilities">combat-abilities — Cooldown Abilities + Shield/Armor Mitigation + Status FX</option>
-              <option value="weather-cycle">weather-cycle — Dynamic Weather State Machine (Rain, BloodMoon, Blizzard)</option>
-              <option value="fuse-breaker">fuse-breaker — Interactive Wall FuseBox Blackout Breaker Station</option>
-              <option value="task-generator">task-generator — Hold-to-Repair Co-op Generator Objective</option>
-              <option value="loot-chest">loot-chest — Ancient Reliquary Weighted Loot Chest Shrine</option>
-              <option value="safe-room">safe-room — Reinforced Horror Safe-Room Sanctuary Booth</option>
+              <option value="horror-director">horror-director: 5-Phase AI Director + Strikes + NightModifiers + Sanity HUD</option>
+              <option value="round-survival">round-survival: Co-op Generator Repair &amp; Extraction Survival Loop</option>
+              <option value="stamina-movement">stamina-movement: Sprint Stamina Pool + Stealth Crouch Noise Controller</option>
+              <option value="inventory-loot">inventory-loot: Slot Hotbar Inventory + Weighted Rarity Loot Chests</option>
+              <option value="combat-abilities">combat-abilities: Cooldown Abilities + Shield/Armor Mitigation + Status FX</option>
+              <option value="weather-cycle">weather-cycle: Dynamic Weather State Machine (Rain, BloodMoon, Blizzard)</option>
+              <option value="fuse-breaker">fuse-breaker: Interactive Wall FuseBox Blackout Breaker Station</option>
+              <option value="task-generator">task-generator: Hold-to-Repair Co-op Generator Objective</option>
+              <option value="loot-chest">loot-chest: Ancient Reliquary Weighted Loot Chest Shrine</option>
+              <option value="safe-room">safe-room: Reinforced Horror Safe-Room Sanctuary Booth</option>
             </select>
             <div id="mechanic-meta" class="sub">Select any mechanic above to inspect its Server/Client/Shared Luau scripts, reusable modules, and prefab tree.</div>
           </div>
@@ -818,7 +815,7 @@
     <div class="prompt-card" style="margin-bottom:14px">
       <div class="prompt-head">
         <div>
-          <h3>Feature quick-launcher <span class="pill info-pill">120 MCP tools</span></h3>
+          <h3>Feature quick-launcher <span class="pill info-pill">129 MCP tools</span></h3>
           <div class="sub">Preview selected UI, mesh, VFX, combat, camera and audio-generation tools here. The full catalog is available in Tool Runner; the new offline localization, Luau, DataStore, PNG, WAV and runtime-sample checks are grouped in Quality Bench.</div>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -1521,7 +1518,7 @@ Hello,,hello,Bonjour</textarea>
       <div class="prompt-card vs-card vs-animation-card">
         <span class="step-kicker">CREATION TOOL · MOTOR6D</span>
         <h3>Animation Workbench</h3>
-        <div class="sub">Build a small code-driven Motor6D clip and sample a pose at a chosen time. This generates a Luau ModuleScript using <code>Motor6D.Transform</code> — it is <strong>not</strong> an uploaded Roblox Animation asset and must be checked against the intended rig.</div>
+        <div class="sub">Build a small code-driven Motor6D clip and sample a pose at a chosen time. This generates a Luau ModuleScript using <code>Motor6D.Transform</code>: it is <strong>not</strong> an uploaded Roblox Animation asset and must be checked against the intended rig.</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0">
           <select id="anim-preset" data-act="onChangeAnimationPreset" data-act-on="change" aria-label="Animation clip preset" style="width:auto">
             <option value="idle_breathe">Idle breathe</option><option value="walk_cycle">Walk cycle</option><option value="wave">Wave</option><option value="jump">Jump</option><option value="custom">Custom tracks</option>

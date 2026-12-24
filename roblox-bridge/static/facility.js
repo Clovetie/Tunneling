@@ -1347,7 +1347,7 @@
       });
       ownerSec.appendChild(list);
     } else {
-      ownerSec.appendChild(text('div', 'Unassigned — pick an agent below to assign or claim.', 'muted small'));
+      ownerSec.appendChild(text('div', 'Unassigned. Pick an agent below to assign or claim.', 'muted small'));
     }
     host.appendChild(ownerSec);
 

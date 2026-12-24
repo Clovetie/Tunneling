@@ -314,6 +314,7 @@ class BridgeState:
         self,
         token: str = "",
         read_only: bool = False,
+        compact: bool = None,
         guard_place_id: int = None,
         state_dir: str = None,
         auto_tunnel: bool = False,
@@ -335,6 +336,9 @@ class BridgeState:
     ):
         self.token = token or ""
         self.read_only = bool(read_only)
+        if compact is None:
+            compact = os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+        self.compact = bool(compact)
         self.guard_place_id = int(guard_place_id) if guard_place_id else None
         self.started = _now()
         self.state_dir = Path(state_dir) if state_dir else (HERE / "bridge_state")
@@ -413,6 +417,7 @@ class BridgeState:
             gate=self.confirm_gate,
             auto_task_ms=auto_task_ms,
             legacy_wait_seconds=confirm_wait_seconds,
+            compact=self.compact,
         )
 
         # --- v5 ops platform -------------------------------------------------
@@ -4718,6 +4723,7 @@ def create_http_server(
     port: int = 8077,
     token: str = None,
     read_only: bool = False,
+    compact: bool = None,
     guard_place_id: int = None,
     state_dir: str = None,
     auto_tunnel: bool = False,
@@ -4766,6 +4772,7 @@ def create_http_server(
     state = BridgeState(
         token=resolved_token,
         read_only=read_only,
+        compact=compact,
         guard_place_id=guard_place_id,
         state_dir=state_dir,
         auto_tunnel=False,  # started after the socket is bound, so the port is known
@@ -4921,6 +4928,9 @@ def main():
                              if os.environ.get("BRIDGE_MCP_AUTO_TASK_MS") else 0.0),
                     help="Promote a tool call to an MCP task handle when it runs longer than this many "
                          "milliseconds (0 = never; needs the client to declare the tasks extension)")
+    ap.add_argument("--compact", action="store_true",
+                    default=os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Compact tool-result text (shorter trees/source/results; structuredContent stays complete)")
     ap.add_argument("--state-dir", default=os.environ.get("BRIDGE_STATE_DIR"),
                     help="Directory for bus/token/audit/tunnel state (default: roblox-bridge/bridge_state)")
     ap.add_argument("--web", choices=["off", "read", "write"], default=None,
@@ -4972,6 +4982,7 @@ def main():
         confirm_allowance_seconds=args.confirm_allowance,
         confirm_wait_seconds=args.confirm_wait,
         auto_task_ms=args.auto_task_ms,
+        compact=args.compact,
         # v7.0.2 made authentication opt-in, but `not bool(args.auth)` alone meant
         # that a credential the caller *explicitly supplied* was thrown away:
         # `--token X` (and `setup.py --tunnel`, which always passes one) still
@@ -4987,6 +4998,7 @@ def main():
         frame_ancestors=args.frame_ancestors,
     )
     ro_str = " [READ-ONLY INSPECTOR]" if state.read_only else ""
+    compact_str = " [COMPACT]" if getattr(state, "compact", False) else ""
     bound_port = srv.server_address[1]
     if not state.token:
         # v6.1.0 (P0-S5): open mode is an explicit choice now, so it is recorded
@@ -5003,7 +5015,7 @@ def main():
         except Exception:  # noqa: BLE001 - telemetry must never stop startup
             pass
     print(
-        f"[bridge] v{VERSION}{ro_str} listening on {args.host}:{bound_port} "
+        f"[bridge] v{VERSION}{ro_str}{compact_str} listening on {args.host}:{bound_port} "
         f"(token {'set' if state.token else 'DISABLED (open admin)'}, "
         f"Control Center http://127.0.0.1:{bound_port}/, "
         f"MCP http://127.0.0.1:{bound_port}/mcp, ops http://127.0.0.1:{bound_port}/#ops)",

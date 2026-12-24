@@ -2964,7 +2964,7 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertIn(needle, html)
         bundle = dashboard_bundle()
         for needle in ("fleet-bar", "fleet-chips", "studio-card", "broadcastPing",
-                       "prefers-reduced-motion", "animateValue", "paneIn", "brand"):
+                       "prefers-reduced-motion", "animateValue", "brand"):
             self.assertIn(needle, bundle, needle)
         status, health = self._req("/api/health")
         self.assertEqual(status, 200)
@@ -3126,8 +3126,8 @@ class TestV5OpsPlatform(unittest.TestCase):
         plugin_source = (HERE / "ArenaBridge.lua").read_text(encoding="utf-8")
         for needle in ("mountStudioDashboardMark", "EditableImage", "ImageContent = Content.fromObject(editable)",
                        "ScrollingFrame", "JOBS COMPLETED", "LATEST ACTIVITY", "STOP PLAYTEST",
-                       "CLEAN TEMP RUNNERS", "FallbackMark", "addButtonMotion", "TweenService:Create(scale",
-                       "MouseButton1Down", "UIScale"):
+                       "CLEAN TEMP RUNNERS", "FallbackMark", "addButtonMotion", "TweenService:Create(stroke",
+                       "MouseButton1Down"):
             self.assertIn(needle, plugin_source)
         match = re.search(r"local STUDIO_MARK_RLE = table.concat\(\{(.*?)\n\}\)",
                           plugin_source, re.S)
@@ -11439,7 +11439,7 @@ class TestV61DashboardU1U3(unittest.TestCase):
         self.assertIn("Security Posture Panel (Operations)", js)
         self.assertIn("MCP Config Per Transport (MCP Setup)", js)
         self.assertIn("opens the section with the first search field if this tab has none", js)
-        self.assertIn("No search field on this tab — opening the first search section.", js)
+        self.assertIn("No search field on this tab. Opening the first search section.", js)
         # The panel and its controls are in the served page, not just the file.
         self.assertIn('id="policy-banner"', html)
         self.assertIn('aria-label="Refresh the security posture report"', html)

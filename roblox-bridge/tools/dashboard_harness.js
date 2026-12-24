@@ -554,7 +554,7 @@ check('Control Center groups the expanded workbenches with accessible tabs', () 
     assert(new RegExp(`id="tab-${name}"[^>]*role="tabpanel"[^>]*aria-labelledby="nav-${name}"`).test(html), `missing labelled panel ${name}`);
   }
   assert(/\.nav-group/.test(css) && /@media\(max-width:760px\)/.test(css), 'grouped navigation has no responsive treatment');
-  assert(/id="tab-quality"/.test(html) && /120 MCP tools/.test(html), 'Quality Bench or current tool count is missing');
+  assert(/id="tab-quality"/.test(html) && /129 MCP tools/.test(html), 'Quality Bench or current tool count is missing');
   assert(!/118 Total MCP Tools|33 reusable Luau modules/.test(html), 'stale dashboard counts remain visible');
   return '13 named panels, grouped navigation, roving tab semantics and current tool inventory';
 });

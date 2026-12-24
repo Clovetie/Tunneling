@@ -157,4 +157,4 @@ bundled kit and skills keep their own per-asset licences (CC0 1.0, MIT, ISC, Apa
 recorded in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) and per file in
 `roblox-kit/assets/registry.json`; `python3 -B tools/verify_licences.py` checks them.
 
-For full architecture and operational details, see [`AGENTS.md`](AGENTS.md), [`CONNECT.md`](CONNECT.md), [`roblox-bridge/README.md`](roblox-bridge/README.md), and [`roblox-bridge/docs/OPS.md`](roblox-bridge/docs/OPS.md).
+For full architecture and operational details, see [`AGENTS.md`](AGENTS.md), [`CONNECT.md`](CONNECT.md), [`roblox-bridge/README.md`](roblox-bridge/README.md), and [`roblox-bridge/docs/OPS.md`](roblox-bridge/docs/OPS.md). For how this server relates to Roblox's built-in Studio MCP and other open-source Studio MCP servers, see [`roblox-bridge/docs/ECOSYSTEM.md`](roblox-bridge/docs/ECOSYSTEM.md).

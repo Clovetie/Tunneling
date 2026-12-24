@@ -67,6 +67,7 @@ def build_runtime_client(
     confirm_allowance_seconds: float = None,
     confirm_wait_seconds: float = None,
     auto_task_ms: float = None,
+    compact: bool = None,
 ):
     resolved_token = load_token_default(token)
 
@@ -112,6 +113,8 @@ def build_runtime_client(
             extra["confirm_wait_seconds"] = confirm_wait_seconds
         if auto_task_ms is not None:
             extra["auto_task_ms"] = auto_task_ms
+        if compact is not None:
+            extra["compact"] = compact
         httpd, state = create_http_server(
             host="127.0.0.1",
             port=port,
@@ -274,6 +277,9 @@ def main():
                     default=(float(os.environ["BRIDGE_MCP_AUTO_TASK_MS"])
                              if os.environ.get("BRIDGE_MCP_AUTO_TASK_MS") else 0.0),
                     help="Answer with a task handle when a call runs longer than this many milliseconds (0 = off)")
+    ap.add_argument("--compact", action="store_true",
+                    default=os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Compact tool-result text (shorter trees/source/results; structuredContent stays complete)")
     ap.add_argument("--embed-ops", action="store_true",
                     help="Also forward --require-confirm & friends to an embedded server.py (for REST/dashboard use)")
     args = ap.parse_args()
@@ -291,6 +297,7 @@ def main():
         confirm_allowance_seconds=args.confirm_allowance if args.embed_ops else None,
         confirm_wait_seconds=args.confirm_wait if args.embed_ops else None,
         auto_task_ms=args.auto_task_ms if args.embed_ops else None,
+        compact=args.compact,
     )
     # The gate is per-connection: `requestState` is signed with the shared token
     # and pending approvals are answered on the connection that raised them.
@@ -307,10 +314,13 @@ def main():
         ),
         auto_task_ms=args.auto_task_ms,
         legacy_wait_seconds=args.confirm_wait,
+        compact=args.compact,
     )
     _log(f"confirmation gate: {dispatcher.gate.mode}"
          + (f" (ttl {int(args.confirm_ttl)}s, allowance {int(args.confirm_allowance)}s)"
             if dispatcher.gate.enabled else ""))
+    if args.compact:
+        _log("compact tool results: on (text rendering only; structuredContent is complete)")
     try:
         serve_stdio(dispatcher)
     finally:

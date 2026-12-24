@@ -14031,6 +14031,55 @@ def take_subscription_stream(rpc_out) -> dict:
     return None
 
 
+
+# --compact rendering (pattern from Chrrxs/robloxstudio-mcp): when enabled, the
+# *text* block of a tool result is shortened (long strings capped, long lists
+# capped, JSON emitted without indentation) so tree/source-heavy results cost
+# fewer tokens. `structuredContent` always carries the complete result, and
+# image/resource_link blocks are never touched.
+COMPACT_TEXT_LIMIT = 8000
+_COMPACT_LIST_LIMIT = 100
+
+
+def _compact_value(value, str_limit):
+    if isinstance(value, str):
+        if len(value) > str_limit:
+            return value[:str_limit] + f"…[+{len(value) - str_limit} chars omitted by --compact]"
+        return value
+    if isinstance(value, list):
+        out = [_compact_value(item, str_limit) for item in value[:_COMPACT_LIST_LIMIT]]
+        if len(value) > _COMPACT_LIST_LIMIT:
+            out.append(f"[--compact: {len(value) - _COMPACT_LIST_LIMIT} more items omitted]")
+        return out
+    if isinstance(value, dict):
+        return {key: _compact_value(item, str_limit) for key, item in value.items()}
+    return value
+
+
+def compact_tool_text(text):
+    """Shorten one tool-result text block for --compact mode (see above)."""
+    if not isinstance(text, str) or len(text) <= COMPACT_TEXT_LIMIT:
+        return text
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return (text[:COMPACT_TEXT_LIMIT]
+                + f"\n[compact: truncated {len(text) - COMPACT_TEXT_LIMIT} chars; "
+                  "restart without --compact for full output]")
+    for str_limit in (400, 120):
+        compacted = _compact_value(data, str_limit)
+        if isinstance(compacted, dict):
+            compacted = dict(compacted)
+            compacted["_compact"] = {
+                "originalChars": len(text),
+                "note": "Text rendering compacted by --compact; structuredContent is complete.",
+            }
+        out = json.dumps(compacted, separators=(",", ":"))
+        if len(out) <= COMPACT_TEXT_LIMIT:
+            return out
+    return out[:COMPACT_TEXT_LIMIT] + "…[compact: truncated]"
+
+
 class MCPDispatcher:
     """Era-aware JSON-RPC 2.0 handler for stdio & Streamable HTTP.
 
@@ -14048,7 +14097,7 @@ class MCPDispatcher:
     """
 
     def __init__(self, client: BridgeClient, gate=None, auto_task_ms: float = None,
-                 legacy_wait_seconds: float = None, notifier=None):
+                 legacy_wait_seconds: float = None, compact=None, notifier=None):
         self.client = client
         # Task-augmented tool calls (the 2026-07-28 tasks extension, and the
         # 2025-11-25 in-core experiment) map onto a background execution of the
@@ -14069,6 +14118,9 @@ class MCPDispatcher:
             except (TypeError, ValueError):
                 legacy_wait_seconds = 45.0
         self.legacy_wait_seconds = max(0.0, min(float(legacy_wait_seconds or 0), 300.0))
+        if compact is None:
+            compact = os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+        self.compact = bool(compact)
         self.notifier = notifier
         self.subscriptions = {}
         self._sub_lock = threading.Lock()
@@ -15315,6 +15367,9 @@ class MCPDispatcher:
             "pending": [row["requestId"] for row in self.gate.status()["pending"]],
         }
 
+    def _maybe_compact(self, text):
+        return compact_tool_text(text) if self.compact else text
+
     def _invoke_tool(self, tname: str, targs: dict) -> dict:
         """Run one tool call and return the MCP CallToolResult payload.
 
@@ -15336,7 +15391,7 @@ class MCPDispatcher:
         if local is not None:
             return {
                 "isError": False,
-                "content": [{"type": "text", "text": json.dumps(local, indent=2)}],
+                "content": [{"type": "text", "text": self._maybe_compact(json.dumps(local, indent=2))}],
                 "structuredContent": local,
             }
         try:
@@ -15364,7 +15419,7 @@ class MCPDispatcher:
                                 "Acknowledge and answer with `operator_chat(action='reply', message='...')`."
                             ),
                         }
-                        lines = ["🔴 LIVE OPERATOR DIRECT CHAT MESSAGE(S) — DO NOT IGNORE:"]
+                        lines = ["LIVE OPERATOR DIRECT CHAT MESSAGE(S): DO NOT IGNORE:"]
                         for m in unread_ops:
                             lines.append(f"  • [{m.get('priority', 'high').upper()}] {m.get('sender', 'Operator')}: {m.get('text', '')}")
                         lines.append("Reply directly using `operator_chat(action='reply', message='...')`.")
@@ -15386,7 +15441,7 @@ class MCPDispatcher:
                                 "`agent_bus {action:'channel_post', channelId:'…', text:'…'}`."
                             ),
                         }
-                        feed_lines = ["💬 AGENT CHAT (recent channel messages):"]
+                        feed_lines = ["AGENT CHAT (recent channel messages):"]
                         for m in feed:
                             feed_lines.append(
                                 f"  • [{m.get('channelName') or m.get('channelId') or '?'}] "
@@ -15399,7 +15454,7 @@ class MCPDispatcher:
                         live_chat_banner = (live_chat_banner + "\n" + banner) if live_chat_banner else banner
                 except Exception:
                     pass
-            content_items = [{"type": "text", "text": json.dumps(data, indent=2)}]
+            content_items = [{"type": "text", "text": self._maybe_compact(json.dumps(data, indent=2))}]
             if live_chat_banner:
                 content_items.insert(0, {"type": "text", "text": live_chat_banner})
             if img_b64:
@@ -15425,7 +15480,7 @@ class MCPDispatcher:
             data = {"ok": False, "reason": "tool_error", "error": str(tool_exc), "warnings": []}
             return {
                 "isError": True,
-                "content": [{"type": "text", "text": json.dumps(data, indent=2)}],
+                "content": [{"type": "text", "text": self._maybe_compact(json.dumps(data, indent=2))}],
                 "structuredContent": data,
             }
 
