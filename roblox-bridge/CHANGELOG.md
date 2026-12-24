@@ -4,6 +4,18 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.5.0 (2026-12-24)
+
+### Added
+- **UI-structure de-slop** — `analyze_ui_structure` audits UI trees (inline `uiSpecs` in prefab/Studio node shape, or the live StarterGui tree under `includeStudio`) for generated-filler structure: 2+ `UIGradient` washes, emoji or placeholder/default copy ("TextLabel", "Lorem ipsum"), contrast below 4.5 (below 3.0 unreadable), rainbow-saturated fills, text over 90 chars, all-caps walls, `TextSize` under 12, tap targets under 28px, button clusters with no icons, HUDs over 12 text elements, and hand-placed sprawl with no layout class. Typed prefab values (Color3/UDim2 `__t`/`v` shapes) are parsed defensively; contrast is only judged when both colors are present on a mostly opaque background. Cross-viewport geometry remains `audit_ui_layout`'s job.
+- **Code de-slop + sanity** — `analyze_code_slop` audits Luau snippets (`codeTexts`) and, under `includeStudio` with `scanScripts`, live Script/LocalScript/ModuleScript sources (bounded at 40 scripts): placeholder markers and empty function stubs (Tier 1), `while true` loops with no yield in the next 12 lines (Tier 1 freeze risk), 4+ leftover `print(` calls, emoji anywhere including comments, dead `if false/true` branches, comment walls, commented-out code, lines over 140 chars, nesting over 5, and string literals repeated 4+ times. Every snippet analysis carries a `sanity` block from `check_luau_source` (syntax result, undefined globals, toolchain backend, stated plainly as unavailable when no Luau binary exists on the machine).
+
+### Changed
+- Knowledge surface grows with the checks: new skill reference `references/ui-and-code-slop.md` (pattern tables, thresholds, fixes, workflow), SKILL.md section 5, anti-slop checklist sections 3-4, a UI/code section in `docs/DE_SLOP.md`, and DE-SLOPPER entry-prompt rules (audit UI trees before building, pre-flight Luau with `luau_check` plus `codeTexts` before shipping code). Additive output fields only (`codeAnalyses`/`codeSummary`, `uiAnalyses`/`uiSummary`, `studioScriptsScanned`); no new tools (still 135), no schema breaks.
+
+### Compatibility notes
+- Release stamps move to `8.5.0` (bridge, plugin, mock, launcher, workflow, facility).
+
 ## 8.4.0 (2026-12-24)
 
 ### Added

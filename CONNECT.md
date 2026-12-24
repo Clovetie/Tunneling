@@ -1,12 +1,14 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
-> **v8.4 note (2026-12-24):** the bridge is now `8.4.0`, and so is the `ArenaBridge.lua`
-> Studio plugin. This release is the De-Slopper: `de_slop_audit` gains a tiered prose
-> analysis (Tier 1 dead giveaways, Tier 2 corporate tells, Tier 3 weak signals) with a
-> weighted density score and a clean/minor/clustered verdict, the sanitizer now strips
-> leading sycophancy/throat-clearing openers, and the knowledge base lands in the
-> `de-slop-and-visual-clarity` skill references plus `roblox-bridge/docs/DE_SLOP.md`.
-> The entry prompts teach the audit-then-rewrite workflow. Current surface:
+> **v8.5 note (2026-12-24):** the bridge is now `8.5.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. The De-Slopper now covers generated UI structure and Luau code, not
+> just prose: `de_slop_audit` audits UI trees (`uiSpecs`, or the live StarterGui tree)
+> for gradient washes, emoji/placeholder copy, contrast, tap targets, and HUD sprawl,
+> and audits Luau snippets (`codeTexts`, plus live script sources) for debug-print
+> spam, placeholder stubs, unyielded busy loops, emoji comments, and comment walls,
+> each code analysis carrying a compiler sanity block. Patterns and thresholds live in
+> the `de-slop-and-visual-clarity` skill reference `references/ui-and-code-slop.md`.
+> Current surface:
 > **135 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
 > skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
 > (+20 `.rbxmx` models) and 4,320 licensed kit assets.

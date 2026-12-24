@@ -65,6 +65,26 @@ names an actor doing something; specifics beat adjectives; two items beat
 three; cut softening and hand-holding. Density is a maintenance signal,
 not a verdict on a writer: one hit is minor, clusters are the problem.
 
+## 5. UI Structure & Code De-Slop
+
+Generated Roblox UI and Luau code carry slop too: gradient washes on every
+frame, emoji banners, untouched default text ("TextLabel"), rainbow fills,
+unreadable contrast, tiny tap targets, hand-placed sprawl with no layout;
+leftover debug prints, placeholder stubs, busy loops with no yield, emoji
+comments, comment walls, commented-out code, magic strings repeated
+everywhere. `de_slop_audit` now checks all of it with the same tiers:
+pass `uiSpecs:[<tree>]` for UI trees (prefab/Studio node shape) before
+building, `codeTexts:[<source>]` for Luau before `write_script` or
+`execute_luau`, and `includeStudio:true` re-checks the live StarterGui
+tree plus Script/LocalScript/ModuleScript sources (bounded at 40).
+Results land in `uiSummary`/`codeSummary` with per-pattern fixes; every
+code analysis also carries a `sanity` block from the Luau checker
+(syntax, undefined globals, toolchain backend said plainly when absent).
+Geometry across viewports stays with `audit_ui_layout`. Full pattern
+table with thresholds: `references/ui-and-code-slop.md`. Tier 1 (emoji
+copy, placeholders, unreadable contrast, stubs, unyielded busy loops)
+goes to zero before the build counts as done.
+
 ## Verification
-- Run **`de_slop_audit(includeStudio=true, autoFix=true)`** to scan `StarterGui` and `Workspace` for em-dashes, AI filler words, verbose HUD text walls, and low mesh-to-part ratios, and verify `visualClarityScore >= 90`. For prose drafts pass `texts:[...]` with `includeStudio:false` and check `proseSummary` (Tier 1 hits = 0).
+- Run **`de_slop_audit(includeStudio=true, autoFix=true)`** to scan `StarterGui` and `Workspace` for em-dashes, AI filler words, verbose HUD text walls, and low mesh-to-part ratios, and verify `visualClarityScore >= 90`. For prose drafts pass `texts:[...]` with `includeStudio:false` and check `proseSummary` (Tier 1 hits = 0). For UI trees pass `uiSpecs:[...]` (Tier 1 = 0 in `uiSummary`); for Luau pass `codeTexts:[...]` and check `codeSummary` plus each `sanity` block (syntaxOk, no undefined globals when the toolchain ran).
 - This bounded score does not prove readable layout, accessible interaction, runtime correctness, or good art; inspect representative views and exercise the UI separately.

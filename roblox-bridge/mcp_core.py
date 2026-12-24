@@ -4104,7 +4104,15 @@ TOOL_SPECS = [
             "adverb and rule-of-three clusters) with a weighted density score and clean/minor/clustered verdict in "
             "`proseSummary`. Set `autoFix=True` to apply the safe mechanical fixes (dash/filler/opener stripping) to "
             "live UI copy in Studio; prose rewrites are yours to make — knowledge lives in the "
-            "`de-slop-and-visual-clarity` skill references and `docs/DE_SLOP.md`."
+            "`de-slop-and-visual-clarity` skill references and `docs/DE_SLOP.md`. `codeTexts` audits Luau snippets "
+            "for code slop (leftover debug prints, placeholder stubs, busy loops with no yield, emoji comments, "
+            "comment walls, dead branches, repeated magic strings) with a compiler sanity block (`syntaxOk`, "
+            "undefined globals, toolchain backend). `uiSpecs` audits UI trees (prefab/Studio node shape) for "
+            "structural slop: gradient washes, emoji or placeholder copy, unreadable contrast, tiny tap targets or "
+            "text, HUD density, absolute-position sprawl. With `includeStudio`, the live StarterGui tree gets the "
+            "same UI pass and Script/LocalScript/ModuleScript sources under ServerScriptService and StarterPlayer "
+            "get the code pass (`scanScripts`, bounded at 40). UI and code patterns, thresholds, and fixes live in "
+            "the skill reference `references/ui-and-code-slop.md`."
         ),
         "inputSchema": {
             "type": "object",
@@ -4114,6 +4122,9 @@ TOOL_SPECS = [
                     "items": {"type": "string"},
                     "description": "Optional inline strings or UI labels to audit and sanitize offline.",
                 },
+                "codeTexts": {"type": "array", "items": {"type": "string"}, "description": "Optional Luau source snippets to audit for code slop plus compiler sanity (syntax, undefined globals)."},
+                "uiSpecs": {"type": "array", "items": {"type": "object"}, "description": "Optional UI trees (prefab/Studio node shape: className, name, properties, children) to audit for structural slop."},
+                "scanScripts": {"type": "boolean", "default": True, "description": "When scanning Studio, also audit Script/LocalScript/ModuleScript sources (bounded at 40 scripts)."},
                 "includeStudio": {"type": "boolean", "default": True, "description": "Scan connected Studio StarterGui and Workspace when online."},
                 "autoFix": {"type": "boolean", "default": False, "description": "Automatically rewrite live TextLabel/TextButton/ProximityPrompt strings in Studio."},
                 "maxTextLength": {"type": "integer", "default": 90, "minimum": 20, "maximum": 500, "description": "Character threshold above which a HUD label is flagged as a text dump."},
@@ -13901,6 +13912,429 @@ def analyze_prose_slop(text: str) -> dict:
     }
 
 
+_EMOJI_RE = re.compile(
+    "[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F]")
+
+_UI_SUGGESTIONS = {
+    "emoji_in_ui_text": "Replace emoji with an icon child (ImageLabel) or plain words.",
+    "placeholder_copy": "Write the real words; placeholder/default text ships as-is if nobody looks.",
+    "unreadable_contrast": "Text over this background is unreadable; raise the luminance distance.",
+    "low_contrast_text": "Contrast is under 4.5; lift the text color or darken the surface.",
+    "gradient_wash": "Multiple gradient washes read as generated filler; flat surface plus UIStroke.",
+    "rainbow_neon_color": "Fully saturated rainbow hues look like a placeholder palette; pick a theme hue.",
+    "oversized_ui_text": "Over 90 chars on one label; shorten, split, or move to a tooltip (75 char budget).",
+    "all_caps_shouting": "All-caps text shouts; use sentence case with size or weight for emphasis.",
+    "tiny_text": "TextSize under 12 is unreadable on mobile; raise it or scale with UIScale.",
+    "tiny_tap_target": "Button under 28px; grow the hit area to at least 44px.",
+    "icon_free_buttons": "Primary actions carry no icons; add an ImageLabel badge per action.",
+    "hud_dense": "Over 12 text elements in one ScreenGui; HUD budget is 4 data points, move the rest to menus.",
+    "absolute_position_sprawl": "Hand-placed children with no layout class break at other resolutions; add a layout and UIScale.",
+}
+
+_CODE_SUGGESTIONS = {
+    "placeholder_code": "A shipped stub is a lie in code form; write the logic or cut the feature.",
+    "empty_function_stub": "Implement the function or delete it and its call sites.",
+    "busy_loop_no_yield": "Unguarded infinite loop will freeze the frame; yield with task.wait or use an event.",
+    "leftover_debug_prints": "Delete debug prints or route them through one logger behind a flag.",
+    "emoji_in_code": "Emoji in code breaks text tooling and reads as decoration; plain comments.",
+    "dead_branch": "Delete the dead branch; version control remembers the rest.",
+    "comment_wall": "Comments should explain why, not narrate what; cut the narration.",
+    "commented_out_code": "Commented-out code belongs in version history, not the file.",
+    "overlong_line": "Lines over 140 chars cannot be reviewed; wrap or extract a helper.",
+    "deep_nesting": "Nesting over 5 deep; early returns and helpers flatten the pyramid.",
+    "repeated_magic_string": "Same literal repeated; name it once with a local constant.",
+}
+
+
+def _slop_unwrap(value):
+    """Typed bridge values (`{"__t": ..., "v": ...}`) unwrap to plain data."""
+    if isinstance(value, dict) and "v" in value:
+        return value.get("v")
+    return value
+
+
+def _slop_color(value):
+    """Parse a Color3-ish value to an (r, g, b) tuple of 0..1 floats, or None."""
+    raw = _slop_unwrap(value)
+    vals = None
+    if isinstance(raw, dict):
+        for keys in (("R", "G", "B"), ("r", "g", "b")):
+            if all(k in raw for k in keys):
+                vals = [raw[k] for k in keys]
+                break
+    elif isinstance(raw, (list, tuple)) and len(raw) >= 3:
+        vals = list(raw[:3])
+    if vals is None:
+        return None
+    try:
+        vals = [float(v) for v in vals]
+    except (TypeError, ValueError):
+        return None
+    if any(v < 0 for v in vals):
+        return None
+    if max(vals) > 1.0:
+        vals = [v / 255.0 for v in vals]
+    return tuple(min(1.0, v) for v in vals)
+
+
+def _slop_udim2_offsets(value):
+    """Parse a UDim2-ish value to (scaleX, offsetX, scaleY, offsetY), or None."""
+    raw = _slop_unwrap(value)
+    try:
+        if isinstance(raw, (list, tuple)) and len(raw) >= 4:
+            return (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+        if isinstance(raw, dict):
+            def _side(side):
+                if isinstance(side, dict):
+                    return (
+                        float(side.get("Scale", side.get("scale", 0)) or 0),
+                        float(side.get("Offset", side.get("offset", 0)) or 0),
+                    )
+                if isinstance(side, (list, tuple)) and len(side) >= 2:
+                    return (float(side[0]), float(side[1]))
+                return (0.0, 0.0)
+
+            x_side = raw.get("X") or raw.get("x")
+            y_side = raw.get("Y") or raw.get("y")
+            if x_side is None or y_side is None:
+                return None
+            sx, ox = _side(x_side)
+            sy, oy = _side(y_side)
+            return (sx, ox, sy, oy)
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _contrast_ratio(color_a, color_b):
+    def _lum(rgb):
+        def _f(u):
+            return u / 12.92 if u <= 0.04045 else ((u + 0.055) / 1.055) ** 2.4
+
+        r, g, b = (_f(c) for c in rgb)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    lum_a, lum_b = _lum(color_a), _lum(color_b)
+    hi, lo = max(lum_a, lum_b), min(lum_a, lum_b)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _ui_node_parts(node):
+    cls = str(node.get("className") or node.get("ClassName") or node.get("class") or "")
+    props = node.get("properties") or node.get("Properties") or {}
+    if not isinstance(props, dict):
+        props = {}
+    props = {**props, **(node.get("structuredProperties") or {})}
+    children = node.get("children") or node.get("Children") or []
+    label = str(node.get("path") or node.get("name") or node.get("Name") or cls or "?")
+    return cls, props, children, label
+
+
+def analyze_ui_structure(root) -> dict:
+    """Tiered structural-slop findings for one UI tree (prefab or Studio shape).
+
+    Gradient washes, emoji/placeholder copy, contrast, tap targets, HUD
+    density, and layout sprawl. Geometry stays with `audit_ui_layout`;
+    this judges whether a human would call the structure generated filler.
+    """
+    hits = {}
+
+    def add(category, tier, label):
+        entry = hits.setdefault(category, {"tier": tier, "count": 0, "paths": []})
+        entry["count"] += 1
+        if label not in entry["paths"]:
+            entry["paths"].append(label)
+
+    stats = {"nodes": 0, "textNodes": 0, "buttons": 0, "buttonsWithIcon": 0, "gradients": 0}
+    gui_states = []
+
+    def walk(node, active_guis):
+        if not isinstance(node, dict):
+            return False
+        cls, props, children, label = _ui_node_parts(node)
+        stats["nodes"] += 1
+        states = active_guis
+        if cls == "ScreenGui":
+            state = {"label": label, "count": 0}
+            gui_states.append(state)
+            states = [*active_guis, state]
+        if cls == "UIGradient":
+            stats["gradients"] += 1
+        txt = _slop_unwrap(props.get("Text"))
+        is_text = cls in ("TextLabel", "TextButton", "TextBox")
+        if is_text and isinstance(txt, str) and txt.strip():
+            stats["textNodes"] += 1
+            for st in states:
+                st["count"] += 1
+            low = txt.lower()
+            if _EMOJI_RE.search(txt):
+                add("emoji_in_ui_text", 1, label)
+            if ("lorem ipsum" in low or "sample text" in low or "button text" in low
+                    or txt.strip() in ("TextLabel", "TextButton", "TextBox")):
+                add("placeholder_copy", 1, label)
+            if len(txt) > 90:
+                add("oversized_ui_text", 3, label)
+            letters = [c for c in txt if c.isalpha()]
+            if len(letters) >= 12 and all(c.isupper() for c in letters):
+                add("all_caps_shouting", 3, label)
+            fg = _slop_color(props.get("TextColor3"))
+            bg = _slop_color(props.get("BackgroundColor3"))
+            try:
+                bg_transp = float(_slop_unwrap(props.get("BackgroundTransparency")) or 0)
+            except (TypeError, ValueError):
+                bg_transp = 0.0
+            if fg and bg and bg_transp < 0.9:
+                ratio = _contrast_ratio(fg, bg)
+                if ratio < 3.0:
+                    add("unreadable_contrast", 1, label)
+                elif ratio < 4.5:
+                    add("low_contrast_text", 2, label)
+            if not _slop_unwrap(props.get("TextScaled")):
+                try:
+                    text_size = float(_slop_unwrap(props.get("TextSize")))
+                except (TypeError, ValueError):
+                    text_size = None
+                if text_size is not None and text_size < 12:
+                    add("tiny_text", 3, label)
+        if cls in ("TextButton", "ImageButton"):
+            stats["buttons"] += 1
+            has_icon = any(
+                isinstance(c, dict) and _ui_node_parts(c)[0] in ("ImageLabel", "ImageButton")
+                for c in children
+            )
+            if has_icon:
+                stats["buttonsWithIcon"] += 1
+            offsets = _slop_udim2_offsets(props.get("Size"))
+            if offsets:
+                sx, ox, sy, oy = offsets
+                if sx == 0 and sy == 0 and ox > 0 and oy > 0 and (ox < 28 or oy < 28):
+                    add("tiny_tap_target", 3, label)
+        for prop_key in ("BackgroundColor3", "TextColor3"):
+            rgb = _slop_color(props.get(prop_key))
+            if rgb and max(rgb) >= 0.999 and min(rgb) <= 0.001:
+                add("rainbow_neon_color", 2, label)
+        has_layout = cls in ("UIListLayout", "UIGridLayout", "UIPageLayout")
+        for child in children:
+            if walk(child, states):
+                has_layout = True
+        if len(children) >= 6 and not has_layout:
+            add("absolute_position_sprawl", 3, label)
+        return has_layout
+
+    if isinstance(root, dict):
+        walk(root, [])
+    for state in gui_states:
+        if state["count"] > 12:
+            add("hud_dense", 3, state["label"])
+    if stats["gradients"] >= 2:
+        entry = hits.setdefault("gradient_wash", {"tier": 2, "count": 0, "paths": []})
+        entry["count"] = stats["gradients"]
+    if stats["buttons"] >= 3 and stats["buttonsWithIcon"] == 0:
+        add("icon_free_buttons", 3, f"{stats['buttons']} buttons, none with an icon")
+
+    findings = []
+    tier_hits = {1: 0, 2: 0, 3: 0}
+    for category in sorted(hits, key=lambda c: (hits[c]["tier"], c)):
+        entry = hits[category]
+        tier_hits[entry["tier"]] += entry["count"]
+        findings.append({
+            "category": category,
+            "tier": entry["tier"],
+            "count": entry["count"],
+            "paths": entry["paths"][:10],
+            "suggestion": _UI_SUGGESTIONS.get(category, ""),
+        })
+    points = tier_hits[1] * 3 + tier_hits[2] * 2 + tier_hits[3]
+    verdict = "clustered" if (tier_hits[1] or points >= 6) else ("minor" if points else "clean")
+    return {
+        "findings": findings,
+        "tierHits": {"tier1": tier_hits[1], "tier2": tier_hits[2], "tier3": tier_hits[3]},
+        "weightedPoints": points,
+        "verdict": verdict,
+        "stats": stats,
+    }
+
+
+_CODE_PLACEHOLDER_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"lorem ipsum",
+    r"todo\b[^\n]{0,40}\bimplement",
+    r"\bimplement me\b",
+    r"your code here",
+    r"not implemented",
+    r"to be implemented",
+    r"fill (?:this|me) in",
+))
+_CODE_YIELD_RE = re.compile(
+    r"task\.(?:wait|defer|delay)\s*\(|\bwait\s*\(|Heartbeat|Stepped|RenderStepped|coroutine\.yield")
+_CODE_STRING_RE = re.compile(r'"(?:[^"\\\n]|\\.)*"|' + r"'(?:[^'\\\n]|\\.)*'")
+
+
+def analyze_code_slop(code: str, filename: str = "snippet.lua", run_sanity: bool = True) -> dict:
+    """Tiered code-slop findings for one Luau snippet, plus a sanity block.
+
+    Pattern checks are pure Python and always run. The sanity block comes
+    from `check_luau_source` (compiler syntax, undefined globals) and says
+    so plainly when no Luau toolchain is available on this machine.
+    """
+    source = str(code or "")
+    lines = source.splitlines()
+    hits = {}
+
+    def add(category, tier, line_no, phrase=""):
+        entry = hits.setdefault(category, {"tier": tier, "count": 0, "lines": [], "phrases": []})
+        entry["count"] += 1
+        if line_no and len(entry["lines"]) < 10:
+            entry["lines"].append(line_no)
+        if phrase and phrase not in entry["phrases"] and len(entry["phrases"]) < 3:
+            entry["phrases"].append(phrase)
+
+    def line_no_of(pos):
+        return source.count("\n", 0, pos) + 1
+
+    for rx in _CODE_PLACEHOLDER_RES:
+        for m in rx.finditer(source):
+            add("placeholder_code", 1, line_no_of(m.start()), m.group(0).strip()[:40])
+
+    comment_lines = 0
+    nonblank = 0
+    print_count = 0
+    code_only_lines = []
+    literal_counts = {}
+    literal_first_line = {}
+    in_block = False
+    block_start = 0
+    block_code_lines = 0
+    comment_run = 0
+    run_code_like = 0
+    max_indent = 0
+
+    for idx, raw_line in enumerate(lines, 1):
+        stripped = raw_line.strip()
+        if stripped:
+            nonblank += 1
+        if _EMOJI_RE.search(raw_line):
+            add("emoji_in_code", 2, idx)
+        expanded = raw_line.expandtabs(4)
+        max_indent = max(max_indent, (len(expanded) - len(expanded.lstrip(" "))) // 4)
+        if in_block:
+            comment_lines += 1
+            if re.search(r"\b(local|function|end|return|Instance\.new|if|for|while)\b", raw_line):
+                block_code_lines += 1
+            if "]]" in raw_line:
+                in_block = False
+                if idx - block_start + 1 >= 8 and block_code_lines >= 3:
+                    add("commented_out_code", 3, block_start)
+                block_code_lines = 0
+            continue
+        if stripped.startswith("--[["):
+            in_block = True
+            block_start = idx
+            block_code_lines = 0
+            comment_lines += 1
+            if "]]" in stripped[4:]:
+                in_block = False
+            continue
+        if stripped.startswith("--"):
+            comment_lines += 1
+            comment_run += 1
+            if re.search(r"\b(local|function|end|return|Instance\.new|if|for|while)\b", raw_line):
+                run_code_like += 1
+            if comment_run >= 5 and run_code_like >= 5 and comment_run == run_code_like:
+                add("commented_out_code", 3, idx - comment_run + 1)
+                comment_run = 0
+                run_code_like = 0
+            continue
+        comment_run = 0
+        run_code_like = 0
+        code_only = _CODE_STRING_RE.sub('""', raw_line)
+        code_only = code_only.split("--", 1)[0]
+        code_only_lines.append((idx, code_only.strip()))
+        print_count += len(re.findall(r"\bprint\s*\(", code_only))
+        if re.search(r"\bif\s+(?:false|true)\s+then\b", code_only):
+            add("dead_branch", 2, idx)
+        if re.search(r"function\b[^\n(]*\([^)]*\)\s*end\s*$", code_only):
+            add("empty_function_stub", 1, idx)
+        for lit_match in _CODE_STRING_RE.finditer(raw_line):
+            literal = lit_match.group(0)[1:-1]
+            if len(literal) >= 4:
+                literal_counts[literal] = literal_counts.get(literal, 0) + 1
+                literal_first_line.setdefault(literal, idx)
+        if len(raw_line) > 140:
+            add("overlong_line", 3, idx)
+
+    for _pos, (_ln, _text_line) in enumerate(code_only_lines):
+        if re.search(r"\bfunction\b", _text_line) and "(" in _text_line and not re.search(r"\bend\b", _text_line):
+            _next = code_only_lines[_pos + 1][1] if _pos + 1 < len(code_only_lines) else ""
+            if re.match(r"end\b", _next):
+                add("empty_function_stub", 1, _ln)
+
+    while_idx = [i for i, line in enumerate(lines) if re.search(r"\bwhile\s+true\s+do\b", line)]
+    for wi in while_idx:
+        window = "\n".join(lines[wi + 1: wi + 13])
+        if not _CODE_YIELD_RE.search(window):
+            add("busy_loop_no_yield", 1, wi + 1)
+
+    if print_count >= 4:
+        entry = hits.setdefault("leftover_debug_prints", {"tier": 2, "count": 0, "lines": [], "phrases": []})
+        entry["count"] = print_count
+    if nonblank >= 20 and comment_lines / max(1, nonblank) > 0.35:
+        add("comment_wall", 3, 0)
+    if max_indent > 5:
+        add("deep_nesting", 3, 0, f"max indent depth {max_indent}")
+    repeated = [(lit, n) for lit, n in literal_counts.items() if n >= 4]
+    if repeated:
+        repeated.sort(key=lambda kv: -kv[1])
+        for lit, n in repeated:
+            entry = hits.setdefault("repeated_magic_string", {"tier": 3, "count": 0, "lines": [], "phrases": []})
+            entry["count"] += n
+            if len(entry["lines"]) < 10:
+                entry["lines"].append(literal_first_line.get(lit, 0))
+            if len(entry["phrases"]) < 3:
+                entry["phrases"].append(f"{lit!r} x{n}")
+
+    findings = []
+    tier_hits = {1: 0, 2: 0, 3: 0}
+    for category in sorted(hits, key=lambda c: (hits[c]["tier"], c)):
+        entry = hits[category]
+        tier_hits[entry["tier"]] += entry["count"]
+        findings.append({
+            "category": category,
+            "tier": entry["tier"],
+            "count": entry["count"],
+            "lines": sorted(set(entry["lines"]))[:10],
+            "phrase": ", ".join(entry["phrases"]),
+            "suggestion": _CODE_SUGGESTIONS.get(category, ""),
+        })
+    points = tier_hits[1] * 3 + tier_hits[2] * 2 + tier_hits[3]
+    verdict = "clustered" if (tier_hits[1] or points >= 6) else ("minor" if points else "clean")
+
+    if run_sanity:
+        try:
+            chk = check_luau_source(source, filename)
+            sanity = {
+                "backend": chk.get("backend"),
+                "toolchainAvailable": chk.get("toolchainAvailable"),
+                "syntaxOk": chk.get("syntaxOk"),
+                "undefinedGlobals": [g.get("symbol") for g in (chk.get("undefinedGlobals") or [])][:20],
+                "compileErrors": (chk.get("compileErrors") or [])[:5],
+            }
+        except Exception:  # noqa: BLE001 - sanity is best-effort; pattern checks already ran
+            sanity = {"backend": "unavailable", "toolchainAvailable": False, "syntaxOk": None,
+                      "undefinedGlobals": [], "compileErrors": []}
+    else:
+        sanity = {"backend": "skipped-bulk-scan", "toolchainAvailable": False, "syntaxOk": None,
+                  "undefinedGlobals": [], "compileErrors": []}
+
+    return {
+        "findings": findings,
+        "tierHits": {"tier1": tier_hits[1], "tier2": tier_hits[2], "tier3": tier_hits[3]},
+        "weightedPoints": points,
+        "verdict": verdict,
+        "lineCount": len(lines),
+        "sanity": sanity,
+    }
+
+
 def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
     """Audit UI copy, inline strings, and 3D scene nodes for AI-slop artifacts and blocky primitive overuse."""
     max_len = max(20, min(500, int(args.get("maxTextLength") or 90)))
@@ -13924,6 +14358,40 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
             if res["prose"]["weightedPoints"]:
                 finding["proseTierHits"] = res["prose"]["tierHits"]
             findings.append(finding)
+
+    code_analyses = []
+    ui_analyses = []
+    studio_scripts_scanned = 0
+
+    for idx, raw_code in enumerate(args.get("codeTexts") or []):
+        analysis = analyze_code_slop(str(raw_code), filename=f"codeTexts[{idx}].lua")
+        analysis["path"] = f"codeTexts[{idx}]"
+        code_analyses.append(analysis)
+        for _f in analysis["findings"]:
+            findings.append({
+                "path": f"codeTexts[{idx}]",
+                "className": "LuauSource",
+                "issues": [_f["category"]],
+                "tier": _f["tier"],
+                "count": _f["count"],
+                "lines": _f["lines"],
+                "suggested": _f["suggestion"],
+            })
+
+    for idx, spec in enumerate(args.get("uiSpecs") or []):
+        analysis = analyze_ui_structure(spec)
+        analysis["path"] = f"uiSpecs[{idx}]"
+        ui_analyses.append(analysis)
+        for _f in analysis["findings"]:
+            findings.append({
+                "path": f"uiSpecs[{idx}]",
+                "className": "UiSpec",
+                "issues": [_f["category"]],
+                "tier": _f["tier"],
+                "count": _f["count"],
+                "paths": _f["paths"],
+                "suggested": _f["suggestion"],
+            })
 
     studio_scanned = False
     fixed_in_studio = 0
@@ -14030,6 +14498,59 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
         if ws_tree:
             _walk_ws(ws_tree)
 
+        if ui_tree:
+            _studio_ui = analyze_ui_structure(ui_tree)
+            _studio_ui["path"] = "StarterGui"
+            ui_analyses.append(_studio_ui)
+            for _f in _studio_ui["findings"]:
+                findings.append({
+                    "path": "StarterGui",
+                    "className": "GuiTree",
+                    "issues": [_f["category"]],
+                    "tier": _f["tier"],
+                    "count": _f["count"],
+                    "paths": _f["paths"],
+                    "suggested": _f["suggestion"],
+                })
+
+        if args.get("scanScripts", True):
+            def _walk_scripts(node):
+                nonlocal studio_scripts_scanned
+                if not isinstance(node, dict) or studio_scripts_scanned >= 40:
+                    return
+                cls = node.get("className") or ""
+                if cls in ("Script", "LocalScript", "ModuleScript"):
+                    sprops = {**(node.get("properties") or {}), **(node.get("structuredProperties") or {})}
+                    src = _slop_unwrap(sprops.get("Source"))
+                    if isinstance(src, str) and src.strip():
+                        label = node.get("path") or node.get("name") or cls
+                        analysis = analyze_code_slop(src[:60000], filename=f"{label}.lua", run_sanity=False)
+                        analysis["path"] = label
+                        code_analyses.append(analysis)
+                        studio_scripts_scanned += 1
+                        for _f in analysis["findings"]:
+                            findings.append({
+                                "path": label,
+                                "className": cls,
+                                "issues": [_f["category"]],
+                                "tier": _f["tier"],
+                                "count": _f["count"],
+                                "lines": _f["lines"],
+                                "suggested": _f["suggestion"],
+                            })
+                for ch in node.get("children") or []:
+                    _walk_scripts(ch)
+
+            for _svc in ("ServerScriptService", "StarterPlayer"):
+                try:
+                    _svc_tree = _unwrap_job(client.submit_job(
+                        "get_tree", {"path": _svc, "depth": 5}, wait=20.0, dm="edit", peer_id=peer_id
+                    )).get("tree")
+                except Exception:  # noqa: BLE001 - a missing service tree must not fail the audit
+                    _svc_tree = None
+                if _svc_tree:
+                    _walk_scripts(_svc_tree)
+
     _ptier = {1: 0, 2: 0, 3: 0}
     _pwords = 0
     for _analysis in prose_analyses:
@@ -14044,6 +14565,21 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
         "pointsPer1000Words": round(_ppoints * 1000 / _pwords, 2) if _pwords else 0.0,
         "verdict": "clustered" if (_ptier[1] or _ppoints >= 6) else ("minor" if _ppoints else "clean"),
     }
+    def _tier_summary(analyses, count_key):
+        _t = {1: 0, 2: 0, 3: 0}
+        for _a in analyses:
+            for _i in (1, 2, 3):
+                _t[_i] += _a["tierHits"][f"tier{_i}"]
+        _pts = _t[1] * 3 + _t[2] * 2 + _t[3]
+        return {
+            count_key: len(analyses),
+            "tierHits": {"tier1": _t[1], "tier2": _t[2], "tier3": _t[3]},
+            "weightedPoints": _pts,
+            "verdict": "clustered" if (_t[1] or _pts >= 6) else ("minor" if _pts else "clean"),
+        }
+
+    code_summary = _tier_summary(code_analyses, "snippetsAnalyzed")
+    ui_summary = _tier_summary(ui_analyses, "treesAnalyzed")
     total_3d = mesh_count + primitive_count
     mesh_ratio = round(mesh_count / total_3d, 3) if total_3d > 0 else 1.0
     clarity_score = max(0, 100 - len(findings) * 12)
@@ -14052,6 +14588,11 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
         "ok": True,
         "visualClarityScore": clarity_score,
         "proseSummary": prose_summary,
+        "codeAnalyses": code_analyses,
+        "codeSummary": code_summary,
+        "uiAnalyses": ui_analyses,
+        "uiSummary": ui_summary,
+        "studioScriptsScanned": studio_scripts_scanned,
         "findingsCount": len(findings),
         "findings": findings,
         "sanitizedTexts": sanitized_texts,

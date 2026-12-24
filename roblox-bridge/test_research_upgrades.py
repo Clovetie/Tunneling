@@ -211,7 +211,7 @@ class TestTunnelDoctor(unittest.TestCase):
         state = self._state()
         state.tunnel.public_url = "https://example.trycloudflare.com"
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.4.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.5.0)"})
         doctor = state.tunnel_report()["doctor"]
         self.assertTrue(doctor["publicReady"])
         health = next(c for c in doctor["checks"] if c["id"] == "publicHealth")
@@ -225,7 +225,7 @@ class TestTunnelDoctor(unittest.TestCase):
     def test_quick_tunnel_url_stability_warns_about_rotation(self):
         state = self._state()
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.4.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.5.0)"})
         state.tunnel.public_url = "https://example-quick.trycloudflare.com"
         checks = {c["id"]: c for c in state.tunnel_report()["doctor"]["checks"]}
         self.assertIn("urlStability", checks)
@@ -969,6 +969,138 @@ class TestDeSlopProseV84(unittest.TestCase):
         self.assertIn("DE-SLOPPER", entry_src)
         self.assertIn("prose-lexicon.md", entry_src)
         self.assertTrue((root / "roblox-bridge/docs/DE_SLOP.md").is_file())
+
+class TestUiCodeSlopV85(unittest.TestCase):
+    """v8.5: UI-structure + Luau-code de-slop inside de_slop_audit."""
+
+    SLOP_CODE = (
+        "-- 🚀 amazing system 💡\n"
+        "local function neverUsed()\n"
+        "end\n"
+        "local s = \"Lorem ipsum dolor sit amet\"\n"
+        "print(\"a\"); print(\"b\"); print(\"c\"); print(\"d\"); print(\"e\")\n"
+        "while true do\n"
+        "    local x = tick()\n"
+        "end\n"
+        "if false then print(\"dead\") end\n"
+    )
+
+    CLEAN_CODE = (
+        "local RunService = game:GetService(\"RunService\")\n"
+        "local function step()\n"
+        "    return 1\n"
+        "end\n"
+        "while true do\n"
+        "    step()\n"
+        "    RunService.Heartbeat:Wait()\n"
+        "end\n"
+    )
+
+    SLOP_SPEC = {
+        "name": "SlopGui", "className": "ScreenGui", "children": [
+            {"name": "BG", "className": "Frame",
+             "properties": {"BackgroundColor3": {"__t": "Color3", "v": [1, 0, 1]}},
+             "children": [
+                 {"name": "G1", "className": "UIGradient"},
+                 {"name": "G2", "className": "UIGradient"},
+                 {"name": "T1", "className": "TextLabel",
+                  "properties": {"Text": "🚀🔥 AMAZING DEAL BUY NOW CLICK HERE!!",
+                                 "TextColor3": {"__t": "Color3", "v": [1, 1, 1]},
+                                 "BackgroundColor3": {"__t": "Color3", "v": [0.95, 0.95, 0.95]},
+                                 "TextSize": 9}},
+                 {"name": "B1", "className": "TextButton",
+                  "properties": {"Text": "TextButton",
+                                 "Size": {"__t": "UDim2", "v": [0, 20, 0, 20]}}},
+             ]},
+        ],
+    }
+
+    CLEAN_SPEC = {
+        "name": "Hud", "className": "ScreenGui", "children": [
+            {"name": "Panel", "className": "Frame",
+             "properties": {"BackgroundColor3": {"__t": "Color3", "v": [0.08, 0.09, 0.11]}},
+             "children": [
+                 {"name": "HP", "className": "TextLabel",
+                  "properties": {"Text": "Health 80",
+                                 "TextColor3": {"__t": "Color3", "v": [0.92, 0.94, 0.97]},
+                                 "TextSize": 14}},
+                 {"name": "Heal", "className": "TextButton",
+                  "properties": {"Text": "Heal",
+                                 "Size": {"__t": "UDim2", "v": [0, 120, 0, 40]}},
+                  "children": [
+                      {"name": "Icon", "className": "ImageLabel"},
+                  ]},
+             ]},
+        ],
+    }
+
+    def test_code_tiers_detected(self):
+        out = mcp_core.analyze_code_slop(self.SLOP_CODE, run_sanity=False)
+        cats = {f["category"] for f in out["findings"]}
+        for expected in ("placeholder_code", "empty_function_stub", "busy_loop_no_yield",
+                         "emoji_in_code", "leftover_debug_prints", "dead_branch"):
+            self.assertIn(expected, cats, expected)
+        self.assertEqual(out["verdict"], "clustered")
+        self.assertGreaterEqual(out["tierHits"]["tier1"], 3)
+
+    def test_clean_code_passes(self):
+        out = mcp_core.analyze_code_slop(self.CLEAN_CODE, run_sanity=False)
+        self.assertEqual(out["weightedPoints"], 0)
+        self.assertEqual(out["verdict"], "clean")
+
+    def test_code_sanity_block_shape(self):
+        out = mcp_core.analyze_code_slop("local x = 1\n", filename="t.lua")
+        self.assertIn("backend", out["sanity"])
+        self.assertIn("syntaxOk", out["sanity"])
+        self.assertIn("undefinedGlobals", out["sanity"])
+
+    def test_ui_structure_detected(self):
+        out = mcp_core.analyze_ui_structure(self.SLOP_SPEC)
+        cats = {f["category"] for f in out["findings"]}
+        for expected in ("emoji_in_ui_text", "placeholder_copy", "unreadable_contrast",
+                         "gradient_wash", "rainbow_neon_color", "tiny_tap_target", "tiny_text"):
+            self.assertIn(expected, cats, expected)
+        self.assertEqual(out["verdict"], "clustered")
+        self.assertGreaterEqual(out["tierHits"]["tier1"], 3)
+
+    def test_clean_ui_spec_passes(self):
+        out = mcp_core.analyze_ui_structure(self.CLEAN_SPEC)
+        self.assertEqual(out["weightedPoints"], 0)
+        self.assertEqual(out["verdict"], "clean")
+
+    def test_shipped_hud_prefab_has_no_tier1(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        hud = json.loads((root / "roblox-kit/prefabs/hud_modern_shell.json").read_text(encoding="utf-8"))
+        tree = hud["tree"][0] if isinstance(hud.get("tree"), list) else hud.get("tree")
+        out = mcp_core.analyze_ui_structure(tree)
+        self.assertEqual(out["tierHits"]["tier1"], 0)
+
+    def test_helper_code_and_ui_summaries(self):
+        out = mcp_core.de_slop_audit_helper(
+            StubClient(),
+            {"codeTexts": [self.SLOP_CODE], "uiSpecs": [self.SLOP_SPEC], "includeStudio": False},
+        )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["codeSummary"]["verdict"], "clustered")
+        self.assertEqual(out["uiSummary"]["verdict"], "clustered")
+        self.assertEqual(out["codeSummary"]["snippetsAnalyzed"], 1)
+        self.assertEqual(out["uiSummary"]["treesAnalyzed"], 1)
+        cats = {i for f in out["findings"] for i in f["issues"]}
+        self.assertIn("busy_loop_no_yield", cats)
+        self.assertIn("gradient_wash", cats)
+
+    def test_knowledge_wiring_v85(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        ref = (root / ".claude/skills/de-slop-and-visual-clarity/references"
+               "/ui-and-code-slop.md").read_text(encoding="utf-8")
+        self.assertIn("busy_loop_no_yield", ref)
+        self.assertIn("gradient_wash", ref)
+        entry_src = (root / "roblox-bridge/entry_prompts.py").read_text(encoding="utf-8")
+        self.assertIn("codeTexts", entry_src)
+        self.assertIn("uiSpecs", entry_src)
+        skill = (root / ".claude/skills/de-slop-and-visual-clarity/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("ui-and-code-slop.md", skill)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

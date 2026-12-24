@@ -82,6 +82,28 @@ Hard rules that survive every rewrite: no em-dashes in shipped copy
 verb; name the specific thing instead of announcing importance; two items
 beat three; trust the reader (cut softening and hand-holding).
 
+## UI structure and code (v8.5)
+
+The same audit now covers the two other things agents generate. UI trees
+(prefab/Studio node shape, passed as `uiSpecs` or scanned live in
+StarterGui) are checked for gradient washes (2+ `UIGradient`), emoji or
+placeholder/default copy, contrast below 4.5 (below 3.0 is Tier 1),
+rainbow-saturated fills, text over 90 chars, all-caps walls, `TextSize`
+under 12, tap targets under 28px, button clusters with no icons, HUDs
+over 12 text elements, and hand-placed sprawl with no layout class.
+Geometry across viewports remains `audit_ui_layout`'s job; this layer
+judges filler. Luau snippets (`codeTexts`, plus live Script/LocalScript/
+ModuleScript sources under `scanScripts`, bounded at 40) are checked for
+placeholder markers, empty function stubs, `while true` loops with no
+yield in the next 12 lines (a freeze risk, Tier 1), 4+ leftover `print(`
+calls, emoji, dead `if false/true` branches, comment walls,
+commented-out code, lines over 140 chars, nesting over 5, and string
+literals repeated 4+ times. Each code analysis carries a `sanity` block
+from the Luau checker (syntax, undefined globals, backend); when no
+toolchain exists on the machine it says `unavailable` instead of
+claiming a pass. Patterns and fixes: the skill reference
+`references/ui-and-code-slop.md`.
+
 ## False-positive discipline
 
 The detector flags patterns, not people. Legitimate engineering prose

@@ -1,6 +1,6 @@
 # Arena Bridge double-click launcher and updater
 
-The v8.4.0 launcher provides a guided Windows workflow without requiring the operator to remember Python commands. It uses only the Python standard library and reuses the existing `setup.py`, `arena_studio.py`, tunnel supervisor, and token handling.
+The v8.5.0 launcher provides a guided Windows workflow without requiring the operator to remember Python commands. It uses only the Python standard library and reuses the existing `setup.py`, `arena_studio.py`, tunnel supervisor, and token handling.
 
 ## Quick start
 

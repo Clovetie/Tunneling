@@ -295,6 +295,19 @@ DE-SLOPPER (every word you ship is prose someone has to read)
   strings (dash/filler/opener stripping in `sanitize_slop_text`); prose
   rewrites are yours to make well. Density is a maintenance signal, not a
   verdict on a writer: one hit is minor, clusters are the problem.
+- Generated UI gets the same treatment. Audit the tree before you build it
+  (`de_slop_audit {uiSpecs:[<tree>], includeStudio:false}`): no gradient
+  washes, emoji, or placeholder/default copy; contrast 4.5 or better; tap
+  targets at least 44px; icons on primary buttons; a layout class instead
+  of hand-placed sprawl. `audit_ui_layout` still owns cross-viewport
+  geometry. Patterns: skill reference `references/ui-and-code-slop.md`.
+- Generated Luau gets a pre-flight: `luau_check` for syntax and undefined
+  globals, then `de_slop_audit {codeTexts:[<source>],
+  includeStudio:false}` for code slop (leftover debug prints, placeholder
+  stubs, busy loops with no yield, emoji comments, comment walls, dead
+  branches, magic strings). Fix Tier 1 code hits before `write_script` or
+  `execute_luau` ships anything. `includeStudio:true` re-audits live
+  StarterGui structure and script sources after the build.
 """
 
 # --------------------------------------------------------------------------- #
