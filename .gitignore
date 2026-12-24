@@ -12,6 +12,11 @@ roblox-bridge/dist/
 .arena-update.json
 .arena-managed-files
 
+# Generated MCP client configs (setup.py --write-mcp). The HTTP variant
+# embeds the bridge Bearer token, so these stay local-only, never committed.
+.mcp.json
+.vscode/mcp.json
+
 # Generated release artifacts (rebuild with roblox-bridge/tools/build_release.py)
 release-artifacts/
 

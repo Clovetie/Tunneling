@@ -147,6 +147,10 @@ Researched against the Dec 2026 ecosystem (built-in MCP `video_capture`/`save_pl
 - **innerHTML audit + chat migration.** The five highest-risk sinks (asset gallery, cloud icons, peers table, jobs table, bus tasks/agents) were audited line-by-line: every interpolation of bridge/peer data already goes through `esc()` or `actData()` JSON encoding, so no live hole was found. The direct-chat renderer (free text from any agent/operator) was migrated to DOM building with `textContent`, preserving structure/classes/styles; remaining sinks stay behind the escaping helpers.
 - **Release mechanics:** 8.1.0 across all stamps (same single-source + targeted-Lua process as 8.0.0), CONNECT v8.1 note, CHANGELOG entry, FACTS regenerated (131 tools / 16 resources).
 
+## Post-8.1.0 fix: VS Code dual-format MCP config (2026-12-24)
+
+- `setup.py --write-mcp` previously wrote only the Claude/Cursor-dialect `.mcp.json` (`mcpServers`). Current VS Code (Copilot harness) prefers that file, but older VS Code reads only its native `.vscode/mcp.json` (`servers`, typed entries). The writer now emits both from one source of truth (`build_mcp_json_config` / `build_vscode_mcp_config`, merged into existing files without clobbering other servers), and the stdio entry carries `--auto-install-plugin` so an editor launch bootstraps plugin + bridge itself. Both generated files are gitignored (the HTTP variant embeds the Bearer token). `docs/VS_CODE.md` is the operator walkthrough, including the honest split between "the AI inside your VS Code gets full Studio access" (stdio, same machine) and "the Arena cloud agent" (tunnel / GitHub relay / HANDS MODE, bounded by sandbox egress).
+
 ## Next candidates (research pass, 2026-12-24)
 
 Ordered by evidence from the repo audit and the current MCP/Roblox ecosystem.

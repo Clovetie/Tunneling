@@ -19,7 +19,7 @@ python3 setup.py --write-mcp
 
 - Mints (or recovers from an already-installed `ArenaBridge.lua`) your shared secret in `roblox-bridge/bridge.token` (`0600`).
 - Installs `ArenaBridge.lua` (`v8.1.0`) into your OS Roblox Studio `Plugins` directory (or download it pre-configured from `GET /api/plugin/download`).
-- Writes `.mcp.json` (`--mcp-transport stdio` by default, or `--mcp-transport http` for Streamable HTTP).
+- Writes `.mcp.json` + `.vscode/mcp.json` (`--mcp-transport stdio` by default, or `--mcp-transport http` for Streamable HTTP), so VS Code, Claude Code, Cursor and other MCP hosts pick the bridge up automatically. See the [VS Code setup guide](roblox-bridge/docs/VS_CODE.md).
 - Starts `server.py` (`v8.1.0`) on `http://127.0.0.1:8077` serving the Web Control Center, REST API, and Streamable HTTP MCP (`POST /mcp`).
 
 ### 2. Expose Over a Supervised Public Tunnel (Optional)

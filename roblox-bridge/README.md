@@ -140,6 +140,18 @@ codex mcp add roblox-studio -- python /full/path/to/roblox-bridge/mcp_server.py 
 ```
 *(Add `"--read-only"` to `args` for safe Read-Only Inspector mode.)*
 
+#### VS Code (Copilot Agent mode, Claude Code, Cline, Continue)
+
+Run `python setup.py --write-mcp` (step 1 above), then open this repo folder in
+VS Code. The generated stdio entry self-installs the Studio plugin and starts
+or attaches to the bridge on first launch; open Roblox Studio with your place
+and the plugin connects on its own. In Copilot Chat choose **Agent** mode, open
+the tools picker, and confirm `roblox-studio` is started; ask it to run
+`get_studio_state`. `--write-mcp` writes both dialects (`mcpServers` in the
+root `.mcp.json`, which current VS Code prefers, and `servers` in
+`.vscode/mcp.json`, which older VS Code reads). Full walkthrough, verification
+checklist and troubleshooting: [docs/VS_CODE.md](docs/VS_CODE.md).
+
 #### Streamable HTTP MCP Client (Local or Tunnel)
 - Endpoint: `http://127.0.0.1:8077/mcp` (or `https://some-random-words.trycloudflare.com/mcp`)
 - Header: `Authorization: Bearer <contents of bridge.token>`

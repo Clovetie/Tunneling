@@ -12,7 +12,8 @@ What it does:
      the port + token baked in (leaving the tracked repo source file clean).
   3. Starts server.py v8.1.0 on :8077 (serving Studio polling, REST CLI, Web
      Dashboard, AND Streamable HTTP MCP at http://127.0.0.1:8077/mcp).
-  4. Optionally writes .mcp.json (`--write-mcp`) for Claude Code / Cursor / VS Code
+  4. Optionally writes .mcp.json + .vscode/mcp.json (`--write-mcp`) for
+     Claude Code / Cursor / VS Code (both config dialects; see docs/VS_CODE.md)
      and/or opens a supervised cloudflared/ngrok tunnel (`--tunnel`).
 
 Usage:
@@ -230,7 +231,7 @@ def build_mcp_json_config(
 
     mcp_script = str((HERE / "mcp_server.py").resolve())
     py_exe = sys.executable or "python"
-    args = [mcp_script, "--port", str(port)]
+    args = [mcp_script, "--auto-install-plugin", "--port", str(port)]
     if read_only:
         args.append("--read-only")
     return {
@@ -244,6 +245,44 @@ def build_mcp_json_config(
             }
         }
     }
+
+
+def build_vscode_mcp_config(
+    port: int,
+    read_only: bool = False,
+    transport: str = "stdio",
+    public_url: str = None,
+    token: str = None,
+) -> dict:
+    """VS Code's native dialect (.vscode/mcp.json): top-level "servers" with a
+    typed entry per server. Current VS Code prefers the portable root
+    .mcp.json ("mcpServers") and still reads this file; older VS Code reads
+    only this one — so --write-mcp emits both."""
+    server_key = "roblox-studio-inspector" if read_only else "roblox-studio"
+    if (transport or "stdio").lower() == "http":
+        base = (public_url or f"http://127.0.0.1:{port}").rstrip("/")
+        entry = {"type": "http", "url": f"{base}/mcp"}
+        if token:
+            entry["headers"] = {"Authorization": f"Bearer {token}"}
+        return {"servers": {server_key: entry}}
+    portable = build_mcp_json_config(port=port, read_only=read_only,
+                                     transport="stdio")["mcpServers"][server_key]
+    entry = {"type": "stdio", "command": portable["command"],
+             "args": portable["args"], "env": portable.get("env", {})}
+    return {"servers": {server_key: entry}}
+
+
+def _merge_servers_file(dest_file: Path, top_key: str, servers: dict) -> Path:
+    existing = {}
+    if dest_file.is_file():
+        try:
+            existing = json.loads(dest_file.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    existing.setdefault(top_key, {}).update(servers)
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    dest_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    return dest_file
 
 
 def write_mcp_config(
@@ -261,20 +300,20 @@ def write_mcp_config(
         public_url=public_url,
         token=token,
     )
-    if dest_path.is_dir():
-        dest_file = dest_path / ".mcp.json"
-    else:
-        dest_file = dest_path
-    existing = {}
-    if dest_file.is_file():
-        try:
-            existing = json.loads(dest_file.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
-    existing.setdefault("mcpServers", {}).update(cfg["mcpServers"])
-    dest_file.parent.mkdir(parents=True, exist_ok=True)
-    dest_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    is_dir = dest_path.is_dir()
+    dest_file = dest_path / ".mcp.json" if is_dir else dest_path
+    _merge_servers_file(dest_file, "mcpServers", cfg["mcpServers"])
     say(f"  MCP config written -> {dest_file}", GREEN)
+    if is_dir:
+        # Same server, VS Code's native dialect, so every VS Code version
+        # (and Copilot Agent mode) finds it without hand-editing JSON.
+        vscode_cfg = build_vscode_mcp_config(
+            port=port, read_only=read_only, transport=transport,
+            public_url=public_url, token=token,
+        )
+        vscode_file = _merge_servers_file(
+            dest_path / ".vscode" / "mcp.json", "servers", vscode_cfg["servers"])
+        say(f"  VS Code MCP config written -> {vscode_file}", GREEN)
     return dest_file
 
 

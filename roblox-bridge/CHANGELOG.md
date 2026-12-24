@@ -4,6 +4,11 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## Unreleased
+
+### Fixed
+- **VS Code MCP configuration now works out of the box on every VS Code version** — `setup.py --write-mcp` (and the launcher's *Configure stdio MCP*) now write both dialects side by side: the portable root `.mcp.json` (`mcpServers`, preferred by current VS Code / Copilot Agent mode) and VS Code's native `.vscode/mcp.json` (`servers`, read by older VS Code). The generated stdio entry also gained `--auto-install-plugin`, so the first launch from the editor installs/syncs the Studio plugin and starts or attaches to the bridge by itself. Generated config files are gitignored because the HTTP variant embeds the bridge Bearer token. Walkthrough: `docs/VS_CODE.md`.
+
 ## 8.1.0 (2026-12-24)
 
 ### Added

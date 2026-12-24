@@ -3737,6 +3737,15 @@ class TestSetupTokenRecovery(unittest.TestCase):
                 mcp_file = bridge_setup.write_mcp_config(tmp_dir, port=8077, read_only=False)
                 parsed = json.loads(mcp_file.read_text(encoding="utf-8"))
                 self.assertIn("roblox-studio", parsed["mcpServers"])
+                # VS Code native dialect written alongside: typed stdio entry
+                # that self-installs the Studio plugin on first launch.
+                vscode_cfg = json.loads(
+                    (tmp_dir / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+                vs_entry = vscode_cfg["servers"]["roblox-studio"]
+                self.assertEqual(vs_entry["type"], "stdio")
+                self.assertTrue(vs_entry["args"][0].endswith("mcp_server.py"))
+                self.assertIn("--auto-install-plugin", vs_entry["args"])
+                self.assertEqual(vs_entry["env"]["BRIDGE_URL"], "http://127.0.0.1:8077")
             finally:
                 bridge_setup.TOKEN_FILE = orig_token_file
 
@@ -6219,6 +6228,13 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
                 cfg["mcpServers"]["roblox-studio"]["headers"]["Authorization"],
                 "Bearer chmodsecret112233",
             )
+            vscode_http = json.loads(
+                (sub_tmp / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+            vs_http = vscode_http["servers"]["roblox-studio"]
+            self.assertEqual(vs_http["type"], "http")
+            self.assertEqual(vs_http["url"], "https://mcp.example.com/mcp")
+            self.assertEqual(vs_http["headers"]["Authorization"],
+                             "Bearer chmodsecret112233")
         finally:
             bridge_setup.TOKEN_FILE = orig_tok
 
