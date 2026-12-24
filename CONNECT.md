@@ -1,11 +1,12 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
-> **v8.3 note (2026-12-24):** the bridge is now `8.3.0`, and so is the `ArenaBridge.lua`
-> Studio plugin. New parity tools closing the last implementable rows of the built-in
-> matrix: `search_asset` (remote Creator Store search via Open Cloud; needs an API key with
-> Creator Store read access, unlike the built-in's session auth), `upload_image` (URL-batch
-> image upload through the `import_image` pipeline with per-item failure isolation), and
-> `http_get` (Roblox-docs-scoped fetch with keyword excerpts). Current surface:
+> **v8.4 note (2026-12-24):** the bridge is now `8.4.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. This release is the De-Slopper: `de_slop_audit` gains a tiered prose
+> analysis (Tier 1 dead giveaways, Tier 2 corporate tells, Tier 3 weak signals) with a
+> weighted density score and a clean/minor/clustered verdict, the sanitizer now strips
+> leading sycophancy/throat-clearing openers, and the knowledge base lands in the
+> `de-slop-and-visual-clarity` skill references plus `roblox-bridge/docs/DE_SLOP.md`.
+> The entry prompts teach the audit-then-rewrite workflow. Current surface:
 > **135 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
 > skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
 > (+20 `.rbxmx` models) and 4,320 licensed kit assets.

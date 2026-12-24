@@ -4,6 +4,18 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.4.0 (2026-12-24)
+
+### Added
+- **De-Slopper (tiered prose analysis)** — `de_slop_audit` now runs `analyze_prose_slop` over inline `texts` and live Studio UI strings: Tier 1 dead giveaways (sycophancy, chatbot residue, focal words: delve/tapestry/realm/meticulously), Tier 2 corporate and inflated tells (leverage-class verbs, seamless/robust, throat-clearing, emphasis crutches, significance inflation, vague attribution and declaratives, hedge stacks, binary contrasts, participle tails), Tier 3 weak signals (formal transitions, meta-commentary, copula avoidance, adverb and rule-of-three clusters, em-dash and negative-listing patterns). Per-text findings carry category, tier, count, line numbers and a one-line fix, plus tier hits, a weighted score (3/2/1 points), points per 1,000 words, and a clean/minor/clustered verdict in `proseSummary`. It measures pattern density, never authorship: one hit is minor, clusters are the problem.
+- **Knowledge resources** — `docs/DE_SLOP.md` (what slop is, why models produce it, the three layers, false-positive discipline, sources) and three new skill references under `de-slop-and-visual-clarity`: `references/prose-lexicon.md` (tiered phrases with plain replacements), `references/structures.md` (binary contrasts, false agency, negative listings, rule-of-three, sandwich rhythm), and `references/before-after.md` (worked rewrites for dialogue, HUD tooltips, docs, commits, chat). Phrase and pattern lists adapted from stop-slop (MIT), the ai-slop-detector pattern catalogue, and slopbuster-style tiering; the Tier 1 focal-word list follows Kobak et al.'s excess-word research.
+
+### Changed
+- `sanitize_slop_text` strips leading sycophancy/throat-clearing openers (`Great question!`, `Here's the thing:`) in addition to dashes and filler connectors, reporting them in `openersStripped`; the `arena_entry`/`build_entry` prompts gain a DE-SLOPPER section teaching audit → rewrite → re-audit plus the five-dimension self-score (Directness, Rhythm, Trust, Authenticity, Density). No new tools (still 135); no schema breaks.
+
+### Compatibility notes
+- Release stamps move to `8.4.0` (bridge, plugin, mock, launcher, workflow, facility). `de_slop_audit` output gains additive fields (`proseSummary`, per-text `prose` analyses); `sanitizedTexts` entries gain `openersStripped`.
+
 ## 8.3.0 (2026-12-24)
 
 ### Added

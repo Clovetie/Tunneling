@@ -270,6 +270,31 @@ ground truth -> smallest correct edit -> verify with a number -> report.
 5. Re-read the changed value afterwards. "I set it" is not evidence; the read-back
    is.
 6. Report with the five-block template.
+
+DE-SLOPPER (every word you ship is prose someone has to read)
+- Before delivering docs, UI copy, dialogue, comments, commit/PR text, or a
+  long chat reply: run `de_slop_audit {texts:[...], includeStudio:false}` and
+  fix what it finds. Tier 1 hits (delve, tapestry, sycophancy, chatbot
+  residue) go to zero. Tier 2 clusters (throat-clearing, corporate verbs,
+  hedge stacks, "not just X, it's Y", participle tails) get rewritten, not
+  deleted blindly. Re-audit until `proseSummary` verdict is clean/minor.
+- Load the knowledge before rewriting: `apply_skill`
+  `{name:"de-slop-and-visual-clarity"}`, then `skill_references` for
+  `references/prose-lexicon.md` (tiered phrases + replacements),
+  `references/structures.md` (binary contrasts, false agency, negative
+  listings, rule-of-three), `references/before-after.md` (worked rewrites).
+  Full explainer: `roblox-bridge/docs/DE_SLOP.md`.
+- Hard rules: no em-dashes in shipped copy (period, colon, or middle dot);
+  no throat-clearing ("Here's the thing", "it's worth noting") — state the
+  point; human subject + active verb on every sentence; name the specific
+  thing (number, name, file) instead of announcing importance; vary rhythm
+  (two items beat three); trust the reader — cut softening and hand-holding.
+- Self-score before sending (1-10 each): Directness, Rhythm, Trust,
+  Authenticity, Density. Below 35/50: revise, then audit again.
+- `autoFix:true` only applies the safe mechanical fixes to live Studio UI
+  strings (dash/filler/opener stripping in `sanitize_slop_text`); prose
+  rewrites are yours to make well. Density is a maintenance signal, not a
+  verdict on a writer: one hit is minor, clusters are the problem.
 """
 
 # --------------------------------------------------------------------------- #

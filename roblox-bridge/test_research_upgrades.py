@@ -15,6 +15,7 @@ import os
 import shutil
 import sys
 import tempfile
+import pathlib
 import unittest
 from unittest import mock
 
@@ -210,7 +211,7 @@ class TestTunnelDoctor(unittest.TestCase):
         state = self._state()
         state.tunnel.public_url = "https://example.trycloudflare.com"
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.3.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.4.0)"})
         doctor = state.tunnel_report()["doctor"]
         self.assertTrue(doctor["publicReady"])
         health = next(c for c in doctor["checks"] if c["id"] == "publicHealth")
@@ -224,7 +225,7 @@ class TestTunnelDoctor(unittest.TestCase):
     def test_quick_tunnel_url_stability_warns_about_rotation(self):
         state = self._state()
         state.tunnel.state = "online"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.3.0)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.4.0)"})
         state.tunnel.public_url = "https://example-quick.trycloudflare.com"
         checks = {c["id"]: c for c in state.tunnel_report()["doctor"]["checks"]}
         self.assertIn("urlStability", checks)
@@ -890,6 +891,84 @@ class TestHttpGetV83(unittest.TestCase):
         self.assertTrue(out["truncated"])
         self.assertEqual(out["title"], "Docs")
 
+
+
+
+class TestDeSlopProseV84(unittest.TestCase):
+    """v8.4: tiered prose analysis inside de_slop_audit + knowledge wiring."""
+
+    SLOP = (
+        "Great question! Furthermore, let's delve into this seamless tapestry. "
+        "It's not just a tool, it's a mindset. This may potentially help, "
+        "highlighting its importance. I hope this helps!"
+    )
+
+    def test_tiered_categories_detected(self):
+        out = mcp_core.analyze_prose_slop(self.SLOP)
+        cats = {f["category"] for f in out["findings"]}
+        for expected in ("sycophancy", "chatbot_residue", "focal_word",
+                         "formal_transition", "binary_contrast",
+                         "hedge_stack", "participial_tail"):
+            self.assertIn(expected, cats, expected)
+        self.assertGreaterEqual(out["tierHits"]["tier1"], 3)
+        self.assertGreaterEqual(out["tierHits"]["tier2"], 2)
+        self.assertEqual(out["verdict"], "clustered")
+        formal = mcp_core.analyze_prose_slop("It is not just a rack, it is a habitat.")
+        self.assertIn("binary_contrast", {f["category"] for f in formal["findings"]})
+
+    def test_clean_text_passes(self):
+        clean = ("The generator is offline. Flip the basement breaker and wait "
+                 "ten seconds. Pump two pays for the elevator repair.")
+        out = mcp_core.analyze_prose_slop(clean)
+        self.assertEqual(out["weightedPoints"], 0)
+        self.assertEqual(out["verdict"], "clean")
+        self.assertEqual(out["findings"], [])
+
+    def test_rule_of_three_needs_a_cluster(self):
+        one = "Fast, simple, and powerful beats slow."
+        self.assertNotIn("rule_of_three",
+                         {f["category"] for f in mcp_core.analyze_prose_slop(one)["findings"]})
+        three = ("Fast, simple, and powerful beats slow. "
+                 "It is clear, consistent, and connected by design. "
+                 "Quiet, sturdy, and honest work wins.")
+        out = mcp_core.analyze_prose_slop(three)
+        hits = [f for f in out["findings"] if f["category"] == "rule_of_three"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["count"], 3)
+
+    def test_adverb_cluster(self):
+        text = "This really truly genuinely simply works."
+        out = mcp_core.analyze_prose_slop(text)
+        self.assertIn("adverb_cluster", {f["category"] for f in out["findings"]})
+
+    def test_sanitize_strips_leading_openers(self):
+        res = mcp_core.sanitize_slop_text("Great question! The elevator needs power.")
+        self.assertTrue(res["cleaned"].startswith("The elevator"))
+        self.assertIn("slop_opener_stripped", res["issues"])
+        self.assertTrue(res["openersStripped"])
+
+    def test_helper_exposes_prose_summary(self):
+        out = mcp_core.de_slop_audit_helper(
+            StubClient(), {"texts": [self.SLOP], "includeStudio": False})
+        self.assertTrue(out["ok"])
+        self.assertGreaterEqual(out["proseSummary"]["tierHits"]["tier1"], 3)
+        self.assertEqual(out["proseSummary"]["verdict"], "clustered")
+        self.assertIn("prose", out["sanitizedTexts"][0])
+
+    def test_knowledge_files_and_entry_prompt_wiring(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        lexicon = (root / ".claude/skills/de-slop-and-visual-clarity/references"
+                   "/prose-lexicon.md").read_text(encoding="utf-8")
+        self.assertIn("Tier 1", lexicon)
+        self.assertIn("delve", lexicon)
+        structures = (root / ".claude/skills/de-slop-and-visual-clarity/references"
+                      "/structures.md").read_text(encoding="utf-8")
+        self.assertIn("False agency", structures)
+        self.assertIn("Binary contrast", structures)
+        entry_src = (root / "roblox-bridge/entry_prompts.py").read_text(encoding="utf-8")
+        self.assertIn("DE-SLOPPER", entry_src)
+        self.assertIn("prose-lexicon.md", entry_src)
+        self.assertTrue((root / "roblox-bridge/docs/DE_SLOP.md").is_file())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

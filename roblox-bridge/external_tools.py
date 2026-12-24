@@ -334,7 +334,7 @@ class MCPStdioClient:
             self._send_and_wait("initialize", {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "arena-roblox-bridge", "version": "8.3.0"},
+                "clientInfo": {"name": "arena-roblox-bridge", "version": "8.4.0"},
             })
             self._write({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
         except Exception:

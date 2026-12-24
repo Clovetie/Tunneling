@@ -1,6 +1,6 @@
 ---
 name: de-slop-and-visual-clarity
-description: Eliminate AI-slop artifacts (em-dashes, robotic filler connectors, text-wall UI, blocky primitive spam) and enforce icon-first visual clarity and 3D meshes.
+description: Eliminate AI-slop artifacts (em-dashes, robotic filler connectors, text-wall UI, blocky primitive spam) and prose AI tells (sycophancy, throat-clearing, corporate verbs, hedge stacks, binary contrasts) in docs, dialogue, comments, and chat replies; enforce icon-first visual clarity and 3D meshes.
 ---
 
 # De-Slop & Visual Clarity Engineering Skill
@@ -33,6 +33,38 @@ Use this skill on **every** UI screen, NPC dialogue tree, quest prompt, tooltip,
    - Never build furniture, trees, crates, lanterns, weapons, vehicles, or architectural props out of stacks of untextured rectangular `Part` blocks when the repo provides **520 commercial-safe 3D meshes** (`spawn_kit_mesh`, `search_assets(assetType="model")`, `import_rbxmx`)!
    - Use `Part`s for structural floors/walls/colliders, and dress every focal point with real 3D meshes (`MeshPart` / `.rbxmx` models) + surface materials + localized `PointLight`/`SpotLight`.
 
+## 4. Prose De-Slop: Docs, Dialogue, Comments, Chat Replies
+
+UI strings are only half the surface. The same tells infect docs, NPC
+dialogue, code comments, commit messages, and chat replies. `de_slop_audit`
+now runs a tiered prose analysis (Tier 1 dead giveaways, Tier 2 corporate
+tells, Tier 3 weak signals) over any inline `texts` and reports a weighted
+density score plus a clean/minor/clustered verdict in `proseSummary`. It
+measures pattern density, never authorship.
+
+**Workflow (every piece of shipped prose):**
+
+1. Write plain first: human subject, active verb, the specific thing
+   (name, number, file). No announcement layers.
+2. Audit the draft: `de_slop_audit {texts:[...], includeStudio:false}`.
+3. Fix Tier 1 to zero (sycophancy, chatbot residue, focal words like
+   delve/tapestry/realm). Rewrite Tier 2 *clusters* (throat-clearing,
+   corporate verbs, hedge stacks, "not just X, it's Y", participle tails)
+   rather than word-swapping single hits.
+4. Load `references/prose-lexicon.md` (tiered phrases + replacements),
+   `references/structures.md` (binary contrasts, false agency, negative
+   listings, rule-of-three, sandwich rhythm), and
+   `references/before-after.md` (worked game/docs rewrites) when a cluster
+   needs more than deletion.
+5. Re-audit until the verdict is clean/minor, then self-score 1-10 on
+   Directness, Rhythm, Trust, Authenticity, Density. Below 35/50: revise.
+
+Hard rules: no em-dashes (period, colon, or middle dot); no
+throat-clearing ("Here's the thing", "it's worth noting"); every sentence
+names an actor doing something; specifics beat adjectives; two items beat
+three; cut softening and hand-holding. Density is a maintenance signal,
+not a verdict on a writer: one hit is minor, clusters are the problem.
+
 ## Verification
-- Run **`de_slop_audit(includeStudio=true, autoFixText=true)`** to scan `StarterGui`, `Workspace`, and scripts for em-dashes, AI filler words, verbose HUD text walls, and low mesh-to-part ratios, and verify `slopScore == 0` (`clarityScore >= 90`).
+- Run **`de_slop_audit(includeStudio=true, autoFix=true)`** to scan `StarterGui` and `Workspace` for em-dashes, AI filler words, verbose HUD text walls, and low mesh-to-part ratios, and verify `visualClarityScore >= 90`. For prose drafts pass `texts:[...]` with `includeStudio:false` and check `proseSummary` (Tier 1 hits = 0).
 - This bounded score does not prove readable layout, accessible interaction, runtime correctness, or good art; inspect representative views and exercise the UI separately.

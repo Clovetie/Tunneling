@@ -4097,10 +4097,14 @@ TOOL_SPECS = [
         "name": "de_slop_audit",
         "description": (
             "Audit and sanitize Roblox UI (`StarterGui`), 3D scenes (`Workspace`), or inline `texts` for AI-slop "
-            "artifacts: em-dashes (`—`, `–`), robotic filler connectors (`Furthermore`, `Moreover`, `Delve`, "
-            "`Tapestry`, `Seamless`, `In conclusion`), wall-of-text `TextLabel` dumps (>90 chars), missing button/badge "
-            "iconography, and blocky primitive ratios vs 3D meshes (`MeshPart`/`SpecialMesh`). Set `autoFix=True` to "
-            "automatically rewrite live UI copy in Studio."
+            "artifacts: em-dashes, robotic filler connectors, wall-of-text `TextLabel` dumps (>90 chars), missing "
+            "button/badge iconography, and blocky primitive ratios vs 3D meshes. Inline `texts` also get a tiered "
+            "prose analysis (Tier 1 dead giveaways: delve/tapestry/sycophancy/chatbot residue; Tier 2: corporate "
+            "verbs, throat-clearing, hedge stacks, binary contrasts, participle tails; Tier 3: formal transitions, "
+            "adverb and rule-of-three clusters) with a weighted density score and clean/minor/clustered verdict in "
+            "`proseSummary`. Set `autoFix=True` to apply the safe mechanical fixes (dash/filler/opener stripping) to "
+            "live UI copy in Studio; prose rewrites are yours to make — knowledge lives in the "
+            "`de-slop-and-visual-clarity` skill references and `docs/DE_SLOP.md`."
         ),
         "inputSchema": {
             "type": "object",
@@ -13293,6 +13297,15 @@ def sanitize_slop_text(raw: str, max_chars: int = 90) -> dict:
         cleaned = cleaned.replace(" \u2014 ", " \u00b7 ").replace("\u2014", " \u00b7 ")
         cleaned = cleaned.replace(" \u2013 ", " \u00b7 ").replace("\u2013", "-")
         cleaned = cleaned.replace(" -- ", " \u00b7 ")
+    stripped_openers = []
+    for _ in range(3):
+        _lead_match = _SLOP_LEAD_RE.match(cleaned)
+        if not _lead_match:
+            break
+        stripped_openers.append(_lead_match.group(0).strip())
+        cleaned = cleaned[_lead_match.end():].lstrip()
+    if stripped_openers:
+        issues.append("slop_opener_stripped")
     found_fillers = [m.group(0) for m in _SLOP_FILLER_RE.finditer(cleaned)]
     if found_fillers:
         issues.append("robotic_filler_connector")
@@ -13307,6 +13320,7 @@ def sanitize_slop_text(raw: str, max_chars: int = 90) -> dict:
         "changed": cleaned != original,
         "issues": issues,
         "fillerWordsFound": found_fillers,
+        "openersStripped": stripped_openers,
     }
 
 
@@ -13655,23 +13669,261 @@ def build_vfx_emitter_helper(client: BridgeClient, args: dict, peer_id: str = No
     }
 
 
+#: Leading sycophancy / throat-clearing openers the sanitizer may strip
+#: (defined here, referenced by `sanitize_slop_text` above at call time).
+_SLOP_LEAD_RE = re.compile(
+    r"^\s*(?:great question|excellent point|brilliant observation|what a thoughtful question|"
+    r"you(?:'re| are) absolutely right|certainly|of course|happy to help|i'?d be happy to help|"
+    r"here'?s the thing|here'?s (?:what|why)(?:\s+\w+){0,3}\s*[:,.!]|let me be clear|"
+    r"it'?s worth noting(?: that)?|it is worth noting(?: that)?|needless to say|"
+    r"when it comes to)\s*[:,.!]?\s+",
+    re.IGNORECASE,
+)
+
+#: Tiered prose-slop lexicon. Tier 1 = dead giveaways (3 pts), Tier 2 =
+#: corporate/inflated tells (2 pts), Tier 3 = weak signals (1 pt). Phrase
+#: lists adapted from the public stop-slop / ai-slop-detector pattern sets
+#: (MIT); tiering follows slopbuster-style weighting. Density, not presence,
+#: is the signal: one hit is minor, clusters are the problem.
+_PROSE_PHRASE_TIERS = (
+    (1, "sycophancy", (
+        "great question", "excellent point", "brilliant observation",
+        "what a thoughtful question", "you're absolutely right",
+        "you are absolutely right", "i love this",
+    )),
+    (1, "chatbot_residue", (
+        "i hope this helps", "as an ai", "happy to help", "i'd be happy to",
+        "certainly! here's", "let me know if you need",
+    )),
+    (2, "throat_clearing", (
+        "here's the thing", "let me be clear", "it's worth noting",
+        "it is worth noting", "it turns out", "needless to say",
+        "at the end of the day", "in conclusion", "let's dive in",
+        "let us dive in",
+    )),
+    (2, "emphasis_crutch", (
+        "let that sink in", "make no mistake", "this matters because",
+    )),
+    (2, "significance_inflation", (
+        "stands as a testament", "plays a vital role", "plays a crucial role",
+        "pivotal moment", "rich tapestry", "testament to the",
+    )),
+    (2, "vague_attribution", (
+        "experts agree", "studies show", "many believe", "research suggests",
+        "it is widely recognized", "widely recognised",
+    )),
+    (2, "vague_declarative", (
+        "the implications are significant", "the stakes are high",
+        "the reasons are structural", "the consequences are real",
+        "this is the deepest problem",
+    )),
+    (3, "meta_commentary", (
+        "let me walk you through", "as we'll see", "the rest of this guide",
+        "in this section, we",
+    )),
+)
+
+_PROSE_WORD_TIERS = (
+    (1, "focal_word", (
+        "delve", "delves", "delving", "tapestry", "realm", "meticulously",
+    )),
+    (2, "corporate_verb", (
+        "leverage", "leveraging", "leveraged", "utilize", "utilise",
+        "streamline", "elevate", "foster", "showcase", "showcasing",
+        "harness",
+    )),
+    (2, "inflated_term", (
+        "seamless", "robust", "pivotal", "intricate", "synergy",
+        "underscore", "underscores", "underscoring", "testament",
+    )),
+    (3, "formal_transition", (
+        "moreover", "furthermore", "additionally", "consequently",
+        "nevertheless", "nonetheless",
+    )),
+)
+
+_PROSE_SUGGESTIONS = {
+    "sycophancy": "Delete the praise and answer the point.",
+    "chatbot_residue": "End at the last useful sentence; drop the sign-off.",
+    "focal_word": "Say the plain thing (look at, show, examine).",
+    "corporate_verb": "Use the plain verb (use, simplify, improve).",
+    "inflated_term": "Quantify it or cut it; name the specific property.",
+    "formal_transition": "Delete it; start with the subject.",
+    "throat_clearing": "Cut the announcement; state the point directly.",
+    "emphasis_crutch": "Delete it; show the consequence instead.",
+    "significance_inflation": "State the fact; drop the importance announcement.",
+    "vague_attribution": "Cite the source/number or drop the claim.",
+    "vague_declarative": "Name the specific thing instead of announcing importance.",
+    "meta_commentary": "Delete; let the text move without narrating itself.",
+    "em_dash": "Replace with a period, colon, or middle dot.",
+    "binary_contrast": "State Y directly; drop the not-X runway.",
+    "negative_listing": "State the final item only.",
+    "participial_tail": "Delete the tail or replace it with the fact it gestures at.",
+    "copula_avoidance": "Use 'is'.",
+    "hedge_stack": "Pick one confidence level and state it once.",
+    "adverb_cluster": "Cut adverbs to the verb; keep at most one intensifier.",
+    "rule_of_three": "Use the real count (two or four); keep only provable items.",
+}
+
+_HEDGE_MARKERS = (
+    "may", "might", "could", "potentially", "possibly", "perhaps",
+    "generally speaking", "it's worth noting", "in many cases", "tends to",
+)
+
+_ADVERB_STOPLIST = (
+    "really", "just", "literally", "genuinely", "honestly", "simply",
+    "actually", "deeply", "truly", "fundamentally", "inherently",
+    "inevitably", "interestingly", "importantly", "crucially",
+)
+
+_BINARY_CONTRAST_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"not just\b[^.]{0,60}?\b(?:it is|it['\u2019]s)\b",
+    r"\b(?:isn'?t|aren'?t|wasn'?t)\b[^.]{0,50}?\b(?:it is|it['\u2019]s)\b",
+    r"\bnot because\b[^.]{0,60}?\bbecause\b",
+    r"doesn'?t mean\b[^.]{0,60}?\bbut (?:actually|really)\b",
+))
+
+_PARTICIPIAL_TAIL_RE = re.compile(
+    r",\s*(highlighting|underscoring|showcasing|marking|emphasizing|reflecting|demonstrating)\b",
+    re.IGNORECASE,
+)
+_COPULA_RE = re.compile(r"\bserves as\b", re.IGNORECASE)
+_NEGATIVE_LISTING_RE = re.compile(
+    r"wasn'?t[^.]{0,50}\.\s*it wasn'?t|not a \w+[^.]{0,60}\bnot a \w+", re.IGNORECASE)
+_TRIAD_RE = re.compile(
+    r"\b(?:\w+(?:\s+\w+){0,2},\s+){2}and\s+(?:\w+(?:\s+\w+){0,2})\b", re.IGNORECASE)
+
+
+def _hedge_marker_count(lowered: str, marker: str) -> int:
+    if " " in marker or "'" in marker:
+        return lowered.count(marker)
+    return len(re.findall(r"\b" + re.escape(marker) + r"\b", lowered))
+
+
+def analyze_prose_slop(text: str) -> dict:
+    """Tiered pattern-density analysis of one prose string.
+
+    Returns findings (category/tier/phrase/count/lines/suggestion), tier
+    hit counts, a weighted point total (T1=3, T2=2, T3=1), density per
+    1,000 words, and a verdict: clean / minor / clustered. This measures
+    pattern density only; it never attributes authorship.
+    """
+    original = str(text or "")
+    lowered = original.lower()
+
+    def line_of(pos):
+        return original.count("\n", 0, pos) + 1
+
+    findings = []
+
+    def add(category, tier, phrase, count, positions):
+        if count <= 0:
+            return
+        findings.append({
+            "category": category,
+            "tier": tier,
+            "phrase": phrase,
+            "count": count,
+            "lines": sorted({line_of(p) for p in positions})[:10],
+            "suggestion": _PROSE_SUGGESTIONS.get(category, ""),
+        })
+
+    for tier, category, phrases in _PROSE_PHRASE_TIERS:
+        for phrase in phrases:
+            positions = [m.start() for m in re.finditer(re.escape(phrase), lowered)]
+            if positions:
+                add(category, tier, phrase, len(positions), positions)
+    for tier, category, words in _PROSE_WORD_TIERS:
+        for word in words:
+            positions = [m.start() for m in re.finditer(r"\b" + re.escape(word) + r"\b", lowered)]
+            if positions:
+                add(category, tier, word, len(positions), positions)
+
+    dash_positions = [m.start() for m in re.finditer(r"[—–]", original)]
+    if dash_positions:
+        add("em_dash", 3, "—", len(dash_positions), dash_positions)
+
+    bc_positions = []
+    for rx in _BINARY_CONTRAST_RES:
+        bc_positions.extend(m.start() for m in rx.finditer(lowered))
+    if bc_positions:
+        add("binary_contrast", 2, "not X, it's Y", len(bc_positions), bc_positions)
+
+    tail_matches = list(_PARTICIPIAL_TAIL_RE.finditer(original))
+    if tail_matches:
+        add("participial_tail", 2, tail_matches[0].group(0).strip(", "),
+            len(tail_matches), [m.start() for m in tail_matches])
+
+    nl_positions = [m.start() for m in _NEGATIVE_LISTING_RE.finditer(original)]
+    if nl_positions:
+        add("negative_listing", 3, "not A... not B...", len(nl_positions), nl_positions)
+
+    copula_positions = [m.start() for m in _COPULA_RE.finditer(original)]
+    if copula_positions:
+        add("copula_avoidance", 3, "serves as", len(copula_positions), copula_positions)
+
+    hedge_positions = []
+    for sent in re.finditer(r"[^.!?\n]+[.!?]?", original):
+        low = sent.group(0).lower()
+        if sum(_hedge_marker_count(low, h) for h in _HEDGE_MARKERS) >= 2:
+            hedge_positions.append(sent.start())
+    if hedge_positions:
+        add("hedge_stack", 2, "hedged sentence", len(hedge_positions), hedge_positions)
+
+    adv_positions = []
+    adv_words = []
+    for word in _ADVERB_STOPLIST:
+        found = [m.start() for m in re.finditer(r"\b" + re.escape(word) + r"\b", lowered)]
+        if found:
+            adv_words.append(word)
+            adv_positions.extend(found)
+    if len(adv_positions) >= 3:
+        add("adverb_cluster", 3, ", ".join(sorted(adv_words)[:6]),
+            len(adv_positions), adv_positions)
+
+    triad_positions = [m.start() for m in _TRIAD_RE.finditer(original)]
+    if len(triad_positions) >= 3:
+        add("rule_of_three", 3, "X, Y, and Z", len(triad_positions), triad_positions)
+
+    tier_hits = {1: 0, 2: 0, 3: 0}
+    for finding in findings:
+        tier_hits[finding["tier"]] += finding["count"]
+    points = tier_hits[1] * 3 + tier_hits[2] * 2 + tier_hits[3]
+    words = len(re.findall(r"\b[\w'-]+\b", original))
+    verdict = "clustered" if (tier_hits[1] or points >= 6) else ("minor" if points else "clean")
+    return {
+        "findings": findings,
+        "tierHits": {"tier1": tier_hits[1], "tier2": tier_hits[2], "tier3": tier_hits[3]},
+        "weightedPoints": points,
+        "pointsPer1000Words": round(points * 1000 / words, 2) if words else 0.0,
+        "wordCount": words,
+        "verdict": verdict,
+    }
+
+
 def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
     """Audit UI copy, inline strings, and 3D scene nodes for AI-slop artifacts and blocky primitive overuse."""
     max_len = max(20, min(500, int(args.get("maxTextLength") or 90)))
     auto_fix = bool(args.get("autoFix", False))
     findings = []
     sanitized_texts = []
+    prose_analyses = []
 
     for idx, raw_txt in enumerate(args.get("texts") or []):
         res = sanitize_slop_text(raw_txt, max_chars=max_len)
+        res["prose"] = analyze_prose_slop(res["original"])
+        prose_analyses.append(res["prose"])
         sanitized_texts.append(res)
-        if res["issues"]:
-            findings.append({
+        if res["issues"] or res["prose"]["tierHits"]["tier1"]:
+            finding = {
                 "path": f"texts[{idx}]",
-                "issues": res["issues"],
+                "issues": res["issues"] or ["prose_slop_tier1"],
                 "original": res["original"],
                 "suggested": res["cleaned"],
-            })
+            }
+            if res["prose"]["weightedPoints"]:
+                finding["proseTierHits"] = res["prose"]["tierHits"]
+            findings.append(finding)
 
     studio_scanned = False
     fixed_in_studio = 0
@@ -13700,13 +13952,27 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
                     txt = txt.get("v") or txt.get("value") or ""
                 if isinstance(txt, str) and txt.strip():
                     s_res = sanitize_slop_text(txt, max_chars=max_len)
+                    prose = analyze_prose_slop(txt)
+                    tier_hits = prose["tierHits"]
                     if s_res["issues"]:
-                        findings.append({
+                        finding = {
                             "path": node.get("path") or node.get("name"),
                             "className": cls,
                             "issues": s_res["issues"],
                             "original": s_res["original"],
                             "suggested": s_res["cleaned"],
+                        }
+                        if prose["weightedPoints"]:
+                            finding["proseTierHits"] = tier_hits
+                        findings.append(finding)
+                    elif tier_hits["tier1"]:
+                        findings.append({
+                            "path": node.get("path") or node.get("name"),
+                            "className": cls,
+                            "issues": ["prose_slop_tier1"],
+                            "original": s_res["original"],
+                            "suggested": s_res["cleaned"],
+                            "proseTierHits": tier_hits,
                         })
                         if auto_fix and node.get("path"):
                             try:
@@ -13764,6 +14030,20 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
         if ws_tree:
             _walk_ws(ws_tree)
 
+    _ptier = {1: 0, 2: 0, 3: 0}
+    _pwords = 0
+    for _analysis in prose_analyses:
+        for _tier in (1, 2, 3):
+            _ptier[_tier] += _analysis["tierHits"][f"tier{_tier}"]
+        _pwords += _analysis["wordCount"]
+    _ppoints = _ptier[1] * 3 + _ptier[2] * 2 + _ptier[3]
+    prose_summary = {
+        "textsAnalyzed": len(prose_analyses),
+        "tierHits": {"tier1": _ptier[1], "tier2": _ptier[2], "tier3": _ptier[3]},
+        "weightedPoints": _ppoints,
+        "pointsPer1000Words": round(_ppoints * 1000 / _pwords, 2) if _pwords else 0.0,
+        "verdict": "clustered" if (_ptier[1] or _ppoints >= 6) else ("minor" if _ppoints else "clean"),
+    }
     total_3d = mesh_count + primitive_count
     mesh_ratio = round(mesh_count / total_3d, 3) if total_3d > 0 else 1.0
     clarity_score = max(0, 100 - len(findings) * 12)
@@ -13771,6 +14051,7 @@ def de_slop_audit_helper(client: BridgeClient, args: dict, peer_id: str = None) 
     return {
         "ok": True,
         "visualClarityScore": clarity_score,
+        "proseSummary": prose_summary,
         "findingsCount": len(findings),
         "findings": findings,
         "sanitizedTexts": sanitized_texts,
