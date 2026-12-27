@@ -4552,6 +4552,25 @@ local function postResult(job: any, ok: boolean, result: any, err: string?)
 	end
 end
 
+-- Consecutive poll failures: exponential backoff for recoverable errors
+-- (Roblox's HttpService guidance: wait 2s, 4s, 8s... with jitter) plus a
+-- throttled diagnostic line. A bridge that is simply not there (wrong port,
+-- never started) used to fail silently every 3s; now the first failure and
+-- every tenth are loud in Output, and the DockWidget status line shows the
+-- failure count via refreshDashboardUI below.
+local pollFailures = 0
+local function pollErrorWait(err: string?): number
+	pollFailures += 1
+	if pollFailures == 1 or pollFailures % 10 == 0 then
+		log("poll failing (%d in a row)%s — is the bridge running at %s?", pollFailures,
+			err and (": " .. err) or "", BRIDGE_URL)
+	end
+	if refreshDashboardUI then
+		pcall(refreshDashboardUI)
+	end
+	return math.min(8, 2 ^ math.min(pollFailures, 3)) + math.random() * 0.25
+end
+
 local function pollOnce()
 	local hasClient = (DM_MODE == "server" and (#Players:GetPlayers() > 0 or RunService:IsClient())) and "1" or "0"
 	local okVer, ver = pcall(function()
@@ -4577,13 +4596,19 @@ local function pollOnce()
 	end)
 
 	if not ok then
-		task.wait(3)
+		task.wait(pollErrorWait(tostring(response)))
 		return false
 	end
 	if not response.Success then
 		log("poll HTTP %d", response.StatusCode)
-		task.wait(3)
+		task.wait(pollErrorWait("HTTP " .. tostring(response.StatusCode)))
 		return false
+	end
+	if pollFailures > 0 then
+		pollFailures = 0
+		if refreshDashboardUI then
+			pcall(refreshDashboardUI)
+		end
 	end
 
 	local decodedOk, decoded = pcall(function()
@@ -5090,8 +5115,12 @@ if DM_MODE == "edit" then
 			statusPill.Text = if running then "● ONLINE" else "● PAUSED"
 			statusPill.BackgroundColor3 = if running then Color3.fromRGB(20, 43, 34) else Color3.fromRGB(43, 38, 24)
 			statusPill.TextColor3 = if running then Color3.fromRGB(120, 220, 170) else Color3.fromRGB(210, 153, 34)
-			connectionState.Text = if running then "Bridge polling is active" else "Bridge polling is paused"
-			connectionState.TextColor3 = if running then Color3.fromRGB(196, 214, 226) else Color3.fromRGB(210, 153, 34)
+			connectionState.Text = if not running then "Bridge polling is paused"
+				elseif pollFailures > 0 then string.format("Bridge unreachable — %d polls failing (check %s)", pollFailures, BRIDGE_URL)
+				else "Bridge polling is active"
+			connectionState.TextColor3 = if running and pollFailures == 0 then Color3.fromRGB(196, 214, 226)
+				elseif running then Color3.fromRGB(232, 116, 98)
+				else Color3.fromRGB(210, 153, 34)
 			peerLine.Text = "PEER  ·  " .. PEER_ID .. "  /  " .. string.upper(DM_MODE)
 			bridgeLine.Text = "BRIDGE  ·  " .. BRIDGE_URL
 			jobsValue.Text = tostring(jobsProcessed)

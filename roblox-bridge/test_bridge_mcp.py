@@ -676,6 +676,54 @@ class TestServerJobLifecycle(unittest.TestCase):
         self.assertEqual(final["error"].split(":", 1)[0], "probe_timeout")
         self.assertIsInstance(final.get("auditSeq"), int)
 
+    def test_self_test_single_flight_shares_one_run_across_concurrent_callers(self):
+        """Regression: concurrent self-test calls each spawned a full suite.
+
+        The suite runs for minutes; an operator re-clicking after a browser
+        timeout (or a retrying agent) used to launch a second full run in
+        parallel, doubling CPU load and racing the first for state. Concurrent
+        callers must share the in-flight run; a call after completion runs fresh.
+        """
+        import mcp_core
+
+        calls = []
+        release = threading.Event()
+
+        def fake_impl(client, include_studio_smoke=True, timeout=600):
+            calls.append(1)
+            release.wait(timeout=10)
+            return {"ok": True, "marker": len(calls)}
+
+        results = []
+        errors = []
+
+        def call():
+            try:
+                results.append(mcp_core.run_bridge_self_test(None, include_studio_smoke=False, timeout=30))
+            except Exception as exc:  # noqa: BLE001 - asserted empty below
+                errors.append(exc)
+
+        with mock.patch.object(mcp_core, "_run_bridge_self_test_impl", side_effect=fake_impl):
+            threads = [threading.Thread(target=call) for _ in range(3)]
+            for t in threads:
+                t.start()
+            # Give the other two threads time to pile onto the guard, then let
+            # the single shared run finish.
+            deadline = time.monotonic() + 10
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            release.set()
+            for t in threads:
+                t.join(timeout=30)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(calls), 1, "concurrent self-test calls must share one run")
+            self.assertEqual(len(results), 3)
+            self.assertTrue(all(r is results[0] for r in results))
+            again = mcp_core.run_bridge_self_test(None, include_studio_smoke=False, timeout=30)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(again["marker"], 2)
+
 
 class TestServerDmJobHardening(unittest.TestCase):
     """Offline, deterministic coverage for the V7 server-DM hardening (PR #8).
@@ -6815,6 +6863,30 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("playtest", {"action": "start_play"}),
         ("virtual_input", {"steps": [{"action": "keydown", "key": "e"}]}),
     ]
+
+    def test_server_bind_never_calls_getfqdn(self):
+        """HTTPServer.server_bind reverse-resolves the bind address (getfqdn)
+        before listen(); where that lookup stalls, the bound socket stays
+        silent for the whole stall and readiness probes time out against a
+        healthy bridge. Binding must never call it."""
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("getfqdn called during bind")):
+            httpd, state = create_http_server(host="127.0.0.1", port=0, token="bind-test-token",
+                                              state_dir=tempfile.mkdtemp(prefix="arena-bind-"))
+        try:
+            self.assertEqual(httpd.server_name, "127.0.0.1")
+            self.assertEqual(httpd.server_port, httpd.server_address[1])
+            self.assertGreater(httpd.server_port, 0)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_port}/api/health", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        finally:
+            state._reaper_stop.set()
+            state.tunnel.stop()
 
     def test_rest_enqueue_cannot_bypass_the_confirmation_gate(self):
         """Pre-6.1.0: `POST /api/jobs {"type":"run_luau"}` returned 201 with the

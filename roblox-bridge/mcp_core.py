@@ -5683,7 +5683,73 @@ SELF_TEST_DELEGATE_SUITES = {
 }
 
 
+# Single-flight guard for the self-test suite. The suite runs for minutes
+# in a subprocess; without coordination every concurrent caller (an
+# operator re-clicking the dashboard button after their browser times
+# out, a retrying agent) spawns a duplicate full run, doubling CPU load
+# and racing the first for ports and bridge state. Concurrent callers
+# wait and share the in-flight result; only a call that arrives after
+# completion starts a fresh run.
+_SELF_TEST_GUARD = threading.Condition()
+_self_test_state = {"active": False, "owner": None, "run_id": 0,
+                    "last_result": None, "last_run_id": 0}
+
+
+def _nested_self_test_result() -> dict:
+    """Shape-complete stub for a suppressed same-thread re-entrant call.
+
+    Waiting on the guard from the thread that owns the run would deadlock,
+    so a re-entrant call (only reachable if a tool ever invokes `self_test`
+    from inside the suite in-process) is refused explicitly instead.
+    """
+    return {
+        "ok": False,
+        "coverageComplete": False,
+        "warnings": ["nested self-test call suppressed: a self-test is already running on this thread"],
+        "durationSec": 0.0,
+        "suite": {"status": "skipped", "error": "nested self-test call suppressed"},
+        "studioSmoke": {"status": "skipped", "reason": "nested"},
+        "toolMatrix": [],
+        "humanTable": "self_test | skipped (nested call suppressed; the outer run is in flight)",
+    }
+
+
 def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 600) -> dict:
+    """Run isolated full regression suite plus a tightly-scoped optional Studio smoke test.
+
+    Single-flight: concurrent callers share one in-flight run (see
+    `_SELF_TEST_GUARD` above) instead of each spawning the multi-minute suite.
+    """
+    ident = threading.get_ident()
+    with _SELF_TEST_GUARD:
+        if _self_test_state["active"] and _self_test_state["owner"] == ident:
+            return _nested_self_test_result()
+        waited_run = None
+        while _self_test_state["active"]:
+            waited_run = _self_test_state["run_id"]
+            _SELF_TEST_GUARD.wait()
+        if waited_run is not None and _self_test_state["last_run_id"] == waited_run:
+            return _self_test_state["last_result"]
+        _self_test_state["active"] = True
+        _self_test_state["owner"] = ident
+        _self_test_state["run_id"] += 1
+        my_run = _self_test_state["run_id"]
+    result = None
+    try:
+        result = _run_bridge_self_test_impl(
+            client, include_studio_smoke=include_studio_smoke, timeout=timeout)
+    finally:
+        with _SELF_TEST_GUARD:
+            if result is not None:
+                _self_test_state["last_result"] = result
+                _self_test_state["last_run_id"] = my_run
+            _self_test_state["active"] = False
+            _self_test_state["owner"] = None
+            _SELF_TEST_GUARD.notify_all()
+    return result
+
+
+def _run_bridge_self_test_impl(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 600) -> dict:
     """Run isolated full regression suite plus a tightly-scoped optional Studio smoke test."""
     import sys
     test_file = Path(__file__).resolve().parent / "test_bridge_mcp.py"

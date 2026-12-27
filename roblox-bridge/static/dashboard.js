@@ -3044,8 +3044,19 @@ async function tick(){
       run3DSceneAudit(false, false);
     }
 
+    const peers = s.peers || [];
     const st = document.getElementById('status');
-    st.textContent = s.studio_connected ? 'Studio connected' : 'Waiting for Studio';
+    if (s.studio_connected) {
+      st.textContent = 'Studio connected';
+      st.title = '';
+    } else if (peers.length) {
+      const lastAge = Math.min(...peers.map(p => Number(p.ageSeconds) || 0));
+      st.textContent = 'Waiting for Studio · last seen ' + (lastAge < 60 ? Math.round(lastAge) + 's ago' : Math.round(lastAge / 60) + 'm ago');
+      st.title = 'A Studio peer polled recently but is stale — Studio may be closed, or polling is failing (check the plugin Output; HTTP 401 means a token mismatch: re-run setup.py).';
+    } else {
+      st.textContent = 'Waiting for Studio';
+      st.title = 'No Studio peer has polled yet — install ArenaBridge.lua via setup.py, open Studio with a place, and connect the plugin (matching token and port).';
+    }
     st.className = 'pill ' + (s.studio_connected ? 'on' : 'off');
     document.getElementById('ro-badge').style.display = s.read_only ? 'inline-block' : 'none';
 
@@ -3058,7 +3069,6 @@ async function tick(){
       pl.style.display = 'none';
     }
 
-    const peers = s.peers || [];
     const onlinePeers = peers.filter(p => p.online);
     document.getElementById('c-peers').textContent = onlinePeers.length + ' online';
     document.getElementById('c-tools').textContent = s.mcp_tools ?? '·';

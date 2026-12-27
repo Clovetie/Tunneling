@@ -30,6 +30,7 @@ import ipaddress
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socketserver
 import json
 import os
 from pathlib import Path
@@ -4969,6 +4970,23 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._inflight = threading.Semaphore(self.max_concurrent)
         self.rejected_connections = 0
         self._last_saturation_event = 0.0
+
+    def server_bind(self):
+        """Bind like `socketserver.TCPServer`, naming the server by address.
+
+        `http.server.HTTPServer.server_bind` fills `server_name` with
+        `socket.getfqdn(host)` — a reverse DNS lookup of the bind address
+        that runs *before* `listen()`, so on hosts where that lookup stalls
+        (measured at 35 s on some macOS/VM resolvers) the bridge socket is
+        bound but answers nothing for the whole stall: readiness probes
+        time out against a perfectly healthy tree. Nothing in the bridge
+        reads the FQDN — the handler uses the numeric `server_port` — so
+        keep the bound tuple and skip the lookup entirely.
+        """
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
 
     def process_request(self, request, client_address):
         if not self._inflight.acquire(blocking=False):

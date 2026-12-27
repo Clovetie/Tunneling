@@ -458,6 +458,7 @@ Behaviour notes:
 - `run_luau` runs via `loadstring` (local plugins get it), falling back to a
   temp `ModuleScript` in ServerStorage — don't re-research that.
 - In run mode, see §1: only the server-side instance can poll.
+- **Reading the dashboard pill:** `Waiting for Studio · last seen Ns ago` means a peer polled recently but went stale (Studio closed, or polling failing). The plugin DockWidget then shows “Bridge unreachable — N polls failing” in red, and Output logs the first poll failure plus every tenth (`poll failing…` — check `BRIDGE_URL`/port; `poll HTTP 401` is the token trap above). Plain `Waiting for Studio` (no “last seen”) means no peer has *ever* polled this bridge process: plugin not installed or not connected, wrong port, or HTTP permission denied in Studio's Plugin Management window.
 - **Never publish this plugin** — it is a local, machine-private plugin.
 
 ---
