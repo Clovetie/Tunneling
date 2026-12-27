@@ -640,8 +640,9 @@ class TestServerJobLifecycle(unittest.TestCase):
         peer = self.state.record_poll({"peer": ["server-long"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
         job, _ = self.state.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=30)
         with self.state.lock:
-            self.state.jobs[job["id"]].update({"status": "running", "claimedBy": peer["peerId"], "claimed": time.time() - 8})
-            self.state.peers[peer["peerId"]]["lastPoll"] = time.time() - 8
+            stale_at = time.time() - (bridge_server.PEER_ONLINE_WINDOW + 3)
+            self.state.jobs[job["id"]].update({"status": "running", "claimedBy": peer["peerId"], "claimed": stale_at})
+            self.state.peers[peer["peerId"]]["lastPoll"] = stale_at
         with self.state.lock:
             rows = self.state._active_peers_unlocked()
         row = next(p for p in rows if p["peerId"] == peer["peerId"])
@@ -847,9 +848,10 @@ class TestServerDmJobHardening(unittest.TestCase):
             peer = st.record_poll({"peer": ["srv"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
             job, _done = st.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=60)
             with st.lock:
+                stale_at = time.time() - (bridge_server.PEER_ONLINE_WINDOW + 3)
                 st.jobs[job["id"]].update({"status": "running", "claimedBy": peer["peerId"],
-                                           "claimed": time.time() - 8})
-                st.peers[peer["peerId"]]["lastPoll"] = time.time() - 8  # stale: past PEER_ONLINE_WINDOW
+                                           "claimed": stale_at})
+                st.peers[peer["peerId"]]["lastPoll"] = stale_at  # stale: past PEER_ONLINE_WINDOW
             # The heartbeat is stale, but a busy peer must still read as online + busy.
             with st.lock:
                 rows = st._active_peers_unlocked()
@@ -933,7 +935,7 @@ class TestServerDmJobHardening(unittest.TestCase):
             st.poll_for_job(peer, wait_seconds=0.01)
             # Heartbeat starvation while busy: the plugin cannot poll mid-job.
             with st.lock:
-                st.peers[peer["peerId"]]["lastPoll"] = time.time() - 10.25
+                st.peers[peer["peerId"]]["lastPoll"] = time.time() - (bridge_server.PEER_ONLINE_WINDOW + 0.25)
             st.complete_job({"id": job["id"], "ok": True,
                              "result": {"returned": '{"elapsed":10.0}', "stdout": "", "stderr": ""},
                              "peerId": peer["peerId"], "dm": "server"})
@@ -947,6 +949,44 @@ class TestServerDmJobHardening(unittest.TestCase):
             self.assertTrue(row["online"], "peer reads offline right after completing a job")
             self.assertLess(float(row["ageSeconds"]), 5.0)
             self.assertFalse(row["busy"])
+        finally:
+            st._reaper_stop.set()
+            st.tunnel.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_idle_peer_in_plugin_backoff_gap_stays_online(self):
+        """Regression: a healthy Studio read as offline between polls.
+
+        The plugin refreshes `lastPoll` throughout the server's 8s
+        long-poll, but after an empty poll it idle-backs-off (up to
+        ~5.25s, plus a 3s wait on its HTTP-error path) before polling
+        again. The old 5.0s PEER_ONLINE_WINDOW expired in the tail of
+        that legitimate gap, so /api/state reported studio_connected=
+        False — the dashboard's permanent "Waiting for Studio" — for a
+        peer that was polling happily all along. The window must cover
+        the gap (an 8s-old heartbeat is a live idle peer) while still
+        expiring for a peer that really has gone away.
+        """
+        st, tmp = self._new_state()
+        try:
+            peer = st.record_poll({"peer": ["srv"], "dm": ["edit"], "place": ["Test"], "placeId": ["1"]})
+            # 8s since the last refresh: past the old window, inside the
+            # plugin's worst legitimate idle gap (backoff + error wait).
+            with st.lock:
+                st.peers[peer["peerId"]]["lastPoll"] = time.time() - 8.0
+                rows = st._active_peers_unlocked()
+                online, _summary = st.legacy_studio_summary_unlocked()
+            row = next(p for p in rows if p["peerId"] == peer["peerId"])
+            self.assertTrue(row["online"], "idle peer in its plugin backoff gap reads offline")
+            self.assertTrue(online, "legacy studio summary disagrees: dashboard would say offline")
+            # ...but a peer silent for longer than the window is gone.
+            with st.lock:
+                st.peers[peer["peerId"]]["lastPoll"] = time.time() - (bridge_server.PEER_ONLINE_WINDOW + 1.0)
+                rows = st._active_peers_unlocked()
+                online, _summary = st.legacy_studio_summary_unlocked()
+            row = next(p for p in rows if p["peerId"] == peer["peerId"])
+            self.assertFalse(row["online"])
+            self.assertFalse(online)
         finally:
             st._reaper_stop.set()
             st.tunnel.stop()
@@ -3820,6 +3860,60 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
             return res["structuredContent"]
         finally:
             record_tool_metric(name, time.monotonic() - started, passed)
+
+    def test_client_abort_mid_response_neither_raises_nor_tracebacks(self):
+        """Regression: ConnectionAbortedError escaped `_send` on Windows.
+
+        A client that gives up on a long request (closing the dashboard
+        tab during the minutes-long /api/self-test) aborts the socket;
+        the bridge then dies writing the response. On Windows that is
+        ConnectionAbortedError (WSAECONNABORTED 10053), a sibling of
+        ConnectionResetError — the old
+        `except (BrokenPipeError, ConnectionResetError)` missed it and
+        socketserver dumped a full traceback per abort. `_send` must
+        swallow it, and `handle_error` must stay quiet for disconnects
+        while still reporting genuine handler bugs.
+        """
+        import io
+        from contextlib import redirect_stderr
+
+        handler_cls = bridge_server.make_http_handler(self.state)
+        handler = handler_cls.__new__(handler_cls)
+        handler.headers = {}
+        handler.path = "/api/health"
+        handler.request_version = "HTTP/1.1"
+        handler._headers_buffer = []
+        handler.close_connection = True
+        handler.requestline = "GET /api/health HTTP/1.1"
+        handler.client_address = ("127.0.0.1", 65000)
+
+        class _AbortiveWfile:
+            def write(self, _data):
+                raise ConnectionAbortedError(10053, "An established connection was aborted")
+
+        handler.wfile = _AbortiveWfile()
+        handler._send(200, {"ok": True})  # must not raise
+
+        for exc in (ConnectionAbortedError(10053, "aborted"),
+                    ConnectionResetError(10054, "reset by peer"),
+                    BrokenPipeError(32, "broken pipe")):
+            try:
+                raise exc
+            except OSError:
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    self.httpd.handle_error(None, ("127.0.0.1", 65000))
+            self.assertEqual(buf.getvalue(), "", f"disconnect traceback leaked for {exc!r}")
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                self.httpd.handle_error(None, ("127.0.0.1", 65000))
+        self.assertIn("ValueError: boom", buf.getvalue())
+        # And the live server is still serving afterwards.
+        with urllib.request.urlopen(f"{self.base_url}/api/health", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
 
     def test_01_streamable_http_handshake_notifications_batches_and_auth(self):
         # Unauthorized without token -> 401

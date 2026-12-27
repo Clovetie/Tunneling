@@ -57,6 +57,7 @@ from mcp_core import (
     META_PROTOCOL_VERSION,
     MCPDispatcher,
     MODERN_PROTOCOL_VERSION,
+    PEER_ONLINE_WINDOW,
     PROMPTS,
     RESOURCES,
     RESOURCE_TEMPLATES,
@@ -159,7 +160,9 @@ def _cached_offline_viewport(source: str, seed: int, theme: str, preset: str,
     }
 
 
-PEER_ONLINE_WINDOW = 5.0  # play DataModel peers are transient; do not route work to stale peers
+# PEER_ONLINE_WINDOW is imported from mcp_core (single source of truth,
+# shared with the client-side freshness checks there). It is sized to the
+# plugin poll cadence documented at its definition, not to the happy path.
 DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB ceiling for .rbxlx / batch image uploads
 HERE = Path(__file__).resolve().parent
 
@@ -3102,11 +3105,20 @@ def make_http_handler(state: BridgeState):
             if extra_headers:
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)
-            self.end_headers()
             try:
+                self.end_headers()
                 if data:
                     self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:
+                # Client went away mid-response (browser tab closed during
+                # a minutes-long /api/self-test, tunnel dropped, ...). On
+                # Windows that surfaces as ConnectionAbortedError
+                # (WSAECONNABORTED 10053) — a *sibling* of ConnectionResetError
+                # under ConnectionError, so the old
+                # `except (BrokenPipeError, ConnectionResetError)` let it
+                # escape and socketserver printed a full traceback per abort.
+                # Any OSError on a client socket write means the same thing:
+                # nobody is listening any more, and there is nothing to send.
                 pass
 
         def handle_expect_100(self):
@@ -4995,6 +5007,24 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._inflight.release()
+
+    def handle_error(self, request, client_address):
+        """Swallow client-disconnect tracebacks; report everything else.
+
+        socketserver's default prints a full traceback per aborted
+        connection. A browser giving up on a long-running request
+        (the self-test takes minutes) is routine operator behaviour,
+        not a bridge fault — on Windows it arrives as
+        ConnectionAbortedError/WSAECONNABORTED (10053), on Unix as
+        ECONNRESET/EPIPE. Real handler bugs still go to stderr.
+        """
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionAbortedError,
+                           ConnectionResetError, ConnectionRefusedError)):
+            return
+        if isinstance(exc, OSError) and exc.errno in (32, 104, 10052, 10053, 10054, 10055):
+            return
+        super().handle_error(request, client_address)
 
     def _send_busy(self, request):
         body = json.dumps({

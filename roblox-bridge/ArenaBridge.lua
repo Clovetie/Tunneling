@@ -4628,7 +4628,14 @@ local function loop()
 				-- Idle backoff with jitter: an idle Studio should not spin
 				-- requests at a fixed rate forever.
 				idlePolls += 1
-				local backoff = math.min(5, POLL_INTERVAL * (2 ^ math.min(idlePolls, 4)))
+				-- Cap the idle backoff at 2s: the server already held this poll
+				-- open for its full long-poll wait, and the bridge calls a peer
+				-- offline after PEER_ONLINE_WINDOW without a refresh. A 5s cap
+				-- (plus the 3s wait on the HTTP-error path above) let the age
+				-- drift past that window every cycle, so the dashboard read a
+				-- healthy Studio as offline between polls and submitted jobs
+				-- waited out the tail of the backoff before being claimed.
+				local backoff = math.min(2, POLL_INTERVAL * (2 ^ math.min(idlePolls, 3)))
 				task.wait(backoff + math.random() * 0.25)
 			end
 		end

@@ -88,6 +88,17 @@ LONG_RUNNING_TOOL_ESTIMATES_MS = {
     "run_playtest_scenario": 120_000,
 }
 TASK_POLL_INTERVAL_MS = 1000
+# How long a Studio peer may go without a poll refresh before the bridge
+# calls it offline. This must comfortably exceed the plugin's worst-case
+# *legitimate* gap between refreshes, not just its happy path: the server
+# refreshes `lastPoll` every 0.5s during the 8s long-poll, but after an
+# empty poll the plugin idle-backs-off for up to ~5.25s (plus a 3s wait on
+# its HTTP-error path), and a tunnel round-trip adds latency on top. At
+# the old 5.0s a perfectly healthy Studio flickered to "offline" in the
+# tail of every idle cycle, which is also how the dashboard read most of
+# the time. Busy peers stay online regardless (see `_active_peers_unlocked`
+# in server.py). server.py imports this constant; keep one definition.
+PEER_ONLINE_WINDOW = 20.0
 
 # --- 2026-07-28 era plumbing -------------------------------------------------
 #: Namespaced `_meta` keys a self-describing request carries.
@@ -1286,7 +1297,7 @@ class BridgeClient:
             try:
                 peer_rows = self.peers().get("peers", [])
                 live = [p for p in peer_rows if is_target(p) and p.get("online") is True and not p.get("busy")
-                        and float(p.get("ageSeconds", 0.0)) <= 5.0 and (not peer_id or p.get("peerId") == peer_id)]
+                        and float(p.get("ageSeconds", 0.0)) <= PEER_ONLINE_WINDOW and (not peer_id or p.get("peerId") == peer_id)]
             except Exception:
                 live = []
             if not live:
@@ -5646,7 +5657,7 @@ def wait_for_helper(client: BridgeClient, args: dict, peer_id: str = None) -> di
     condition = args.get("condition", "peer_online")
     while time.monotonic() < deadline:
         rows = client.peers().get("peers", [])
-        found = next((p for p in rows if p.get("dm") == dm and p.get("online") and float(p.get("ageSeconds", 0)) <= 5 and (not peer_id or p.get("peerId") == peer_id)), None)
+        found = next((p for p in rows if p.get("dm") == dm and p.get("online") and float(p.get("ageSeconds", 0)) <= PEER_ONLINE_WINDOW and (not peer_id or p.get("peerId") == peer_id)), None)
         if found and (condition == "peer_online" or int(found.get("playerCount", 0)) > 0):
             return {"ok": True, "condition": condition, "peer": found, "elapsedSec": round(float(args.get("timeout", 60)) - max(0, deadline - time.monotonic()), 2), "warnings": []}
         time.sleep(0.2)
@@ -5699,7 +5710,7 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
     if include_studio_smoke:
         try:
             peers = client.peers().get("peers", [])
-            edit_peer = next((p for p in peers if p.get("dm") == "edit" and p.get("online") and float(p.get("ageSeconds", 0)) <= 5), None)
+            edit_peer = next((p for p in peers if p.get("dm") == "edit" and p.get("online") and float(p.get("ageSeconds", 0)) <= PEER_ONLINE_WINDOW), None)
             if edit_peer:
                 name = "__ArenaSelfTest_" + str(int(time.time() * 1000))
                 path = f"ServerStorage.{name}"
