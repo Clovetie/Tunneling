@@ -3055,7 +3055,10 @@ async function tick(){
       st.title = 'A Studio peer polled recently but is stale — Studio may be closed, or polling is failing (check the plugin Output; HTTP 401 means a token mismatch: re-run setup.py).';
     } else {
       st.textContent = 'Waiting for Studio';
-      st.title = 'No Studio peer has polled yet — install ArenaBridge.lua via setup.py, open Studio with a place, and connect the plugin (matching token and port).';
+      const authRejections = (s.pluginAuth && s.pluginAuth.rejections) || 0;
+      st.title = authRejections > 0
+        ? 'The bridge is rejecting plugin polls (HTTP ' + (s.pluginAuth.lastStatus || '?') + ', ' + authRejections + ' rejected) — the plugin token does not match this bridge. Re-run setup.py from this folder to reinstall the plugin, then restart Studio.'
+        : 'No Studio peer has polled yet — install ArenaBridge.lua via setup.py, open Studio with a place, and connect the plugin (matching token and port).';
     }
     st.className = 'pill ' + (s.studio_connected ? 'on' : 'off');
     document.getElementById('ro-badge').style.display = s.read_only ? 'inline-block' : 'none';

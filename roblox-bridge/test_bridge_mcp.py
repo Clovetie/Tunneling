@@ -1544,6 +1544,31 @@ class TestConnectionDiagnostics(unittest.TestCase):
         self.assertEqual(invalid["status"], "bridge_error")
         self.assertEqual(invalid["peers"]["status"], "unknown")
 
+    def test_diagnose_blames_rejected_plugin_polls_when_no_peer(self):
+        """A plugin polling with a stale token never registers, so the
+        registry is empty \u2014 diagnose must name the rejected polls (with
+        the setup.py fix and the localhost rule), not just say open Studio."""
+        from mcp_core import diagnose_connection_helper
+        client = mock.Mock()
+        client.direct_dispatch = None
+        client.read_only = False
+        client.health.return_value = {"ok": True, "version": "8.5.0", "authMode": "scoped",
+                                      "read_only": False, "queuePaused": False,
+                                      "pluginAuth": {"rejections": 7, "lastStatus": 401,
+                                                     "lastPath": "/api/poll", "lastAt": 123.5}}
+        client.peers.return_value = {"peers": [], "onlineCount": 0}
+        result = diagnose_connection_helper(client)
+        self.assertEqual(result["status"], "no_peer")
+        self.assertEqual(result["pluginAuth"]["rejections"], 7)
+        self.assertEqual(result["pluginAuth"]["lastStatus"], 401)
+        self.assertEqual(result["pluginAuth"]["lastPath"], "/api/poll")
+        entry = next(c for c in result["checks"] if c["code"] == "plugin_auth_rejected")
+        self.assertEqual(entry["severity"], "error")
+        self.assertIn("setup.py", entry["nextStep"])
+        self.assertIn("127.0.0.1", entry["nextStep"])
+        self.assertIn("cannot use wss://", entry["nextStep"])
+        client.submit_job.assert_not_called()
+
     def test_registry_only_mode_never_probes_or_reads_the_local_plugin(self):
         from mcp_core import diagnose_connection_helper
         client = mock.Mock()
@@ -3908,6 +3933,29 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
             return res["structuredContent"]
         finally:
             record_tool_metric(name, time.monotonic() - started, passed)
+
+    def test_rejected_plugin_polls_are_counted_in_health(self):
+        """A plugin polling with a wrong token 401s before record_poll, so
+        no peer ever appears; the bridge must count those rejections
+        (health.pluginAuth) where diagnose/dashboard can name the token
+        mismatch, while bad-token hits on non-plugin routes stay out."""
+        before = self.state.direct_dispatch("health", {})["pluginAuth"]["rejections"]
+        bad_poll = urllib.request.Request(
+            f"{self.base_url}/api/poll?peer=rejected-probe&dm=edit&place=P&placeId=1&wait=0&token=wrong-token")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(bad_poll, timeout=5)
+        self.assertEqual(cm.exception.code, 401)
+        health = self.state.direct_dispatch("health", {})
+        self.assertEqual(health["pluginAuth"]["rejections"], before + 1)
+        self.assertEqual(health["pluginAuth"]["lastStatus"], 401)
+        self.assertEqual(health["pluginAuth"]["lastPath"], "/api/poll")
+        self.assertNotIn("rejected-probe", {p["peerId"] for p in health["peers"]})
+        bad_peers = urllib.request.Request(f"{self.base_url}/api/peers",
+                                           headers={"Authorization": "Bearer wrong-token"})
+        with self.assertRaises(urllib.error.HTTPError) as cm2:
+            urllib.request.urlopen(bad_peers, timeout=5)
+        self.assertEqual(cm2.exception.code, 401)
+        self.assertEqual(self.state.direct_dispatch("health", {})["pluginAuth"]["rejections"], before + 1)
 
     def test_client_abort_mid_response_neither_raises_nor_tracebacks(self):
         """Regression: ConnectionAbortedError escaped `_send` on Windows.

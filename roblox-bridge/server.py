@@ -394,6 +394,13 @@ class BridgeState:
 
         # peer_id -> peer metadata dict
         self.peers = {}
+        # Rejected Studio-plugin poll/result attempts. Auth runs before
+        # record_poll, so without this an empty registry cannot tell
+        # 'plugin polling with a stale token' from 'Studio never opened'.
+        self.plugin_auth_rejections = 0
+        self.plugin_auth_last_at = None
+        self.plugin_auth_last_status = None
+        self.plugin_auth_last_path = None
         # job_id -> job dict
         self.jobs = {}
         # job_id -> threading.Event signaled immediately on job completion/cancellation
@@ -918,6 +925,7 @@ class BridgeState:
             # P1-B4: a pin that vanished because fleet.json was unreadable used to
             # be indistinguishable from a pin nobody ever set.
             "fleetLoadWarning": self.fleet_load_warning,
+            "pluginAuth": self.plugin_auth_summary(),
             "hint": (
                 "Target one with peerId on any tool, or POST /api/studios "
                 "{\"action\":\"set_active\",\"peerId\":\"...\"} to make it the default."
@@ -1067,6 +1075,37 @@ class BridgeState:
         return summary
 
     # -- peer tracking -------------------------------------------------------
+
+    def note_plugin_auth_rejection(self, status: int, path: str):
+        """Count a Studio-plugin poll/result rejected by `_require`.
+
+        The plugin authenticates with the token baked in by setup.py;
+        when that token no longer matches this bridge (setup.py run
+        from a different folder, token rotated), every poll 401s
+        *before* `record_poll`, so the registry stays empty and every
+        surface reads as a plain 'no peer'. Recording the rejections
+        lets health/state/diagnose name the actual cause.
+        """
+        with self.lock:
+            self.plugin_auth_rejections += 1
+            self.plugin_auth_last_at = _now()
+            self.plugin_auth_last_status = int(status)
+            self.plugin_auth_last_path = str(path)
+
+    def plugin_auth_summary(self) -> dict:
+        """Rejected plugin poll/result attempts since bridge start.
+
+        Cumulative by design (an intermittent stale-token plugin must
+        not vanish from diagnostics the moment a good peer polls);
+        `lastAt` carries the recency. Plain int/reference reads — safe
+        with or without the caller's lock.
+        """
+        return {
+            "rejections": self.plugin_auth_rejections,
+            "lastAt": self.plugin_auth_last_at,
+            "lastStatus": self.plugin_auth_last_status,
+            "lastPath": self.plugin_auth_last_path,
+        }
 
     def record_poll(self, qs: dict) -> dict:
         now = _now()
@@ -2016,6 +2055,7 @@ class BridgeState:
                     },
                     "queuePaused": self.queue_paused,
                     "queuePausedReason": self.queue_paused_reason,
+                    "pluginAuth": self.plugin_auth_summary(),
                     "sweeper": {
                         "intervalSeconds": self.sweep_interval,
                         "offlineSeconds": self.sweep_offline_seconds,
@@ -2037,6 +2077,7 @@ class BridgeState:
                     "peers": peers,
                     "queued": len(self.pending),
                     "snapshots": len(self.snapshots),
+                    "pluginAuth": self.plugin_auth_summary(),
                     "recent": recent,
                     "server_time": _now(),
                     "uptimeSeconds": round(_now() - self.started, 1),
@@ -3274,10 +3315,16 @@ def make_http_handler(state: BridgeState):
                 payload = {"error": err.get("error")}
                 if err.get("retryAfter"):
                     payload["retryAfter"] = err["retryAfter"]
+                req_path = urlparse(self.path).path
+                if req_path in PLUGIN_QUERY_TOKEN_PATHS:
+                    # Count before sending: _send flushes the response, and a
+                    # client reading health/state right after would otherwise
+                    # race this increment and see a stale zero.
+                    state.note_plugin_auth_rejection(code, req_path)
                 self._send(code, payload, extra_headers=headers or None)
                 state.telemetry.metrics.inc(
                     "bridge_auth_rejections_total", 1,
-                    {"code": str(code), "path": urlparse(self.path).path},
+                    {"code": str(code), "path": req_path},
                 )
                 return None
             return ctx

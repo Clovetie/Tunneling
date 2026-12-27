@@ -4559,11 +4559,17 @@ end
 -- every tenth are loud in Output, and the DockWidget status line shows the
 -- failure count via refreshDashboardUI below.
 local pollFailures = 0
+local pollEverAnswered = false
+local lastPollAuthStatus = 0
 local function pollErrorWait(err: string?): number
 	pollFailures += 1
 	if pollFailures == 1 or pollFailures % 10 == 0 then
-		log("poll failing (%d in a row)%s — is the bridge running at %s?", pollFailures,
-			err and (": " .. err) or "", BRIDGE_URL)
+		if err == "HTTP 401" or err == "HTTP 403" then
+			log("poll rejected (%s): the bridge refused this plugin's token — re-run setup.py from the folder running the bridge to bake its current token into the plugin, then restart Studio", err)
+		else
+			log("poll failing (%d in a row)%s — is the bridge running at %s?", pollFailures,
+				err and (": " .. err) or "", BRIDGE_URL)
+		end
 	end
 	if refreshDashboardUI then
 		pcall(refreshDashboardUI)
@@ -4601,10 +4607,22 @@ local function pollOnce()
 	end
 	if not response.Success then
 		log("poll HTTP %d", response.StatusCode)
+		if response.StatusCode == 401 or response.StatusCode == 403 then
+			lastPollAuthStatus = response.StatusCode
+		end
 		task.wait(pollErrorWait("HTTP " .. tostring(response.StatusCode)))
 		return false
 	end
+	if not pollEverAnswered then
+		pollEverAnswered = true
+		log("bridge link OK — %s answered a poll (peer %s, plugin v%s)", BRIDGE_URL, PEER_ID, PLUGIN_VERSION)
+		if refreshDashboardUI then
+			pcall(refreshDashboardUI)
+		end
+	end
+	lastPollAuthStatus = 0
 	if pollFailures > 0 then
+		log("bridge link restored — %s answered again after %d failed poll(s)", BRIDGE_URL, pollFailures)
 		pollFailures = 0
 		if refreshDashboardUI then
 			pcall(refreshDashboardUI)
@@ -4684,7 +4702,7 @@ local function setRunning(state: boolean)
 			end
 			return
 		end
-		log("connected to %s (%s peer %s, plugin v%s)", BRIDGE_URL, DM_MODE, PEER_ID, PLUGIN_VERSION)
+		log("polling %s as %s peer %s (plugin v%s) — waiting for the bridge to answer", BRIDGE_URL, DM_MODE, PEER_ID, PLUGIN_VERSION)
 		task.spawn(loop)
 	else
 		log("disconnected (%s)", DM_MODE)
@@ -5112,10 +5130,18 @@ if DM_MODE == "edit" then
 		refreshDashboardUI = function()
 			local playtestRunning = activePlaytestRunning or RunService:IsRunning()
 			local playtestText = if playtestRunning then "ACTIVE" else "IDLE"
-			statusPill.Text = if running then "● ONLINE" else "● PAUSED"
-			statusPill.BackgroundColor3 = if running then Color3.fromRGB(20, 43, 34) else Color3.fromRGB(43, 38, 24)
-			statusPill.TextColor3 = if running then Color3.fromRGB(120, 220, 170) else Color3.fromRGB(210, 153, 34)
+			statusPill.Text = if not running then "● PAUSED"
+				elseif pollFailures > 0 then "● POLL FAILING"
+				elseif pollEverAnswered then "● ONLINE"
+				else "● CONNECTING"
+			statusPill.BackgroundColor3 = if running and pollFailures == 0 and pollEverAnswered then Color3.fromRGB(20, 43, 34)
+				elseif running and pollFailures > 0 then Color3.fromRGB(43, 26, 24)
+				else Color3.fromRGB(43, 38, 24)
+			statusPill.TextColor3 = if running and pollFailures == 0 and pollEverAnswered then Color3.fromRGB(120, 220, 170)
+				elseif running and pollFailures > 0 then Color3.fromRGB(232, 116, 98)
+				else Color3.fromRGB(210, 153, 34)
 			connectionState.Text = if not running then "Bridge polling is paused"
+				elseif lastPollAuthStatus ~= 0 then string.format("Token rejected (HTTP %d) — re-run setup.py", lastPollAuthStatus)
 				elseif pollFailures > 0 then string.format("Bridge unreachable — %d polls failing (check %s)", pollFailures, BRIDGE_URL)
 				else "Bridge polling is active"
 			connectionState.TextColor3 = if running and pollFailures == 0 then Color3.fromRGB(196, 214, 226)

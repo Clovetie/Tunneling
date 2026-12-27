@@ -435,6 +435,7 @@ whose `bridge.token` matches the **running server's** token, then restart
 Studio (the plugin reads its token at startup). Rule: never run `setup.py`
 in a fresh copy before copying `bridge.token` into it — and remember a
 token change requires a Studio restart to take effect in the plugin.
+The bridge counts these rejections (`pluginAuth` in `/api/health`, mirrored in `/api/state`, `list_studios`, and named by `diagnose_connection` when no peer is online), so check there before assuming Studio never opened. Note the plugin's own logs: `polling … waiting for the bridge to answer` only means its loop started — the link is real once Output shows `bridge link OK`, and a `poll rejected (HTTP 401)` line names this exact trap.
 
 **v2.0 changes (2026-10-07):**
 - **Auto-connect on load.** Local plugins are executed automatically whenever

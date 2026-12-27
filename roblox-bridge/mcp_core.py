@@ -5507,8 +5507,28 @@ def diagnose_connection_helper(client, *, probe_studio: bool = False,
                        "edit": sum(p.get("dm") == "edit" for p in online),
                        "server": sum(p.get("dm") == "server" for p in online),
                        "clientAdvertised": sum(p.get("dm") == "client" or p.get("hasClient") is True for p in online)}
+    _pa = health.get("pluginAuth") if isinstance(health.get("pluginAuth"), dict) else {}
+    _pa_rejections = _pa.get("rejections")
+    auth_rejections = (_pa_rejections if isinstance(_pa_rejections, int)
+                       and not isinstance(_pa_rejections, bool) and _pa_rejections > 0 else 0)
+    report["pluginAuth"] = {
+        "rejections": auth_rejections,
+        "lastStatus": _pa.get("lastStatus") if isinstance(_pa.get("lastStatus"), int) and not isinstance(_pa.get("lastStatus"), bool) else None,
+        "lastPath": _pa.get("lastPath") if isinstance(_pa.get("lastPath"), str) else None,
+        "lastAt": _pa.get("lastAt") if isinstance(_pa.get("lastAt"), (int, float)) and not isinstance(_pa.get("lastAt"), bool) else None,
+    }
     if not online:
         report["status"] = "no_peer"
+        if auth_rejections:
+            report["checks"].append({"code": "plugin_auth_rejected", "severity": "error",
+                "nextStep": (f"The bridge rejected {auth_rejections} Studio plugin poll/result request(s) "
+                             f"(last: HTTP {report['pluginAuth']['lastStatus'] or '?'} on {report['pluginAuth']['lastPath'] or '?'}) "
+                             "and no peer ever registered \u2014 the token baked into the installed plugin does not "
+                             "match this bridge. On the Studio machine, re-run setup.py from the folder whose "
+                             "bridge is actually running (it installs ArenaBridge.lua with that folder's "
+                             "bridge.token baked in), restart Studio, and reconnect. Keep the plugin pointed "
+                             "at http://127.0.0.1:<port> on that machine; the tunnel URL is for remote agents, "
+                             "and the plugin cannot use wss:// addresses.")})
         report["checks"].append({"code": "no_peer", "severity": "warning", "nextStep": "Open Studio, load and connect the plugin, then check its bridge address and authorization locally."})
     else:
         report["status"] = "connected"
