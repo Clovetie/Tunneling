@@ -4,6 +4,14 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.6.1 (2026-12-27)
+
+### Fixed
+- **Studio 0.751+ HttpService literal-IP refusal** — current Studio builds reject `HttpService:RequestAsync` to literal private/reserved IPs (`127.0.0.1`, `[::1]`) with "Request to private/reserved IP addresses is not allowed" before any byte is sent; the filter is on the literal host, and the name `localhost` is allowed (confirmed December 2026 across Studio itself and multiple plugin projects shipping the same fix). The plugin now defaults to (and `setup.py` bakes) `http://localhost:<port>`; the bridge also listens on IPv6 loopback `::1` when bound to IPv4 loopback, so `localhost` resolving there first still connects; and a literal-IP bridge URL is now named in the plugin Output/widget (`pollIpBlocked`) with the remedy instead of a generic unreachable. `diagnose_connection` guidance updated to match.
+
+### Compatibility notes
+- Release stamps move to `8.6.1` (bridge, plugin, mock, launcher, workflow, facility). No tool or schema changes. Operator pickup: re-run `setup.py` from the folder whose bridge is running, restart the bridge (picks up the `::1` listener) and Studio once; the plugin log line now shows `http://localhost:<port>`.
+
 ## 8.6.0 (2026-12-27)
 
 ### Added

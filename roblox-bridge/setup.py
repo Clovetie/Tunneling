@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
 setup.py — One command to install, configure, and run the Arena <-> Roblox
-Studio Bridge & MCP Server (v8.6.0).
+Studio Bridge & MCP Server (v8.6.1).
 
 What it does:
   1. Creates or reuses a shared secret in bridge.token — and if bridge.token is
      missing (e.g. a freshly extracted branch ZIP!), automatically recovers the
      active token from an already-installed ArenaBridge.lua in your Studio
      Plugins directory so you NEVER hit HTTP 401 token mismatches!
-  2. Writes ArenaBridge.lua v8.6.0 into your OS Roblox Studio Plugins folder with
+  2. Writes ArenaBridge.lua v8.6.1 into your OS Roblox Studio Plugins folder with
      the port + token baked in (leaving the tracked repo source file clean).
-  3. Starts server.py v8.6.0 on :8077 (serving Studio polling, REST CLI, Web
+  3. Starts server.py v8.6.1 on :8077 (serving Studio polling, REST CLI, Web
      Dashboard, AND Streamable HTTP MCP at http://127.0.0.1:8077/mcp).
   4. Optionally writes .mcp.json + .vscode/mcp.json (`--write-mcp`) for
      Claude Code / Cursor / VS Code (both config dialects; see docs/VS_CODE.md)
@@ -276,7 +276,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
     source = PLUGIN_SRC.read_text(encoding="utf-8")
     source = re.sub(
         r'local BRIDGE_URL = "[^"]*"',
-        f'local BRIDGE_URL = "http://127.0.0.1:{port}"',
+        f'local BRIDGE_URL = "http://localhost:{port}"',
         source,
         count=1,
     )
@@ -296,7 +296,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
             target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / "ArenaBridge.lua"
             target.write_text(source, encoding="utf-8")
-            say(f"  plugin v8.6.0 installed -> {target}", GREEN)
+            say(f"  plugin v8.6.1 installed -> {target}", GREEN)
             return True
         except OSError as exc:
             say(f"  could not write to {target_dir} ({exc})", YELLOW)
@@ -304,7 +304,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
     DIST.mkdir(exist_ok=True)
     target = DIST / "ArenaBridge.lua"
     target.write_text(source, encoding="utf-8")
-    say(f"  plugin v8.6.0 written -> {target}", YELLOW)
+    say(f"  plugin v8.6.1 written -> {target}", YELLOW)
     say("  copy it into Studio's plugins folder:", YELLOW)
     say("    Studio -> Plugins tab -> Plugins Folder", DIM)
     return False
@@ -602,7 +602,7 @@ def main():
 
     signal.signal(signal.SIGINT, shutdown)
 
-    say(f"\n{BOLD}Arena <-> Roblox Studio MCP Bridge v8.6.0{OFF}")
+    say(f"\n{BOLD}Arena <-> Roblox Studio MCP Bridge v8.6.1{OFF}")
     token = get_token(rotate=args.rotate, explicit_dir=args.plugins_dir, preferred_port=args.port)
     say(f"  token: {CYAN}{token}{OFF}  {DIM}(stored in bridge.token){OFF}")
 
@@ -630,7 +630,7 @@ def main():
     if args.install_only or args.fix:
         if args.fix:
             say("Sibling bridge.token files are unified with this folder. Restart the bridge and Studio once.", GREEN)
-        say("\nPlugin v8.6.0 installed. Restart Roblox Studio once if updating or rotating token.", GREEN)
+        say("\nPlugin v8.6.1 installed. Restart Roblox Studio once if updating or rotating token.", GREEN)
         say(f"MCP stdio command:  python \"{HERE / 'mcp_server.py'}\"\n", DIM)
         return
 

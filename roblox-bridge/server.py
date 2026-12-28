@@ -30,6 +30,7 @@ import ipaddress
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
 import socketserver
 import json
 import os
@@ -5291,6 +5292,27 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self.server_name = str(host)
         self.server_port = port
 
+    # Companion IPv6-loopback listener (Dec 2026 localhost fix): created by
+    # create_http_server when bound to IPv4 loopback, stored on the primary
+    # so lifecycle calls here tear it down too. Its own attribute is never
+    # set, so these overrides do not recurse when it shuts down itself.
+    def shutdown(self):
+        super().shutdown()
+        v6 = getattr(self, "bridge_ipv6_server", None)
+        if v6 is not None:
+            v6.shutdown()
+            v6.server_close()
+
+    def server_close(self):
+        super().server_close()
+        v6 = getattr(self, "bridge_ipv6_server", None)
+        if v6 is not None:
+            try:
+                v6.shutdown()
+            except OSError:
+                pass
+            v6.server_close()
+
     def process_request(self, request, client_address):
         if not self._inflight.acquire(blocking=False):
             self.rejected_connections += 1
@@ -5383,6 +5405,21 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             pass
 
 
+class _LoopbackV6Server(BoundedThreadingHTTPServer):
+    """IPv6-loopback companion listener (Dec 2026 localhost fix).
+
+    Same handler and BridgeState as the primary IPv4 server; exists only so
+    a client that resolves `localhost` to ::1 first still reaches the
+    bridge. Studio 0.751+ refuses HttpService to literal IPs, so the plugin
+    polls the name `localhost`, whose resolution order is the client's
+    choice. Bound best-effort by create_http_server; the primary's
+    shutdown/server_close tear this one down.
+    """
+
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+
 def create_http_server(
     host: str = "127.0.0.1",
     port: int = 8077,
@@ -5473,6 +5510,19 @@ def create_http_server(
     # Set before serving: `_report_saturation` reads it off the server instance.
     httpd.bridge_state = state
     bound_port = httpd.server_address[1]
+    if host in ("127.0.0.1", "localhost"):
+        try:
+            v6_httpd = _LoopbackV6Server(("::1", int(httpd.server_address[1]), 0, 0),
+                                         make_http_handler(state),
+                                         max_concurrent=max_concurrent_requests)
+            v6_httpd.daemon_threads = True
+            v6_httpd.bridge_state = state
+            httpd.bridge_ipv6_server = v6_httpd
+            threading.Thread(target=v6_httpd.serve_forever,
+                             kwargs={"poll_interval": 0.5}, daemon=True,
+                             name="arena-bridge-ipv6-loopback").start()
+        except OSError as exc:
+            print(f"[bridge] IPv6 loopback listener unavailable ({exc}); localhost clients will use IPv4.", flush=True)
     state.bind_host = host
     state.bind_port = int(bound_port)
     state.tunnel.port = int(bound_port)

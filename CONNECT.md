@@ -1,7 +1,9 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
-> **v8.6 note (2026-12-27):** the bridge is now `8.6.0`, and so is the `ArenaBridge.lua`
-> Studio plugin. v8.6 adds token-fingerprint poll diagnostics (`setup.py --fix` unifies
+> **v8.6.1 note (2026-12-27):** the bridge is now `8.6.1`, and so is the `ArenaBridge.lua`
+> Studio plugin. 8.6.1 fixes the plugin's bridge URL for Studio builds that
+> refuse literal-IP HttpService requests: the plugin polls `http://localhost:<port>`
+> by name, and the bridge also listens on IPv6 loopback. v8.6 adds token-fingerprint poll diagnostics (`setup.py --fix` unifies
 > sibling checkouts' `bridge.token` files), async dashboard self-test tasks
 > (`POST /api/self-test/start`), an opt-in session recorder with offline replay
 > (`replay_session.py`), and a Jan-2027 kit deadline sweep
@@ -231,14 +233,15 @@ Facts that settle architecture questions (don't re-litigate):
 | Where the request is issued from | URL |
 |---|---|
 | The Arena sandbox / any non-user machine | `$BRIDGE_URL` — the `https://<words>.trycloudflare.com` tunnel from `SESSION.md` |
-| Any process on the user's own PC (CLI, curl, the plugin) | `http://127.0.0.1:8077` |
+| Any process on the user's own PC (CLI, curl) | `http://127.0.0.1:8077` |
+| The Studio plugin (HttpService) | `http://localhost:<port>` — the *name*: Studio 0.751+ refuses literal IPs (127.0.0.1) before sending |
 
 The committed `ArenaBridge.lua` contains **placeholder** values
-(`http://127.0.0.1:8077`, `arena-demo-7f3a`) on purpose. `setup.py` bakes the
+(`http://localhost:8077`, `arena-demo-7f3a`) on purpose. `setup.py` bakes the
 real values into the *installed* copy by regex-replacing exactly two lines:
 
 ```
-local BRIDGE_URL = "…"     →  local BRIDGE_URL = "http://127.0.0.1:<port>"
+local BRIDGE_URL = "…"     →  local BRIDGE_URL = "http://localhost:<port>"
 local BRIDGE_TOKEN = "…"   →  local BRIDGE_TOKEN = "<token from bridge.token>"
 ```
 

@@ -102,7 +102,7 @@ def dashboard_bundle() -> str:
 
 
 class _MockTunnelHealthResponse:
-    def __init__(self, version="8.6.0", ok=True, status=200, final_url=None):
+    def __init__(self, version="8.6.1", ok=True, status=200, final_url=None):
         self.status = status
         self.final_url = final_url
         self._body = json.dumps({"ok": ok, "version": version}).encode("utf-8")
@@ -120,7 +120,7 @@ class _MockTunnelHealthResponse:
         return False
 
 
-def _mock_tunnel_health_response(version="8.6.0", ok=True, status=200, final_url=None):
+def _mock_tunnel_health_response(version="8.6.1", ok=True, status=200, final_url=None):
     return _MockTunnelHealthResponse(version=version, ok=ok, status=status, final_url=final_url)
 
 
@@ -1565,7 +1565,7 @@ class TestConnectionDiagnostics(unittest.TestCase):
         entry = next(c for c in result["checks"] if c["code"] == "plugin_auth_rejected")
         self.assertEqual(entry["severity"], "error")
         self.assertIn("setup.py", entry["nextStep"])
-        self.assertIn("127.0.0.1", entry["nextStep"])
+        self.assertIn("localhost", entry["nextStep"])
         self.assertIn("cannot use wss://", entry["nextStep"])
         client.submit_job.assert_not_called()
 
@@ -1661,6 +1661,19 @@ class TestConnectionDiagnostics(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-B", str(script), str(bad_dir)],
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout)
+
+    def test_plugin_uses_localhost_name_not_ip_literal(self):
+        """Studio 0.751+ (Dec 2026) refuses HttpService to literal private
+        IPs before sending; the plugin must default to (and setup.py bake)
+        the localhost NAME, and its poll loop must classify the refusal."""
+        lua = (HERE / "ArenaBridge.lua").read_text(encoding="utf-8")
+        self.assertIn('local BRIDGE_URL = "http://localhost:8077"', lua)
+        self.assertNotIn('local BRIDGE_URL = "http://127.0.0.1', lua)
+        self.assertIn("private/reserved", lua)
+        self.assertIn("pollIpBlocked", lua)
+        setup_src = (HERE / "setup.py").read_text(encoding="utf-8")
+        self.assertIn('local BRIDGE_URL = "http://localhost:{port}"', setup_src)
+        self.assertNotIn('local BRIDGE_URL = "http://127.0.0.1:{port}"', setup_src)
 
     def test_registry_only_mode_never_probes_or_reads_the_local_plugin(self):
         from mcp_core import diagnose_connection_helper
@@ -2449,7 +2462,7 @@ class TestV5OpsPlatform(unittest.TestCase):
     def test_ops_report_and_public_health_shape(self):
         status, health = self._req("/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(health["version"], "8.6.0")
+        self.assertEqual(health["version"], "8.6.1")
         self.assertIn("tunnel", health)
         self.assertIn("agents", health)
         status, ops = self._req("/api/ops", token=self.admin_token)
@@ -3444,7 +3457,7 @@ class TestV5OpsPlatform(unittest.TestCase):
                                   "an untrusted mismatched version is not echoed through status")
                 message = bridge_setup.tunnel_pending_message(pending)
                 self.assertIn("withheld", message)
-                self.assertIn("8.6.0", message)
+                self.assertIn("8.6.1", message)
                 self.assertNotIn(hostname, message)
 
             with mock.patch("tunnel_manager.urllib.request.urlopen",
@@ -3465,7 +3478,7 @@ class TestV5OpsPlatform(unittest.TestCase):
                              "probe diagnostics must not echo a pending hostname")
 
             with mock.patch("tunnel_manager.urllib.request.urlopen",
-                            return_value=_mock_tunnel_health_response(version="8.6.0")):
+                            return_value=_mock_tunnel_health_response(version="8.6.1")):
                 verified = tunnel.probe()
             self.assertTrue(verified["ok"])
             status = tunnel.status()
@@ -3475,7 +3488,7 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertEqual([entry["url"] for entry in status["urlHistory"]], [hostname])
             saved = json.loads(tunnel.state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["urlVerification"], "public-health-v1")
-            self.assertEqual(saved["verifiedBridgeVersion"], "8.6.0")
+            self.assertEqual(saved["verifiedBridgeVersion"], "8.6.1")
             self.assertEqual(saved["lastKnownUrl"], hostname)
         finally:
             tunnel.stop()
@@ -4124,6 +4137,23 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
             urllib.request.urlopen(missing, timeout=5)
         self.assertEqual(cm.exception.code, 404)
 
+    def test_ipv6_loopback_listener_answers_health(self):
+        """The plugin polls http://localhost, which may resolve to ::1 first;
+        the bridge's companion IPv6 listener answers there (skipped where
+        the machine has no IPv6 loopback)."""
+        import socket as _socket
+        probe = _socket.socket(_socket.AF_INET6, _socket.SOCK_STREAM)
+        try:
+            probe.bind(("::1", 0))
+        except OSError:
+            self.skipTest("no IPv6 loopback on this machine")
+        finally:
+            probe.close()
+        with urllib.request.urlopen(f"http://[::1]:{self.port}/api/health", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            body = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(body.get("ok"))
+
     def test_recording_round_trips_through_replay(self):
         """A2: the opt-in recorder captures queued/handed/result events with
         payloads and tokens stripped; replaying the recording against a
@@ -4328,7 +4358,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         done = self.call_tool("agent_bus", {"action": "task_complete", "taskId": task["id"], "agentId": reg["id"], "result": "ok"})
         self.assertEqual(done["status"], "done")
         ops = self.call_tool("bridge_ops", {"action": "status"})
-        self.assertEqual(ops["version"], "8.6.0")
+        self.assertEqual(ops["version"], "8.6.1")
         self.assertIn("tunnel", ops)
         metrics = self.call_tool("bridge_ops", {"action": "metrics"})
         self.assertIn("counters", metrics)
@@ -4347,7 +4377,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         peers = self.call_tool("list_studios")
         self.assertGreaterEqual(peers["onlineCount"], 1)
         ping = self.call_tool("ping_studio")
-        self.assertEqual(ping["pluginVersion"], "8.6.0")
+        self.assertEqual(ping["pluginVersion"], "8.6.1")
 
         # 2. Survey, Inspect, Search, Properties, Compare
         survey = self.call_tool("survey_place", {"includeSource": True})
@@ -4873,10 +4903,10 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
 
         plg_res = self.call_tool("manage_plugin_and_playtest", {"action": "status"})
         self.assertTrue(plg_res["ok"])
-        self.assertEqual(plg_res["bundledPluginVersion"], "8.6.0")
+        self.assertEqual(plg_res["bundledPluginVersion"], "8.6.1")
         self.assertTrue(plg_res["allPeersUpToDate"])
         self.assertIsNotNone(plg_res["livePluginTelemetry"])
-        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "8.6.0")
+        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "8.6.1")
 
         net_res = self.call_tool("audit_network_security", {
             "scripts": [{
@@ -6027,7 +6057,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
             self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
             card = json.loads(raw)
-            self.assertEqual(card["serverInfo"]["version"], "8.6.0")
+            self.assertEqual(card["serverInfo"]["version"], "8.6.1")
             self.assertIn("2026-07-28", card["supportedVersions"])
             self.assertTrue(card["authentication"]["required"])
             self.assertTrue(card["endpoints"]["streamableHttp"].endswith("/mcp"))
@@ -6244,7 +6274,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_card, 200)
         card_body = json.loads(json.loads(raw_card)["result"]["contents"][0]["text"])
-        self.assertEqual(card_body["serverInfo"]["version"], "8.6.0")
+        self.assertEqual(card_body["serverInfo"]["version"], "8.6.1")
 
         # Malformed =?base64?...?= sentinel -> 400 + -32020
         st_bad_b64, raw_bad_b64, _ = self._raw_http(
@@ -6386,7 +6416,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         (state_dir / "tunnel.json").write_text(json.dumps({
             "lastKnownUrl": "https://old-dead-url.trycloudflare.com",
             "urlVerification": "public-health-v1",
-            "verifiedBridgeVersion": "8.6.0",
+            "verifiedBridgeVersion": "8.6.1",
             "flavor": "cloudflared",
         }), encoding="utf-8")
         mgr = TunnelManager(port=self.port, state_dir=state_dir)
@@ -6437,7 +6467,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         mgr_probe = TunnelManager(port=self.port, public_url=self.base_url, state_dir=state_dir)
         good_probe = mgr_probe.probe()
         self.assertTrue(good_probe["ok"])
-        self.assertEqual(good_probe["bridgeVersion"], "8.6.0")
+        self.assertEqual(good_probe["bridgeVersion"], "8.6.1")
 
     def test_tunnel_latency_window_url_history_and_jitter(self):
         from tunnel_manager import TunnelManager, URL_HISTORY_LIMIT, LATENCY_WINDOW
@@ -6553,7 +6583,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
                 saved = json.loads((Path(self.tmp) / "tunnel.json").read_text(encoding="utf-8"))
                 self.assertEqual([e["url"] for e in saved.get("urlHistory", [])],
                                  ["https://mcp.example.com"])
-                self.assertEqual(saved.get("verifiedBridgeVersion"), "8.6.0")
+                self.assertEqual(saved.get("verifiedBridgeVersion"), "8.6.1")
         finally:
             mgr.stop()
 
@@ -6815,7 +6845,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_dl, 200)
         self.assertIn("ArenaBridge.lua", hdrs_dl.get("Content-Disposition", ""))
-        self.assertIn('local PLUGIN_VERSION = "8.6.0"', raw_dl)
+        self.assertIn('local PLUGIN_VERSION = "8.6.1"', raw_dl)
         self.assertIn("ArenaBridgeDashboardV6", raw_dl)
         # v6.1.0 (P0-S2): the owner token must not appear anywhere in the download.
         self.assertNotIn(self.token, raw_dl)
@@ -6855,7 +6885,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertEqual(st_ps, 200)
         ps = json.loads(raw_ps)
         self.assertTrue(ps["ok"])
-        self.assertEqual(ps["bundledPluginVersion"], "8.6.0")
+        self.assertEqual(ps["bundledPluginVersion"], "8.6.1")
         self.assertGreaterEqual(ps["outdatedPeerCount"], 1)
         self.assertTrue(ps["playtestState"]["playtestActive"])
 
@@ -10865,7 +10895,7 @@ class TestV61BridgePolicyReport(unittest.TestCase):
         self.assertEqual(r["surface"]["mcpResources"], len(RESOURCES))
         self.assertEqual(r["surface"]["mcpResourceTemplates"], len(RESOURCE_TEMPLATES))
         self.assertEqual(r["surface"]["mcpPrompts"], len(PROMPTS))
-        self.assertEqual(r["version"], "8.6.0")
+        self.assertEqual(r["version"], "8.6.1")
         self.assertEqual(r["network"]["maxBodyBytes"], 32 * 1024 * 1024)
 
     def test_risks_are_ordered_worst_first_and_every_one_carries_a_fix(self):

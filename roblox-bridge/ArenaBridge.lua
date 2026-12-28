@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	ArenaBridge v8.6.0 — Roblox Studio local MCP & bridge plugin
+	ArenaBridge v8.6.1 — Roblox Studio local MCP & bridge plugin
 	Connects your open Studio place (Edit, Server, and Client DataModels) to the
 	bridge & Model Context Protocol (MCP) server running on your machine.
 
@@ -11,8 +11,12 @@
 	  3. Restart Studio once when installing or rotating tokens.
 	     v2+/v3+/v6+ auto-connects on DataModel load — no toolbar click needed.
 
-	Key v8.6.0 / v8.5.0 / v8.4.0 / v8.3.0 / v8.2.0 / v8.1.0 / v8.0.0 / v7.5.0 / v6.1.0 upgrades:
-	  - Token fingerprints on every poll/result (`tf=`): an 8-hex diagnostic of the
+	Key v8.6.1 / v8.6.0 / v8.5.0 / v8.4.0 / v8.3.0 / v8.2.0 / v8.1.0 / v8.0.0 / v7.5.0 / v6.1.0 upgrades:
+	  - localhost by default (Dec 2026): Studio 0.751+ refuses HttpService to
+    literal IPs (127.0.0.1 is refused before anything is sent; the name
+    `localhost` is allowed), so BRIDGE_URL defaults to `http://localhost:<port>`
+    and setup.py bakes that form. A literal-IP URL is named in Output/widget.
+  - Token fingerprints on every poll/result (`tf=`): an 8-hex diagnostic of the
     baked-in token so the bridge names a wrong-folder install when it rejects
     polls (pluginAuth fingerprints + setup.py --fix, 2026-12-27).
   - Built-in Studio DockWidgetPluginGui Dashboard (`ArenaBridgeDashboardV6`):
@@ -45,11 +49,11 @@
 ------------------------------------------------------------------------------
 -- CONFIG (keep exact assignment shape on the next two lines for setup.py)
 ------------------------------------------------------------------------------
-local BRIDGE_URL = "http://127.0.0.1:8077"  -- the bridge on YOUR machine
+local BRIDGE_URL = "http://localhost:8077"  -- the bridge on YOUR machine (the NAME, not the 127.0.0.1 literal: Studio 0.751+ refuses HttpService to literal IPs)
 local BRIDGE_TOKEN = "arena-demo-7f3a"      -- must match the server's --token
 local POLL_INTERVAL = 0.5                   -- idle pause between long-polls
 local AUTO_CONNECT = true                   -- connect on load if bridge is up
-local PLUGIN_VERSION = "8.6.0"
+local PLUGIN_VERSION = "8.6.1"
 local CLIENT_RPC_NAME = "__ArenaBridgeClientRPC"
 ------------------------------------------------------------------------------
 
@@ -121,7 +125,7 @@ if DM_MODE == "edit" then
 	toolbar = plugin:CreateToolbar("Arena")
 	button = toolbar:CreateButton(
 		"ArenaBridge",
-		"Connect this place to your Arena / MCP agent (v8.6.0)",
+		"Connect this place to your Arena / MCP agent (v8.6.1)",
 		"",
 		"Arena MCP"
 	)
@@ -4593,11 +4597,21 @@ end
 local pollFailures = 0
 local pollEverAnswered = false
 local lastPollAuthStatus = 0
+-- Studio 0.751+ (Dec 2026) refuses HttpService requests to literal private/
+-- reserved IPs (127.0.0.1, [::1]) before anything is sent; the name
+-- "localhost" is allowed. Tracked separately so Output/widget can name the
+-- fix instead of a generic unreachable (2026-12-27).
+local pollIpBlocked = false
 local function pollErrorWait(err: string?): number
 	pollFailures += 1
+	if err and string.find(err, "private/reserved", 1, true) then
+		pollIpBlocked = true
+	end
 	if pollFailures == 1 or pollFailures % 10 == 0 then
 		if err == "HTTP 401" or err == "HTTP 403" then
 			log("poll rejected (%s): the bridge refused this plugin's token — re-run setup.py from the folder running the bridge to bake its current token into the plugin, then restart Studio", err)
+		elseif pollIpBlocked then
+			log("poll refused by HttpService (%d in a row): Studio blocks literal private IPs — point BRIDGE_URL at http://localhost:<port> (current: %s)", pollFailures, BRIDGE_URL)
 		else
 			log("poll failing (%d in a row)%s — is the bridge running at %s?", pollFailures,
 				err and (": " .. err) or "", BRIDGE_URL)
@@ -4653,6 +4667,7 @@ local function pollOnce()
 		end
 	end
 	lastPollAuthStatus = 0
+	pollIpBlocked = false
 	if pollFailures > 0 then
 		log("bridge link restored — %s answered again after %d failed poll(s)", BRIDGE_URL, pollFailures)
 		pollFailures = 0
@@ -5174,6 +5189,7 @@ if DM_MODE == "edit" then
 				else Color3.fromRGB(210, 153, 34)
 			connectionState.Text = if not running then "Bridge polling is paused"
 				elseif lastPollAuthStatus ~= 0 then string.format("Token rejected (HTTP %d) — re-run setup.py", lastPollAuthStatus)
+				elseif pollIpBlocked then "HttpService blocks literal IPs — use http://localhost:<port>"
 				elseif pollFailures > 0 then string.format("Bridge unreachable — %d polls failing (check %s)", pollFailures, BRIDGE_URL)
 				else "Bridge polling is active"
 			connectionState.TextColor3 = if running and pollFailures == 0 then Color3.fromRGB(196, 214, 226)

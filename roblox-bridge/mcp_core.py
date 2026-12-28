@@ -5551,7 +5551,7 @@ def diagnose_connection_helper(client, *, probe_studio: bool = False,
                              "match this bridge. On the Studio machine, re-run setup.py from the folder whose "
                              "bridge is actually running (it installs ArenaBridge.lua with that folder's "
                              "bridge.token baked in), restart Studio, and reconnect." + _fp_note + " Keep the plugin pointed "
-                             "at http://127.0.0.1:<port> on that machine; the tunnel URL is for remote agents, "
+                             "at http://localhost:<port> on that machine (the name, not the 127.0.0.1 literal: Studio now refuses HttpService to literal IPs); the tunnel URL is for remote agents, "
                              "and the plugin cannot use wss:// addresses.")})
         report["checks"].append({"code": "no_peer", "severity": "warning", "nextStep": "Open Studio, load and connect the plugin, then check its bridge address and authorization locally."})
     else:
