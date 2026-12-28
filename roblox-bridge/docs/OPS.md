@@ -1,6 +1,6 @@
 # v5 Ops Platform — tunnels, multi-agent coordination, telemetry, scoped auth
 
-_Applies to bridge `8.6.1`._
+_Applies to bridge `8.6.2`._
 
 Everything in this document ships in `roblox-bridge/` and is **stdlib-only**
 (no pip installs). It layers on top of the v4 MCP + plugin bridge; nothing in the
@@ -166,6 +166,7 @@ spawns.
 |---|---|---|
 | `state=error`, `Invalid Cloudflare tunnel token: …whitespace / URL / too short` | pasted a URL, a UUID, or a quoted value | re-copy the token from the tunnel's *Install connector* panel, no quotes |
 | `401` on `/mcp` through the hostname | the bridge has a token but the client sends none | put `Authorization: Bearer <token>` in the MCP client config (Operations section → *Copy MCP config (tunnel)*) |
+| `state=online` but no URL, terminal loops "no public URL yet" | a named-tunnel token is configured (`TUNNEL_TOKEN`/flag) but no hostname is: named connectors never print a URL | pass `--tunnel-name <hostname>` + restart, or clear `TUNNEL_TOKEN` (`Remove-Item Env:TUNNEL_TOKEN`) for a random quick tunnel |
 | A `trycloudflare.com` URL still appears | `--tunnel-token` was not passed / env `TUNNEL_TOKEN` empty | check `/api/tunnel` → `named`, `namedTokenValid` |
 | `state=unavailable` | `cloudflared` is not on `PATH` | install it, or use `BRIDGE_PUBLIC_URL` for a tunnel you run yourself |
 

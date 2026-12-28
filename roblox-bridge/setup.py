@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
 setup.py — One command to install, configure, and run the Arena <-> Roblox
-Studio Bridge & MCP Server (v8.6.1).
+Studio Bridge & MCP Server (v8.6.2).
 
 What it does:
   1. Creates or reuses a shared secret in bridge.token — and if bridge.token is
      missing (e.g. a freshly extracted branch ZIP!), automatically recovers the
      active token from an already-installed ArenaBridge.lua in your Studio
      Plugins directory so you NEVER hit HTTP 401 token mismatches!
-  2. Writes ArenaBridge.lua v8.6.1 into your OS Roblox Studio Plugins folder with
+  2. Writes ArenaBridge.lua v8.6.2 into your OS Roblox Studio Plugins folder with
      the port + token baked in (leaving the tracked repo source file clean).
-  3. Starts server.py v8.6.1 on :8077 (serving Studio polling, REST CLI, Web
+  3. Starts server.py v8.6.2 on :8077 (serving Studio polling, REST CLI, Web
      Dashboard, AND Streamable HTTP MCP at http://127.0.0.1:8077/mcp).
   4. Optionally writes .mcp.json + .vscode/mcp.json (`--write-mcp`) for
      Claude Code / Cursor / VS Code (both config dialects; see docs/VS_CODE.md)
@@ -296,7 +296,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
             target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / "ArenaBridge.lua"
             target.write_text(source, encoding="utf-8")
-            say(f"  plugin v8.6.1 installed -> {target}", GREEN)
+            say(f"  plugin v8.6.2 installed -> {target}", GREEN)
             return True
         except OSError as exc:
             say(f"  could not write to {target_dir} ({exc})", YELLOW)
@@ -304,7 +304,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
     DIST.mkdir(exist_ok=True)
     target = DIST / "ArenaBridge.lua"
     target.write_text(source, encoding="utf-8")
-    say(f"  plugin v8.6.1 written -> {target}", YELLOW)
+    say(f"  plugin v8.6.2 written -> {target}", YELLOW)
     say("  copy it into Studio's plugins folder:", YELLOW)
     say("    Studio -> Plugins tab -> Plugins Folder", DIM)
     return False
@@ -542,6 +542,17 @@ def tunnel_pending_message(info: dict) -> str:
             "provisioning request in time. The supervisor is restarting it and "
             "falling back to HTTP/2. For a stable endpoint, use a named tunnel."
         )
+    if status.get("lastErrorCode") == "named_no_url" or (
+        status.get("named")
+        and state in ("online", "degraded")
+        and not status.get("publicUrl")
+    ):
+        return (
+            f"Tunnel: {state} — named Cloudflare tunnel is connected, but no public "
+            "hostname is configured, so the bridge cannot advertise or probe a URL. "
+            "Pass --tunnel-name <hostname> and restart; if you meant a random quick "
+            "tunnel, clear TUNNEL_TOKEN in this shell and restart."
+        )
     if status.get("urlVerificationPending"):
         health = status.get("health") if isinstance(status.get("health"), dict) else {}
         version = str(status.get("version") or "current")
@@ -602,7 +613,7 @@ def main():
 
     signal.signal(signal.SIGINT, shutdown)
 
-    say(f"\n{BOLD}Arena <-> Roblox Studio MCP Bridge v8.6.1{OFF}")
+    say(f"\n{BOLD}Arena <-> Roblox Studio MCP Bridge v8.6.2{OFF}")
     token = get_token(rotate=args.rotate, explicit_dir=args.plugins_dir, preferred_port=args.port)
     say(f"  token: {CYAN}{token}{OFF}  {DIM}(stored in bridge.token){OFF}")
 
@@ -630,7 +641,7 @@ def main():
     if args.install_only or args.fix:
         if args.fix:
             say("Sibling bridge.token files are unified with this folder. Restart the bridge and Studio once.", GREEN)
-        say("\nPlugin v8.6.1 installed. Restart Roblox Studio once if updating or rotating token.", GREEN)
+        say("\nPlugin v8.6.2 installed. Restart Roblox Studio once if updating or rotating token.", GREEN)
         say(f"MCP stdio command:  python \"{HERE / 'mcp_server.py'}\"\n", DIM)
         return
 
@@ -665,6 +676,12 @@ def main():
             say("    The bridge still starts and serves 127.0.0.1 — no public URL will appear.", DIM)
         else:
             say(f"\n  Tunnel: starting supervised {', '.join(w for w in wanted if found.get(w))} tunnel…", GREEN)
+            if args.tunnel_token and have_cloudflared:
+                say("    Named Cloudflare tunnel token configured (value hidden); "
+                    "this will not print a random quick-tunnel URL.", DIM)
+                if not (args.tunnel_name or os.environ.get("BRIDGE_TUNNEL_NAME")):
+                    say("    No --tunnel-name hostname configured yet — pass --tunnel-name <hostname>, "
+                        "or clear TUNNEL_TOKEN for a quick tunnel.", YELLOW)
     if args.tunnel:
         server_cmd.append("--tunnel")
         server_cmd.extend(["--tunnel-flavor", args.tunnel_flavor])
@@ -701,6 +718,7 @@ def main():
             unavailable_reported = False
             pending_reported = False
             rate_limit_reported = False
+            named_no_url_reported = False
             url = f"http://127.0.0.1:{args.port}/api/tunnel"
             # A poll that can only ever `continue` is another silent failure: a
             # bridge that refuses this token (or never finished booting) would look
@@ -770,6 +788,16 @@ def main():
                     if info.get("remedy"):
                         say(f"  Fix: {info['remedy']}", YELLOW)
                     say("  The bridge keeps running locally on 127.0.0.1; no restart is needed.", DIM)
+                if info.get("lastErrorCode") == "named_no_url" and not named_no_url_reported:
+                    named_no_url_reported = True
+                    pending_reported = True
+                    say("\n  " + tunnel_pending_message(info), YELLOW)
+                    if info.get("remedy"):
+                        say(f"  Fix: {info['remedy']}", YELLOW)
+                    say(f"    binary:  {info.get('binary') or 'not found on PATH'}", DIM)
+                    for line in (info.get("logTail") or [])[-3:]:
+                        say(f"    {line}", DIM)
+                    say("  The bridge keeps running locally on 127.0.0.1.", DIM)
                 # A supervisor that is neither online nor failed is still worth
                 # reporting: silence here is what made "the cloudflare link does
                 # not show up anymore" impossible to diagnose from the terminal.

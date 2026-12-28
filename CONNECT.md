@@ -1,9 +1,12 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
-> **v8.6.1 note (2026-12-27):** the bridge is now `8.6.1`, and so is the `ArenaBridge.lua`
+> **v8.6.2 note (2026-12-28):** the bridge is now `8.6.2`, and so is the `ArenaBridge.lua`
 > Studio plugin. 8.6.1 fixes the plugin's bridge URL for Studio builds that
 > refuse literal-IP HttpService requests: the plugin polls `http://localhost:<port>`
-> by name, and the bridge also listens on IPv6 loopback. v8.6 adds token-fingerprint poll diagnostics (`setup.py --fix` unifies
+> by name, and the bridge also listens on IPv6 loopback. 8.6.2 fixes the setup.py
+> terminal for named tunnels: a configured `TUNNEL_TOKEN` runs a named connector
+> (no random URL), and a missing `--tunnel-name` is now named with its remedy
+> instead of looping "no public URL yet". v8.6 adds token-fingerprint poll diagnostics (`setup.py --fix` unifies
 > sibling checkouts' `bridge.token` files), async dashboard self-test tasks
 > (`POST /api/self-test/start`), an opt-in session recorder with offline replay
 > (`replay_session.py`), and a Jan-2027 kit deadline sweep

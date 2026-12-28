@@ -12,9 +12,9 @@ plugin against a 6.1.0 one, and 20 prefabs against 36.
 
 | Fact | Value | Source |
 |---|---|---|
-| `bridgeVersion` | 8.6.1 | `_version.py` VERSION (imported by every Python module stamp) |
-| `pluginVersion` | 8.6.1 | `ArenaBridge.lua` PLUGIN_VERSION |
-| `versionStamps` | ArenaBridge.lua 8.6.1, _version.py 8.6.1, mock_studio.py 8.6.1 | every version literal in the release |
+| `bridgeVersion` | 8.6.2 | `_version.py` VERSION (imported by every Python module stamp) |
+| `pluginVersion` | 8.6.2 | `ArenaBridge.lua` PLUGIN_VERSION |
+| `versionStamps` | ArenaBridge.lua 8.6.2, _version.py 8.6.2, mock_studio.py 8.6.2 | every version literal in the release |
 | `tools` | 135 | `len(mcp_core.TOOL_SPECS)` |
 | `resources` | 16 | `len(mcp_core.RESOURCES)` |
 | `resourceTemplates` | 3 | `len(mcp_core.RESOURCE_TEMPLATES)` |

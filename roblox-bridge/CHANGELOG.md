@@ -4,6 +4,14 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.6.2 (2026-12-28)
+
+### Fixed
+- **Named tunnel without a hostname no longer looks stuck** — when a `TUNNEL_TOKEN` is configured (flag or shell environment), `setup.py --tunnel` runs a *named* connector, which connects to the edge without ever printing a random quick-tunnel URL. Without `--tunnel-name <hostname>` the supervisor correctly reported `state=online` with no `publicUrl`, but the terminal collapsed that into "no public URL yet (this can take a few seconds)" forever. `setup.py` now warns at startup when a named token is configured without a hostname, `tunnel_pending_message` names the `named_no_url` state with its remedy (pass `--tunnel-name <hostname>`, or clear `TUNNEL_TOKEN` for a random quick tunnel), the watch loop prints the remedy when that state appears, and the tunnel remedy text gained the quick-tunnel escape hatch.
+
+### Compatibility notes
+- Release stamps move to `8.6.2` (bridge, plugin, mock, launcher, workflow, facility). No tool or schema changes. Operator pickup: pull, restart the bridge. If you wanted the random quick URL, run in a shell with no `TUNNEL_TOKEN` (`Remove-Item Env:TUNNEL_TOKEN` in PowerShell); if you wanted the named tunnel, pass `--tunnel-name <your-hostname>`.
+
 ## 8.6.1 (2026-12-27)
 
 ### Fixed

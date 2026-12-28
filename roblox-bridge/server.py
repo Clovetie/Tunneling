@@ -115,7 +115,8 @@ TUNNEL_REMEDIES = {
     "named_no_url": (
         "A named tunnel is connected, but the bridge cannot read its hostname from "
         "Cloudflare. Pass `--tunnel-name <hostname>` or `--public-url "
-        "https://<hostname>` so it can advertise and probe the public URL."
+        "https://<hostname>` so it can advertise and probe the public URL. "
+        "If you meant a random quick tunnel, clear TUNNEL_TOKEN in this shell and restart."
     ),
     "not_requested": (
         "No tunnel was requested. Add `--tunnel` to publish the bridge, or "
