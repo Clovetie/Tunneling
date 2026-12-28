@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
 setup.py — One command to install, configure, and run the Arena <-> Roblox
-Studio Bridge & MCP Server (v8.5.0).
+Studio Bridge & MCP Server (v8.6.0).
 
 What it does:
   1. Creates or reuses a shared secret in bridge.token — and if bridge.token is
      missing (e.g. a freshly extracted branch ZIP!), automatically recovers the
      active token from an already-installed ArenaBridge.lua in your Studio
      Plugins directory so you NEVER hit HTTP 401 token mismatches!
-  2. Writes ArenaBridge.lua v8.5.0 into your OS Roblox Studio Plugins folder with
+  2. Writes ArenaBridge.lua v8.6.0 into your OS Roblox Studio Plugins folder with
      the port + token baked in (leaving the tracked repo source file clean).
-  3. Starts server.py v8.5.0 on :8077 (serving Studio polling, REST CLI, Web
+  3. Starts server.py v8.6.0 on :8077 (serving Studio polling, REST CLI, Web
      Dashboard, AND Streamable HTTP MCP at http://127.0.0.1:8077/mcp).
   4. Optionally writes .mcp.json + .vscode/mcp.json (`--write-mcp`) for
      Claude Code / Cursor / VS Code (both config dialects; see docs/VS_CODE.md)
@@ -22,6 +22,7 @@ Usage:
     python3 setup.py --tunnel               # also expose via cloudflared tunnel
     python3 setup.py --install-only         # install/sync Studio plugin & exit
     python3 setup.py --rotate               # mint fresh token & reinstall plugin
+    python3 setup.py --fix                  # unify sibling checkouts' bridge.token, install plugin & exit
     python3 setup.py --read-only            # run in Read-Only Inspector mode
 """
 
@@ -50,7 +51,7 @@ DIST = HERE / "dist"
 # *refuse* it: `TokenStore.authenticate` rejects PLACEHOLDER_TOKEN, so a
 # plugin baked with it can never talk to a real server.
 sys.path.insert(0, str(HERE))
-from auth_core import PLACEHOLDER_TOKEN  # noqa: E402
+from auth_core import PLACEHOLDER_TOKEN, token_fingerprint  # noqa: E402
 
 TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 BAKED_TOKEN_RE = re.compile(r'local BRIDGE_TOKEN = "([^"]*)"')
@@ -163,6 +164,104 @@ def get_token(rotate: bool = False, explicit_dir=None, preferred_port: int = 807
 
 
 # ---------------------------------------------------------------------------
+# Sibling-checkout scan & token unification (--fix, I3, 2026-12-27)
+# ---------------------------------------------------------------------------
+# The recurring operator failure: several checkout folders on one machine,
+# each with its own bridge.token; the plugin installed by folder A polls
+# folder B's bridge and 401s forever. `setup.py --fix` finds the sibling
+# checkouts, reports each one's token by fingerprint only (never the token
+# itself), and copies THIS folder's token into the siblings that differ,
+# so any folder's bridge accepts the one installed plugin. Bounded scan:
+# this folder's parent directory, ~/Downloads (two levels), and ~ itself.
+
+def _is_checkout_dir(path: Path) -> bool:
+    return (path / "ArenaBridge.lua").is_file() and (path / "server.py").is_file()
+
+
+def _candidate_checkout_dirs() -> list:
+    here = HERE.resolve()
+    candidates = {}
+
+    def _consider(path: Path):
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
+        if resolved == here or str(resolved) in candidates:
+            return
+        if _is_checkout_dir(resolved):
+            candidates[str(resolved)] = resolved
+
+    def _children(directory: Path, depth: int):
+        try:
+            entries = [e for e in directory.iterdir() if e.is_dir()]
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            _consider(entry)
+            if depth > 0:
+                _children(entry, depth - 1)
+
+    _children(here.parent, 0)
+    _children(Path.home() / "Downloads", 1)
+    _children(Path.home(), 0)
+    return [candidates[key] for key in sorted(candidates)]
+
+
+def scan_sibling_checkouts(expected_fingerprint=None) -> list:
+    """Sibling checkouts with their bridge.token fingerprint (never the token).
+
+    `matches` is True/False against `expected_fingerprint` when given
+    (a missing token counts as not matching), else None.
+    """
+    rows = []
+    for folder in _candidate_checkout_dirs():
+        token_file = folder / "bridge.token"
+        token = ""
+        if token_file.is_file():
+            try:
+                token = token_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                token = ""
+        fingerprint = token_fingerprint(token) if token else None
+        if expected_fingerprint:
+            matches = fingerprint == expected_fingerprint
+        else:
+            matches = None
+        rows.append({
+            "path": str(folder),
+            "tokenPresent": bool(token),
+            "fingerprint": fingerprint,
+            "matches": matches,
+        })
+    return rows
+
+
+def fix_sibling_checkouts(token: str) -> list:
+    """Unify sibling bridge.token files to `token`; report per-folder actions."""
+    rows = scan_sibling_checkouts(expected_fingerprint=token_fingerprint(token))
+    for row in rows:
+        if row["matches"] is True:
+            row["action"] = "already matches this folder"
+            continue
+        target = Path(row["path"]) / "bridge.token"
+        try:
+            target.write_text(token, encoding="utf-8")
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+            row["action"] = "bridge.token unified"
+            row["fingerprint"] = token_fingerprint(token)
+            row["matches"] = True
+        except OSError as exc:
+            row["action"] = f"write failed ({exc})"
+    return rows
+
+
+# ---------------------------------------------------------------------------
 # Plugin Install & MCP Client Configuration Generator
 # ---------------------------------------------------------------------------
 
@@ -197,7 +296,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
             target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / "ArenaBridge.lua"
             target.write_text(source, encoding="utf-8")
-            say(f"  plugin v8.5.0 installed -> {target}", GREEN)
+            say(f"  plugin v8.6.0 installed -> {target}", GREEN)
             return True
         except OSError as exc:
             say(f"  could not write to {target_dir} ({exc})", YELLOW)
@@ -205,7 +304,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
     DIST.mkdir(exist_ok=True)
     target = DIST / "ArenaBridge.lua"
     target.write_text(source, encoding="utf-8")
-    say(f"  plugin v8.5.0 written -> {target}", YELLOW)
+    say(f"  plugin v8.6.0 written -> {target}", YELLOW)
     say("  copy it into Studio's plugins folder:", YELLOW)
     say("    Studio -> Plugins tab -> Plugins Folder", DIM)
     return False
@@ -479,6 +578,8 @@ def main():
                     help="Report a tunnel URL you already run yourself (bridge will not manage it)")
     ap.add_argument("--install-only", action="store_true", help="Install plugin (and optional --write-mcp) then exit")
     ap.add_argument("--rotate", action="store_true", help="Mint a fresh shared secret token")
+    ap.add_argument("--fix", action="store_true",
+                    help="Scan sibling checkouts, unify their bridge.token with this folder's, install plugin, then exit")
     ap.add_argument("--read-only", action="store_true", help="Run server & MCP in Read-Only Inspector mode")
     ap.add_argument("--dry-run", action="store_true",
                     help="Print the resolved launch plan (token, server command, tunnel intent) and exit without starting")
@@ -501,9 +602,18 @@ def main():
 
     signal.signal(signal.SIGINT, shutdown)
 
-    say(f"\n{BOLD}Arena <-> Roblox Studio MCP Bridge v8.5.0{OFF}")
+    say(f"\n{BOLD}Arena <-> Roblox Studio MCP Bridge v8.6.0{OFF}")
     token = get_token(rotate=args.rotate, explicit_dir=args.plugins_dir, preferred_port=args.port)
     say(f"  token: {CYAN}{token}{OFF}  {DIM}(stored in bridge.token){OFF}")
+
+    if args.fix:
+        say(f"  scanning sibling checkouts near {HERE}...", DIM)
+        rows = fix_sibling_checkouts(token)
+        if not rows:
+            say("  no sibling checkouts found (parent folder, ~/Downloads, ~).", YELLOW)
+        for row in rows:
+            shown = row["fingerprint"] or "(no bridge.token yet)"
+            say(f"  {row['path']}\n    fingerprint {shown} -> {row['action']}", DIM if row["matches"] else YELLOW)
 
     install_plugin(token, args.port, args.plugins_dir)
 
@@ -517,8 +627,10 @@ def main():
             token=token if args.mcp_transport == "http" else None,
         )
 
-    if args.install_only:
-        say("\nPlugin v8.5.0 installed. Restart Roblox Studio once if updating or rotating token.", GREEN)
+    if args.install_only or args.fix:
+        if args.fix:
+            say("Sibling bridge.token files are unified with this folder. Restart the bridge and Studio once.", GREEN)
+        say("\nPlugin v8.6.0 installed. Restart Roblox Studio once if updating or rotating token.", GREEN)
         say(f"MCP stdio command:  python \"{HERE / 'mcp_server.py'}\"\n", DIM)
         return
 

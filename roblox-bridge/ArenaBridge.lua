@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	ArenaBridge v8.5.0 — Roblox Studio local MCP & bridge plugin
+	ArenaBridge v8.6.0 — Roblox Studio local MCP & bridge plugin
 	Connects your open Studio place (Edit, Server, and Client DataModels) to the
 	bridge & Model Context Protocol (MCP) server running on your machine.
 
@@ -11,8 +11,11 @@
 	  3. Restart Studio once when installing or rotating tokens.
 	     v2+/v3+/v6+ auto-connects on DataModel load — no toolbar click needed.
 
-	Key v8.5.0 / v8.4.0 / v8.3.0 / v8.2.0 / v8.1.0 / v8.0.0 / v7.5.0 / v6.1.0 upgrades:
-	  - Built-in Studio DockWidgetPluginGui Dashboard (`ArenaBridgeDashboardV6`):
+	Key v8.6.0 / v8.5.0 / v8.4.0 / v8.3.0 / v8.2.0 / v8.1.0 / v8.0.0 / v7.5.0 / v6.1.0 upgrades:
+	  - Token fingerprints on every poll/result (`tf=`): an 8-hex diagnostic of the
+    baked-in token so the bridge names a wrong-folder install when it rejects
+    polls (pluginAuth fingerprints + setup.py --fix, 2026-12-27).
+  - Built-in Studio DockWidgetPluginGui Dashboard (`ArenaBridgeDashboardV6`):
 	    live connection badge, Peer ID, job counter, last job latency, playtest state,
 	    and one-click Connect/Pause, Force-Stop Playtest, and Temp Runner Cleanup.
 	  - Bulletproof Playtest Lifecycle & Teardown (`handlers["playtest"]`):
@@ -46,7 +49,7 @@ local BRIDGE_URL = "http://127.0.0.1:8077"  -- the bridge on YOUR machine
 local BRIDGE_TOKEN = "arena-demo-7f3a"      -- must match the server's --token
 local POLL_INTERVAL = 0.5                   -- idle pause between long-polls
 local AUTO_CONNECT = true                   -- connect on load if bridge is up
-local PLUGIN_VERSION = "8.5.0"
+local PLUGIN_VERSION = "8.6.0"
 local CLIENT_RPC_NAME = "__ArenaBridgeClientRPC"
 ------------------------------------------------------------------------------
 
@@ -118,7 +121,7 @@ if DM_MODE == "edit" then
 	toolbar = plugin:CreateToolbar("Arena")
 	button = toolbar:CreateButton(
 		"ArenaBridge",
-		"Connect this place to your Arena / MCP agent (v8.5.0)",
+		"Connect this place to your Arena / MCP agent (v8.6.0)",
 		"",
 		"Arena MCP"
 	)
@@ -920,7 +923,7 @@ handlers["ping"] = function(_)
 	return {
 		place = game.Name,
 		placeId = game.PlaceId,
-		gameId = game.GameId,
+		gameId = game.GameId, -- deadline-ok: identity reporting only (2026-12-27); never compared or arithmetic, so non-sequential IDs from 2027-01-14 are safe here
 		studio = okVer and ver or "unknown",
 		pluginVersion = PLUGIN_VERSION,
 		dm = DM_MODE,
@@ -970,7 +973,7 @@ handlers["studio_state"] = function(_)
 		place = {
 			name = game.Name,
 			placeId = game.PlaceId,
-			gameId = game.GameId,
+			gameId = game.GameId, -- deadline-ok: identity reporting only (2026-12-27); never compared or arithmetic, so non-sequential IDs from 2027-01-14 are safe here
 		},
 		studio = okVer and ver or "unknown",
 		pluginVersion = PLUGIN_VERSION,
@@ -4024,7 +4027,7 @@ handlers["survey"] = function(p)
 		place = {
 			name = game.Name,
 			placeId = game.PlaceId,
-			gameId = game.GameId,
+			gameId = game.GameId, -- deadline-ok: identity reporting only (2026-12-27); never compared or arithmetic, so non-sequential IDs from 2027-01-14 are safe here
 		},
 		dm = DM_MODE,
 		pluginVersion = PLUGIN_VERSION,
@@ -4513,12 +4516,41 @@ end
 -- Networking
 ------------------------------------------------------------------------------
 
+-- F1 (2026-12-27): 8-hex diagnostic fingerprint of BRIDGE_TOKEN, sent as
+-- tf= on every authenticated request so the bridge can name a mismatched
+-- install ("plugin presents <x>, bridge expects <y>") on rejected polls.
+-- The *31 rolling mix mirrors auth_core.token_fingerprint exactly and
+-- stays exact in Luau doubles (h*31 < 2^37). Diagnostic only, never auth.
+local _tfCacheToken: string? = nil
+local _tfCacheValue: string = ""
+local function tokenFingerprint(tok: string): string
+	if _tfCacheToken == tok then
+		return _tfCacheValue
+	end
+	local h = 5381
+	for i = 1, #tok do
+		h = (h * 31 + string.byte(tok, i)) % 4294967296
+	end
+	local hexDigits = "0123456789abcdef"
+	local out = ""
+	local v = h
+	for _ = 1, 8 do
+		local digit = v % 16
+		out = string.sub(hexDigits, digit + 1, digit + 1) .. out
+		v = (v - digit) / 16
+	end
+	_tfCacheToken = tok
+	_tfCacheValue = out
+	return out
+end
+
 local function endpoint(path: string, extra: string?): string
 	local base = string.gsub(BRIDGE_URL, "/+$", "")
 	local url = base .. path
 	local query = {}
 	if BRIDGE_TOKEN ~= "" then
 		table.insert(query, "token=" .. HttpService:UrlEncode(BRIDGE_TOKEN))
+		table.insert(query, "tf=" .. tokenFingerprint(BRIDGE_TOKEN))
 	end
 	if extra then
 		table.insert(query, extra)

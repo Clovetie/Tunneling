@@ -5511,22 +5511,46 @@ def diagnose_connection_helper(client, *, probe_studio: bool = False,
     _pa_rejections = _pa.get("rejections")
     auth_rejections = (_pa_rejections if isinstance(_pa_rejections, int)
                        and not isinstance(_pa_rejections, bool) and _pa_rejections > 0 else 0)
+    def _clean_fingerprint(value):
+        # F1 (2026-12-27): only the exact 8-hex shape the plugin sends is
+        # trusted into the report; anything else is dropped, never echoed.
+        if isinstance(value, str):
+            v = value.strip().lower()
+            if len(v) == 8 and all(c in "0123456789abcdef" for c in v):
+                return v
+        return None
+    _presented_fp = _clean_fingerprint(_pa.get("lastPresentedFingerprint"))
+    _expected_fp = _clean_fingerprint(_pa.get("expectedFingerprint"))
     report["pluginAuth"] = {
         "rejections": auth_rejections,
         "lastStatus": _pa.get("lastStatus") if isinstance(_pa.get("lastStatus"), int) and not isinstance(_pa.get("lastStatus"), bool) else None,
         "lastPath": _pa.get("lastPath") if isinstance(_pa.get("lastPath"), str) else None,
         "lastAt": _pa.get("lastAt") if isinstance(_pa.get("lastAt"), (int, float)) and not isinstance(_pa.get("lastAt"), bool) else None,
+        "lastPresentedFingerprint": _presented_fp,
+        "expectedFingerprint": _expected_fp,
+        "fingerprintMatches": (_presented_fp == _expected_fp) if (_presented_fp and _expected_fp) else None,
     }
     if not online:
         report["status"] = "no_peer"
         if auth_rejections:
+            if _presented_fp and _expected_fp and _presented_fp != _expected_fp:
+                _fp_note = (f" The plugin presented token fingerprint {_presented_fp} but this bridge "
+                            f"expects {_expected_fp}; it was installed by a different folder's setup.py. "
+                            "`setup.py --fix` in this folder scans sibling checkouts and unifies their "
+                            "bridge.token files.")
+            elif _presented_fp and _expected_fp:
+                _fp_note = (f" The presented fingerprint {_presented_fp} matches this bridge's own token, "
+                            "so this is most likely a rotation race: restart Studio so the plugin "
+                            "re-reads its baked-in token.")
+            else:
+                _fp_note = ""
             report["checks"].append({"code": "plugin_auth_rejected", "severity": "error",
                 "nextStep": (f"The bridge rejected {auth_rejections} Studio plugin poll/result request(s) "
                              f"(last: HTTP {report['pluginAuth']['lastStatus'] or '?'} on {report['pluginAuth']['lastPath'] or '?'}) "
                              "and no peer ever registered \u2014 the token baked into the installed plugin does not "
                              "match this bridge. On the Studio machine, re-run setup.py from the folder whose "
                              "bridge is actually running (it installs ArenaBridge.lua with that folder's "
-                             "bridge.token baked in), restart Studio, and reconnect. Keep the plugin pointed "
+                             "bridge.token baked in), restart Studio, and reconnect." + _fp_note + " Keep the plugin pointed "
                              "at http://127.0.0.1:<port> on that machine; the tunnel URL is for remote agents, "
                              "and the plugin cannot use wss:// addresses.")})
         report["checks"].append({"code": "no_peer", "severity": "warning", "nextStep": "Open Studio, load and connect the plugin, then check its bridge address and authorization locally."})
@@ -5734,11 +5758,15 @@ def _nested_self_test_result() -> dict:
     }
 
 
-def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 600) -> dict:
+def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 600,
+                         cancel_event=None) -> dict:
     """Run isolated full regression suite plus a tightly-scoped optional Studio smoke test.
 
     Single-flight: concurrent callers share one in-flight run (see
     `_SELF_TEST_GUARD` above) instead of each spawning the multi-minute suite.
+    `cancel_event` (F2, 2026-12-27) is honoured by the owning run only: the
+    suite child is killed and later stages skipped when it is set. Callers
+    that merely wait on the single-flight run cannot cancel someone else's.
     """
     ident = threading.get_ident()
     with _SELF_TEST_GUARD:
@@ -5756,8 +5784,11 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
         my_run = _self_test_state["run_id"]
     result = None
     try:
+        _impl_args = {}
+        if cancel_event is not None:
+            _impl_args["cancel_event"] = cancel_event
         result = _run_bridge_self_test_impl(
-            client, include_studio_smoke=include_studio_smoke, timeout=timeout)
+            client, include_studio_smoke=include_studio_smoke, timeout=timeout, **_impl_args)
     finally:
         with _SELF_TEST_GUARD:
             if result is not None:
@@ -5769,31 +5800,62 @@ def run_bridge_self_test(client: BridgeClient, include_studio_smoke: bool = True
     return result
 
 
-def _run_bridge_self_test_impl(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 600) -> dict:
+def _run_bridge_self_test_impl(client: BridgeClient, include_studio_smoke: bool = True, timeout: int = 600,
+                               cancel_event=None) -> dict:
     """Run isolated full regression suite plus a tightly-scoped optional Studio smoke test."""
     import sys
     test_file = Path(__file__).resolve().parent / "test_bridge_mcp.py"
     started = time.monotonic()
-    try:
-        child_env = os.environ.copy()
-        child_env["ARENA_SELF_TEST_CHILD"] = "1"
-        proc = subprocess.run([sys.executable, "-B", str(test_file)], cwd=str(test_file.parent), env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=max(10, min(int(timeout), 900)))
-        suite_ok = proc.returncode == 0
-        summary_line = next((ln.strip() for ln in reversed(proc.stdout.splitlines()) if "Ran " in ln or "FAILED" in ln or ln.strip() == "OK"), "no unittest summary found")
-        suite = {"status": "pass" if suite_ok else "fail", "returnCode": proc.returncode, "summary": summary_line, "outputTail": proc.stdout[-12000:]}
-    except subprocess.TimeoutExpired as exc:
+    timeout_seconds = max(10, min(int(timeout), 900))
+    cancelled = bool(cancel_event is not None and cancel_event.is_set())
+    if cancelled:
         suite_ok = False
-        partial = exc.stdout or ""
-        if isinstance(partial, bytes):
-            partial = partial.decode("utf-8", errors="replace")
-        suite = {"status": "timeout", "timeoutSeconds": max(10, min(int(timeout), 900)),
-                 "error": "local regression suite exceeded its configured timeout",
-                 "outputTail": str(partial)[-12000:]}
-    except Exception as exc:
-        suite_ok = False
-        suite = {"status": "fail", "error": str(exc), "outputTail": ""}
-    smoke = {"status": "skipped", "reason": "disabled" if not include_studio_smoke else "no_peer"}
-    if include_studio_smoke:
+        suite = {"status": "cancelled", "returnCode": None, "summary": "not started (already cancelled)",
+                 "error": "cancelled by request", "outputTail": ""}
+    else:
+        try:
+            child_env = os.environ.copy()
+            child_env["ARENA_SELF_TEST_CHILD"] = "1"
+            # F2 (2026-12-27): Popen + timed communicate slices instead of one
+            # blocking subprocess.run, so a cancel event can kill the child
+            # mid-suite instead of waiting out the full timeout.
+            proc = subprocess.Popen([sys.executable, "-B", str(test_file)], cwd=str(test_file.parent), env=child_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            output = ""
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                try:
+                    output, _ = proc.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        proc.kill()
+                        output, _ = proc.communicate()
+                        break
+                    if time.monotonic() >= deadline:
+                        proc.kill()
+                        output, _ = proc.communicate()
+                        raise subprocess.TimeoutExpired(proc.args, timeout_seconds, output=output) from None
+            suite_ok = proc.returncode == 0 and not cancelled
+            summary_line = next((ln.strip() for ln in reversed(output.splitlines()) if "Ran " in ln or "FAILED" in ln or ln.strip() == "OK"), "no unittest summary found")
+            if cancelled:
+                suite = {"status": "cancelled", "returnCode": proc.returncode, "summary": summary_line,
+                         "error": "cancelled by request", "outputTail": output[-12000:]}
+            else:
+                suite = {"status": "pass" if suite_ok else "fail", "returnCode": proc.returncode, "summary": summary_line, "outputTail": output[-12000:]}
+        except subprocess.TimeoutExpired as exc:
+            suite_ok = False
+            partial = exc.stdout or ""
+            if isinstance(partial, bytes):
+                partial = partial.decode("utf-8", errors="replace")
+            suite = {"status": "timeout", "timeoutSeconds": timeout_seconds,
+                     "error": "local regression suite exceeded its configured timeout",
+                     "outputTail": str(partial)[-12000:]}
+        except Exception as exc:  # noqa: BLE001 - a spawn failure is a failed check, not a crash
+            suite_ok = False
+            suite = {"status": "fail", "error": str(exc), "outputTail": ""}
+    smoke = {"status": "skipped", "reason": "cancelled" if cancelled else ("disabled" if not include_studio_smoke else "no_peer")}
+    if include_studio_smoke and not cancelled:
         try:
             peers = client.peers().get("peers", [])
             edit_peer = next((p for p in peers if p.get("dm") == "edit" and p.get("online") and float(p.get("ageSeconds", 0)) <= PEER_ONLINE_WINDOW), None)
@@ -5835,7 +5897,7 @@ def _run_bridge_self_test_impl(client: BridgeClient, include_studio_smoke: bool 
     unmeasured = {row["tool"] for row in tool_matrix if row["status"] == "not_measured"}
 
     delegate_runs = {}
-    for suite_name, (tools, test_targets) in SELF_TEST_DELEGATE_SUITES.items():
+    for suite_name, (tools, test_targets) in ({} if cancelled else SELF_TEST_DELEGATE_SUITES).items():
         # A focused suite may fill a coverage gap, but must never erase a failure
         # measured by the main regression process.
         pending = [tool for tool in tools if tool in unmeasured]
@@ -5884,7 +5946,7 @@ def _run_bridge_self_test_impl(client: BridgeClient, include_studio_smoke: bool 
         warnings.append(f"Studio smoke {smoke['status']}: {smoke.get('reason', '')}")
     if unmeasured_tools:
         warnings.append(f"{len(unmeasured_tools)} registered tools were not measured by an end-to-end fixture")
-    return {"ok": passed, "coverageComplete": coverage_complete, "warnings": warnings, "durationSec": round(time.monotonic() - started, 2), "suite": suite, "studioSmoke": smoke, "toolMatrix": tool_matrix, "humanTable": chr(10).join(table)}
+    return {"ok": passed, "cancelled": cancelled, "coverageComplete": coverage_complete, "warnings": warnings, "durationSec": round(time.monotonic() - started, 2), "suite": suite, "studioSmoke": smoke, "toolMatrix": tool_matrix, "humanTable": chr(10).join(table)}
 
 
 def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:

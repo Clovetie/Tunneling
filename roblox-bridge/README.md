@@ -1,6 +1,6 @@
-# Arena ↔ Roblox Studio MCP Server & Bridge (v8.5.0)
+# Arena ↔ Roblox Studio MCP Server & Bridge (v8.6.0)
 
-Zero-dependency **Model Context Protocol (MCP)** server (`stdio` + `Streamable HTTP`), multi-DataModel Studio local plugin (`ArenaBridge.lua` v8.5.0), live web dashboard, and CLI (`arena_studio.py` / `ab.ps1`) for connecting AI coding agents to Roblox Studio.
+Zero-dependency **Model Context Protocol (MCP)** server (`stdio` + `Streamable HTTP`), multi-DataModel Studio local plugin (`ArenaBridge.lua` v8.6.0), live web dashboard, and CLI (`arena_studio.py` / `ab.ps1`) for connecting AI coding agents to Roblox Studio.
 
 Works simultaneously across **every connection mode**:
 
@@ -72,9 +72,9 @@ cd roblox-bridge
 python setup.py --write-mcp
 ```
 
-- Installs `ArenaBridge.lua` v8.5.0 into `%LOCALAPPDATA%\Roblox\Plugins` (Windows) or `~/Documents/Roblox/Plugins` (macOS) with your token pre-baked.
+- Installs `ArenaBridge.lua` v8.6.0 into `%LOCALAPPDATA%\Roblox\Plugins` (Windows) or `~/Documents/Roblox/Plugins` (macOS) with your token pre-baked.
 - Writes `.mcp.json` ready for Claude Code / Cursor / VS Code.
-- Starts `server.py` v8.5.0 on `http://127.0.0.1:8077` (Web Dashboard + REST API + `POST /mcp` Streamable HTTP).
+- Starts `server.py` v8.6.0 on `http://127.0.0.1:8077` (Web Dashboard + REST API + `POST /mcp` Streamable HTTP).
 - Add `--tunnel` if exposing to a remote cloud agent via Cloudflare Quick Tunnel, or `--install-only` if letting `mcp_server.py` self-host the embedded bridge on demand.
 
 ### Safe script edits
@@ -264,11 +264,11 @@ python3 roblox-bridge/test_bridge_mcp.py
 
 | File | Role |
 |---|---|
-| `setup.py` | Installs `ArenaBridge.lua` v8.5.0, recovers/manages `bridge.token`, writes `.mcp.json`, launches server/tunnel |
+| `setup.py` | Installs `ArenaBridge.lua` v8.6.0, recovers/manages `bridge.token`, writes `.mcp.json`, launches server/tunnel |
 | `mcp_server.py` | Standalone `stdio` MCP server (auto-attaches to `server.py` or starts an embedded bridge thread) |
 | `mcp_core.py` | Zero-dependency MCP protocol engine, tool schemas/handlers, resources, prompts, `luau_check`, `drift_and_sync` |
 | `server.py` | Multi-peer long-poll HTTP bridge + `/mcp` Streamable HTTP endpoint + snapshot store + live web dashboard |
-| `ArenaBridge.lua` | Roblox Studio local plugin v8.5.0 (`edit` + `server` + silent `client` RPC bridge, VirtualInput + Device Simulator + StudioTestService handlers) |
+| `ArenaBridge.lua` | Roblox Studio local plugin v8.6.0 (`edit` + `server` + silent `client` RPC bridge, VirtualInput + Device Simulator + StudioTestService handlers) |
 | `arena_studio.py` | UTF-8-safe CLI covering all bridge & MCP operations |
 | `ab.ps1` | Windows PowerShell wrapper with automatic token lookup and UTF-8 console setup |
 | `mock_studio.py` | Stateful in-memory Studio v8.5.0 simulator (including simulated Play Server/Client peers & undo/redo) |

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-arena_studio.py — Full-featured CLI for the Arena <-> Roblox Studio MCP Bridge (v8.5.0).
+arena_studio.py — Full-featured CLI for the Arena <-> Roblox Studio MCP Bridge (v8.6.0).
 
 Supports every MCP tool and bridge operation from your terminal or HANDS MODE (`ab.ps1`),
 with strict UTF-8 handling on Windows, macOS, and Linux.
@@ -49,7 +49,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from auth_core import PLACEHOLDER_TOKEN
+from auth_core import PLACEHOLDER_TOKEN, token_fingerprint
 from mcp_core import BridgeClient, TOOL_SPECS, execute_tool, run_luau_check
 
 # Ensure Windows consoles never corrupt UTF-8 output with cp1252
@@ -262,6 +262,8 @@ def main() -> int:
                         default=argparse.SUPPRESS, help="DataModel selected for the explicit ping")
     doctor.add_argument("--peer", dest="peer", default=argparse.SUPPRESS,
                         help="Target a specific peer ID for the explicit ping")
+    doctor.add_argument("--fix", action="store_true",
+                        help="scan sibling checkouts on this machine and, when this folder's bridge.token is the one the running bridge expects, unify the mismatching siblings to it (fingerprints only, never tokens)")
     p = sub.add_parser("bus-backup", help="versioned bus-state backup, verification, or validated dry-run restore (local files only)")
     p.add_argument("action", choices=["export", "import", "verify", "rollback"])
     p.add_argument("file", nargs="?", help="backup filename (basename only) under bridge_state/backups/; omit for rollback")
@@ -732,7 +734,44 @@ def main() -> int:
                 print(f"- {check.get('severity', 'info')}: {check.get('code', 'check')} — {check.get('nextStep', '')}")
             for limitation in result.get("limitations", []):
                 print(f"Limit: {limitation}")
-            print("No files or place content were changed.")
+            if not args.fix:
+                print("No files or place content were changed.")
+        if args.fix:
+            # I3 (2026-12-27): multi-checkout token drift repair. The running
+            # bridge's expected fingerprint comes from its authenticated
+            # health (never the token itself). Sibling bridge.token files are
+            # unified ONLY when this folder's own token is the expected one,
+            # so doctor can never silently re-key another folder's bridge.
+            import importlib.util
+            here_dir = Path(__file__).resolve().parent
+            expected_fp = (result.get("pluginAuth") or {}).get("expectedFingerprint")
+            print("\ndoctor --fix: scanning sibling checkouts (fingerprints only)...")
+            spec = importlib.util.spec_from_file_location("arena_bridge_setup", here_dir / "setup.py")
+            setup_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(setup_mod)
+            local_token_path = here_dir / "bridge.token"
+            local_token = local_token_path.read_text(encoding="utf-8").strip() if local_token_path.is_file() else ""
+            if expected_fp and local_token and token_fingerprint(local_token) == expected_fp:
+                rows = setup_mod.fix_sibling_checkouts(local_token)
+                if not rows:
+                    print("  no sibling checkouts found (parent folder, ~/Downloads, ~).")
+                for row in rows:
+                    shown = row["fingerprint"] or "(no bridge.token yet)"
+                    print(f"  {row['path']}\n    fingerprint {shown} -> {row['action']}")
+                print("Sibling bridge.token files unified. Re-run `python3 setup.py --install-only` in this folder, restart the bridge and Studio.")
+            else:
+                rows = setup_mod.scan_sibling_checkouts(expected_fingerprint=expected_fp)
+                matching = [r["path"] for r in rows if r["matches"] is True]
+                for row in rows:
+                    shown = row["fingerprint"] or "(no bridge.token yet)"
+                    state_word = "matches this bridge" if row["matches"] else "does not match this bridge"
+                    print(f"  {row['path']}\n    fingerprint {shown} -> {state_word}")
+                if matching:
+                    print(f"This folder's bridge.token is not the running bridge's token. Run `python3 setup.py --fix` in {matching[0]} (the folder whose token this bridge expects), then restart that bridge and Studio.")
+                elif expected_fp:
+                    print("No scanned checkout holds this bridge's token. Run `python3 setup.py --fix` in the folder whose bridge is actually running, then restart Studio.")
+                else:
+                    print("The bridge reported no expected token fingerprint (open-auth or older bridge); run `python3 setup.py --fix` in the folder whose bridge is running to unify sibling checkouts.")
         probe_failed = args.probe_studio and result.get("studioProbe", {}).get("status") != "responded"
         plugin_failed = (args.inspect_installed_plugin
                          and result.get("installedPlugin", {}).get("status") in {

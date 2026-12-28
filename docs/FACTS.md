@@ -12,9 +12,9 @@ plugin against a 6.1.0 one, and 20 prefabs against 36.
 
 | Fact | Value | Source |
 |---|---|---|
-| `bridgeVersion` | 8.5.0 | `_version.py` VERSION (imported by every Python module stamp) |
-| `pluginVersion` | 8.5.0 | `ArenaBridge.lua` PLUGIN_VERSION |
-| `versionStamps` | ArenaBridge.lua 8.5.0, _version.py 8.5.0, mock_studio.py 8.5.0 | every version literal in the release |
+| `bridgeVersion` | 8.6.0 | `_version.py` VERSION (imported by every Python module stamp) |
+| `pluginVersion` | 8.6.0 | `ArenaBridge.lua` PLUGIN_VERSION |
+| `versionStamps` | ArenaBridge.lua 8.6.0, _version.py 8.6.0, mock_studio.py 8.6.0 | every version literal in the release |
 | `tools` | 135 | `len(mcp_core.TOOL_SPECS)` |
 | `resources` | 16 | `len(mcp_core.RESOURCES)` |
 | `resourceTemplates` | 3 | `len(mcp_core.RESOURCE_TEMPLATES)` |
@@ -32,7 +32,7 @@ plugin against a 6.1.0 one, and 20 prefabs against 36.
 | `assets` | 4,320 | `roblox-kit/assets/registry.json` entries |
 | `assetFilesOnDisk` | 4,677 | files under `roblox-kit/assets/` (includes docs and contact sheets) |
 | `jobs` | 3 | `jobs/*.py` |
-| `tests` | 389 | `def test_` methods in `test_bridge_mcp.py` |
+| `tests` | 395 | `def test_` methods in `test_bridge_mcp.py` |
 
 ## Which prose is a *current* claim
 

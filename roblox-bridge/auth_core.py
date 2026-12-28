@@ -56,7 +56,7 @@ ROLE_DESCRIPTIONS = {
 #:     — traversal-safe binary serving that never calls `_require`.
 READ_ONLY_PATHS = {
     "/api/state", "/api/peers", "/api/jobs", "/api/agent-guide",
-    "/api/metrics", "/api/audit", "/api/events", "/api/ops", "/api/self-test",
+    "/api/metrics", "/api/audit", "/api/events", "/api/ops", "/api/self-test", "/api/tasks",
     "/api/plugin-status", "/api/sse-ticket", "/api/subscriptions", "/api/bus",
     "/api/snapshots", "/api/confirmations", "/api/tunnel",
 }
@@ -131,6 +131,24 @@ def path_scope(path: str):
 
 def _now() -> float:
     return time.time()
+
+
+def token_fingerprint(token: str) -> str:
+    """8-hex diagnostic fingerprint of a bridge token (F1, 2026-12-27).
+
+    One-way enough for naming a mismatch ("plugin presents <x>, bridge
+    expects <y>"), worthless as a credential: the plugin sends it on
+    every poll so the bridge can tell "installed by another folder's
+    setup.py" from "Studio never opened" without the rejected plugin
+    ever transmitting a token the bridge did not accept. The rolling
+    *31 mix is deliberate: it stays exact in Luau doubles (h*31 < 2^37),
+    so ArenaBridge.lua computes the identical value with no crypto API.
+    Never feed this into an auth decision.
+    """
+    h = 5381
+    for b in (token or "").encode("utf-8"):
+        h = (h * 31 + b) % 4294967296
+    return "%08x" % h
 
 
 def _hash(raw: str) -> str:

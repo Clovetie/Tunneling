@@ -586,14 +586,54 @@ async function apiFetch(path, opts){
 }
 
 async function runSelfTest(){
-  toast('Running isolated bridge suite and Studio scratch test…');
-  const response = await fetch('/api/self-test', {headers: authHeaders()});
-  const result = await response.json();
-  if(!response.ok) throw new Error(result.error || ('HTTP ' + response.status));
   const title = document.getElementById('quick-out-title');
   const wrap = document.getElementById('quick-out-wrap');
   const pre = document.getElementById('quick-out');
-  title.textContent = 'v__BRIDGE_VERSION__ Self-Test: ' + (result.ok ? 'PASS' : 'FAIL');
+  const cancelBtn = document.getElementById('quick-out-cancel');
+  wrap.style.display = 'block';
+  title.textContent = 'v__BRIDGE_VERSION__ Self-Test: starting…';
+  pre.textContent = '';
+  if(cancelBtn) cancelBtn.style.display = 'none';
+  const startedAt = Date.now();
+  // F2 (2026-12-27): async task instead of one held request. POST starts the
+  // single-flight run (202 + taskId); poll GET /api/tasks/<id> until terminal.
+  // The legacy held GET /api/self-test still works for scripts.
+  const startResponse = await apiFetch('/api/self-test/start', {method: 'POST'});
+  const started = await startResponse.json();
+  if(!startResponse.ok) throw new Error(started.error || ('HTTP ' + startResponse.status));
+  const taskId = started.taskId;
+  if(cancelBtn){
+    cancelBtn.style.display = '';
+    cancelBtn.onclick = function(){
+      cancelBtn.style.display = 'none';
+      apiFetch('/api/tasks/' + taskId + '/cancel', {method: 'POST'}).catch(function(){});
+      toast('Self-test cancellation requested…');
+    };
+  }
+  toast('Running isolated bridge suite and Studio scratch test…');
+  let view = null;
+  for(;;){
+    const response = await apiFetch('/api/tasks/' + taskId);
+    view = await response.json();
+    if(!response.ok) throw new Error(view.error || ('HTTP ' + response.status));
+    const elapsed = Math.round((Date.now() - startedAt) / 1000);
+    if(view.status === 'working'){
+      title.textContent = 'v__BRIDGE_VERSION__ Self-Test: running… (' + elapsed + 's)';
+      pre.textContent = (view.statusMessage || 'Running…') + ' (' + elapsed + 's elapsed)';
+      await new Promise(function(resolve){ setTimeout(resolve, 1500); });
+      continue;
+    }
+    break;
+  }
+  if(cancelBtn) cancelBtn.style.display = 'none';
+  const result = view && view.result;
+  if(!result){
+    title.textContent = 'v__BRIDGE_VERSION__ Self-Test: ' + (view.status === 'cancelled' ? 'CANCELLED' : 'FAILED to run');
+    pre.textContent = (view && view.error) || ('no result (status ' + (view && view.status) + ')');
+    toast('Self-test did not complete.');
+    return;
+  }
+  title.textContent = 'v__BRIDGE_VERSION__ Self-Test: ' + (result.cancelled ? 'CANCELLED' : (result.ok ? 'PASS' : 'FAIL'));
   pre.textContent = result.humanTable + '\n\n' + JSON.stringify({suite:result.suite,studioSmoke:result.studioSmoke,toolCount:(result.toolMatrix||[]).length}, null, 2);
   wrap.style.display = 'block';
   toast(result.ok ? 'Self-test passed.' : 'Self-test reported failures or skipped Studio checks.');
@@ -3056,8 +3096,12 @@ async function tick(){
     } else {
       st.textContent = 'Waiting for Studio';
       const authRejections = (s.pluginAuth && s.pluginAuth.rejections) || 0;
+      const fpMismatch = s.pluginAuth && s.pluginAuth.fingerprintMatches === false;
+      const fpNote = fpMismatch
+        ? ' Plugin fingerprint ' + s.pluginAuth.lastPresentedFingerprint + ' does not match this bridge (' + s.pluginAuth.expectedFingerprint + '): the plugin was installed by another folder\'s setup.py. Run setup.py --fix in this folder.'
+        : '';
       st.title = authRejections > 0
-        ? 'The bridge is rejecting plugin polls (HTTP ' + (s.pluginAuth.lastStatus || '?') + ', ' + authRejections + ' rejected) — the plugin token does not match this bridge. Re-run setup.py from this folder to reinstall the plugin, then restart Studio.'
+        ? 'The bridge is rejecting plugin polls (HTTP ' + (s.pluginAuth.lastStatus || '?') + ', ' + authRejections + ' rejected) — the plugin token does not match this bridge.' + fpNote + ' Re-run setup.py from this folder to reinstall the plugin, then restart Studio.'
         : 'No Studio peer has polled yet — install ArenaBridge.lua via setup.py, open Studio with a place, and connect the plugin (matching token and port).';
     }
     st.className = 'pill ' + (s.studio_connected ? 'on' : 'off');

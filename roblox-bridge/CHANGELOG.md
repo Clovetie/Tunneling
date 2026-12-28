@@ -4,6 +4,21 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## 8.6.0 (2026-12-27)
+
+### Added
+- **Token fingerprints on plugin polls (F1)** — every poll/result now carries `tf=`, an 8-hex diagnostic fingerprint of the baked-in token (`auth_core.token_fingerprint`, mirrored exactly in Luau where the rolling mix stays exact in doubles). The bridge counts rejected plugin polls and compares fingerprints (`pluginAuth` in `/api/health`, `/api/state`, `list_studios`): `diagnose_connection` and the dashboard pill name the mismatch (plugin presents one fingerprint, the bridge expects another — the plugin was installed by a different folder's `setup.py`), and a *matching* fingerprint is reported as a rotation race instead. Diagnostic only, never an auth input.
+- **`setup.py --fix` / `doctor --fix` (I3)** — scans sibling checkouts (the folder's parent, `~/Downloads`, `~`), reports each `bridge.token` by fingerprint only (tokens are never printed), and copies this folder's token over the mismatching or token-less siblings so any folder's bridge accepts the one installed plugin. `doctor --fix` unifies only when this folder's token is the one the running bridge expects; otherwise it names the folder to run `setup.py --fix` in.
+- **Async dashboard self-test (F2)** — `POST /api/self-test/start` returns `202` + taskId instead of holding one request for minutes; poll `GET /api/tasks/<id>`, cancel with `POST /api/tasks/<id>/cancel`. Cancel is cooperative: the suite stage polls a cancel event while waiting on its child process (killing it on cancel) and honours it between stages; the dashboard button drives the task flow with live elapsed time and a Cancel button. The legacy held `GET /api/self-test` still works; `run_bridge_self_test` gains an optional owner-only `cancel_event`.
+- **Session recorder + offline replay (A2)** — opt-in `POST /api/recording` (or `ARENA_RECORD_SESSION=1|path`) records poll/queued/handed/result events with payloads, results and tokens stripped out, to `recordings/*.jsonl` (gitignored). `roblox-bridge/replay_session.py` replays a recording against a throwaway bridge with fake edit/server/client peers and asserts the handed-kind and ok sequences match, turning operator-only protocol checks into reproducible CI fixtures.
+
+### Changed
+- **Kit Jan-2027 deadline sweep (I4)** — `tools/check_kit_deadlines.py` (wired into `make ci`) fails on `GetProductInfoAsync` `.ProductId` reads (the field stops being populated 2027-01-21; use `.Id`), any `PlayerOwnsBundleAsync` reliance (server enforcement 2027-01-15), and unreviewed `.GameId` uses (non-sequential IDs from 2027-01-14), with `-- deadline-ok: <why>` marking reviewed lines. `ReceiptService` documents why its `receiptInfo.ProductId` reads are the unaffected `PurchaseReceiptInfo` field; the plugin's three identity-only `game.GameId` reports are marked reviewed.
+
+### Compatibility notes
+- Release stamps move to `8.6.0` (bridge, plugin, mock, launcher, workflow, facility). No new MCP tools (still 135) and no schema breaks: additive `pluginAuth` fingerprint fields, three REST routes (`/api/self-test/start`, `/api/tasks/...`, `/api/recording`), and the recorder endpoints.
+- Operator pickup: re-run `setup.py` from the folder whose bridge is running (or `setup.py --fix` once to unify every sibling checkout), restart the bridge and Studio. The plugin's widget now reads CONNECTING/ONLINE/POLL FAILING from real poll outcomes, and rejected polls are named with both fingerprints in `/api/health`, `diagnose_connection`, and the dashboard.
+
 ## 8.5.0 (2026-12-24)
 
 ### Added

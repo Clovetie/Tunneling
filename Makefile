@@ -93,6 +93,9 @@ lint:	## ruff, plus the blind-except ratchet
 verify:	## kit asset licence manifest
 	$(PYTHON) -B tools/verify_licences.py
 
+deadlines:	## Jan 2027 platform-deadline sweep (GetProductInfoAsync ProductId, PlayerOwnsBundleAsync, GameId)
+	$(PYTHON) -B tools/check_kit_deadlines.py
+
 docs-check:	## docs/FACTS.md and every doc claim agree with the tree
 	$(PYTHON) -B tools/emit_facts.py --check
 
@@ -125,4 +128,4 @@ release-zip:	## build and SHA-256-verify the curated source distribution archive
 v7-plan:	## offline V7 release-gate preview (B1–B6 requirements + local B7 Luau 0.748 check)
 	$(PYTHON) -B jobs/live_acceptance.py --v7-plan
 
-ci: luau lint verify kit docs-check harness browser-guard-test chat-harness secrets deslop test	## every gate, in CI order
+ci: luau lint verify kit deadlines docs-check harness browser-guard-test chat-harness secrets deslop test	## every gate, in CI order

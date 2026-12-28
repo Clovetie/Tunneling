@@ -73,7 +73,7 @@ from mcp_core import (
     run_bridge_self_test,
     take_subscription_stream,
 )
-from auth_core import PLACEHOLDER_TOKEN, ROLE_RANK, TokenStore, path_scope
+from auth_core import PLACEHOLDER_TOKEN, ROLE_RANK, TokenStore, path_scope, token_fingerprint
 from bus_core import AgentBus
 import workflow_core
 from telemetry import Telemetry
@@ -401,6 +401,28 @@ class BridgeState:
         self.plugin_auth_last_at = None
         self.plugin_auth_last_status = None
         self.plugin_auth_last_path = None
+        # F1 (2026-12-27): fingerprint the rejected plugin presented (tf=
+        # query param, sent on every poll). Compared against this bridge's
+        # own token fingerprint in plugin_auth_summary so diagnostics can
+        # name a wrong-folder install instead of a bare rejection count.
+        self.plugin_auth_last_fingerprint = None
+        # F2 (2026-12-27): async self-test tasks behind POST
+        # /api/self-test/start + GET /api/tasks/<id> (see start_self_test_task).
+        self.async_tasks = {}
+        self._async_task_lock = threading.Lock()
+        # A2 (2026-12-27): opt-in session recorder. Events carry job ids,
+        # kinds, dms and outcomes only -- never payloads, results or tokens --
+        # so a recording can be replayed in CI (replay_session.py) or shared
+        # for debugging without leaking place content or credentials.
+        self._recorder = {"enabled": False, "startedAt": None, "startedMono": None,
+                          "events": 0, "seq": 0, "file": None, "handle": None,
+                          "lock": threading.Lock()}
+        _record_env = os.environ.get("ARENA_RECORD_SESSION", "").strip()
+        if _record_env:
+            _record_path = None if _record_env == "1" else Path(_record_env)
+            if _record_path is not None and not _record_path.is_absolute():
+                _record_path = HERE / _record_path
+            self.start_recording(_record_path)
         # job_id -> job dict
         self.jobs = {}
         # job_id -> threading.Event signaled immediately on job completion/cancellation
@@ -1076,7 +1098,7 @@ class BridgeState:
 
     # -- peer tracking -------------------------------------------------------
 
-    def note_plugin_auth_rejection(self, status: int, path: str):
+    def note_plugin_auth_rejection(self, status: int, path: str, fingerprint: str = None):
         """Count a Studio-plugin poll/result rejected by `_require`.
 
         The plugin authenticates with the token baked in by setup.py;
@@ -1086,11 +1108,16 @@ class BridgeState:
         surface reads as a plain 'no peer'. Recording the rejections
         lets health/state/diagnose name the actual cause.
         """
+        presented = str(fingerprint or "").strip().lower()
+        if not (len(presented) == 8 and all(c in "0123456789abcdef" for c in presented)):
+            presented = None
         with self.lock:
             self.plugin_auth_rejections += 1
             self.plugin_auth_last_at = _now()
             self.plugin_auth_last_status = int(status)
             self.plugin_auth_last_path = str(path)
+            if presented:
+                self.plugin_auth_last_fingerprint = presented
 
     def plugin_auth_summary(self) -> dict:
         """Rejected plugin poll/result attempts since bridge start.
@@ -1100,12 +1127,168 @@ class BridgeState:
         `lastAt` carries the recency. Plain int/reference reads — safe
         with or without the caller's lock.
         """
+        expected = token_fingerprint(self.token) if self.token else None
+        presented = self.plugin_auth_last_fingerprint
         return {
             "rejections": self.plugin_auth_rejections,
             "lastAt": self.plugin_auth_last_at,
             "lastStatus": self.plugin_auth_last_status,
             "lastPath": self.plugin_auth_last_path,
+            # F1: presented-vs-expected fingerprints. Diagnostic only; the
+            # presented value arrives on requests that already failed auth
+            # and is never consulted by any auth decision.
+            "lastPresentedFingerprint": presented,
+            "expectedFingerprint": expected,
+            "fingerprintMatches": (presented == expected) if (presented and expected) else None,
         }
+
+    # -- F2 async self-test tasks (2026-12-27) --------------------------------
+    # The dashboard used to hold GET /api/self-test open for minutes. These
+    # tasks run the same single-flight self-test on a daemon thread behind
+    # POST /api/self-test/start + GET /api/tasks/<id> polling instead. Cancel
+    # is cooperative: it sets the owning run's cancel event, which the suite
+    # stage polls while waiting on the child process (and honours between
+    # stages). A task whose thread is merely *waiting* on someone else's
+    # single-flight run reports cancelled immediately; its thread exits when
+    # that run finishes without resurrecting the task.
+
+    def _prune_async_tasks_locked(self, now: float, keep: str = None):
+        for stale_id in [t for t, tk in self.async_tasks.items()
+                         if tk["status"] != "working" and t != keep and now - tk["updatedAt"] > 3600]:
+            del self.async_tasks[stale_id]
+
+    @staticmethod
+    def _async_task_view_locked(task: dict) -> dict:
+        return {k: task[k] for k in ("taskId", "kind", "status", "statusMessage",
+                                     "createdAt", "updatedAt", "result", "error")}
+
+    def async_task_view(self, task_id: str):
+        with self._async_task_lock:
+            task = self.async_tasks.get(task_id)
+            if not task:
+                return None
+            self._prune_async_tasks_locked(_now(), keep=task_id)
+            return self._async_task_view_locked(task)
+
+    def async_tasks_list(self) -> list:
+        with self._async_task_lock:
+            self._prune_async_tasks_locked(_now())
+            ordered = sorted(self.async_tasks.values(), key=lambda t: t["createdAt"])
+            return [self._async_task_view_locked(task) for task in ordered]
+
+    def start_self_test_task(self, include_studio_smoke: bool = True, timeout: int = 600) -> dict:
+        task_id = "selftest-" + uuid.uuid4().hex[:16]
+        now = _now()
+        task = {
+            "taskId": task_id, "kind": "self_test", "status": "working",
+            "statusMessage": "Running bridge self-test...",
+            "createdAt": now, "updatedAt": now,
+            "cancelEvent": threading.Event(), "result": None, "error": None,
+        }
+        with self._async_task_lock:
+            self._prune_async_tasks_locked(now)
+            self.async_tasks[task_id] = task
+
+        def worker():
+            result = None
+            error = None
+            try:
+                result = run_bridge_self_test(
+                    self.mcp_client, include_studio_smoke=include_studio_smoke,
+                    timeout=timeout, cancel_event=task["cancelEvent"])
+            except Exception as exc:  # noqa: BLE001 - the task must reach a terminal state
+                error = str(exc)
+            with self._async_task_lock:
+                current = self.async_tasks.get(task_id) or task
+                if current["status"] != "cancelled":
+                    if result is not None and result.get("cancelled"):
+                        current["status"] = "cancelled"
+                        current["result"] = result
+                        current["statusMessage"] = "Self-test cancelled."
+                    elif result is not None:
+                        current["status"] = "completed"
+                        current["result"] = result
+                        current["statusMessage"] = "Self-test finished."
+                    else:
+                        current["status"] = "failed"
+                        current["error"] = error or "self-test crashed"
+                        current["statusMessage"] = "Self-test failed to run."
+                    current["updatedAt"] = _now()
+
+        threading.Thread(target=worker, daemon=True, name="arena-self-test-task").start()
+        return self.async_task_view(task_id)
+
+    def cancel_async_task(self, task_id: str):
+        with self._async_task_lock:
+            task = self.async_tasks.get(task_id)
+            if not task:
+                return None
+            if task["status"] == "working":
+                task["cancelEvent"].set()
+                task["status"] = "cancelled"
+                task["statusMessage"] = "Cancellation requested; stopping the suite child process."
+                task["updatedAt"] = _now()
+        return self.async_task_view(task_id)
+
+    # -- A2 session recorder (2026-12-27) -------------------------------------
+    # Opt-in (POST /api/recording or ARENA_RECORD_SESSION=1|path). Writes one
+    # JSON object per line: poll / job_queued / job_handed / job_result with
+    # relative timestamps. Payloads, result bodies and tokens never enter an
+    # event; replay only needs kinds, dms and ok flags to re-drive the same
+    # bridge-side protocol sequence against a fake peer.
+
+    def _record_event(self, event_type: str, **fields):
+        rec = self._recorder
+        if not rec["enabled"]:
+            return
+        with rec["lock"]:
+            if not rec["enabled"]:
+                return
+            rec["seq"] += 1
+            event = {"seq": rec["seq"],
+                     "t": round(time.monotonic() - rec["startedMono"], 3),
+                     "type": event_type}
+            event.update(fields)
+            if rec["handle"] is not None:
+                rec["handle"].write(json.dumps(event, default=str) + "\n")
+                rec["handle"].flush()
+            rec["events"] += 1
+
+    def recording_status(self) -> dict:
+        rec = self._recorder
+        with rec["lock"]:
+            return {"enabled": rec["enabled"], "file": rec["file"],
+                    "events": rec["events"], "startedAt": rec["startedAt"]}
+
+    def start_recording(self, file_path=None) -> dict:
+        rec = self._recorder
+        with rec["lock"]:
+            if rec["enabled"]:
+                return {"enabled": True, "file": rec["file"],
+                        "events": rec["events"], "startedAt": rec["startedAt"],
+                        "alreadyRecording": True}
+            target = Path(file_path) if file_path else (
+                HERE / "recordings" / ("session-%s.jsonl" % time.strftime("%Y%m%d-%H%M%S")))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            handle = target.open("a", encoding="utf-8")
+            rec.update(enabled=True, startedAt=_now(), startedMono=time.monotonic(),
+                       events=0, seq=0, file=str(target), handle=handle)
+        self._record_event("session_start", bridgeVersion=VERSION)
+        return self.recording_status()
+
+    def stop_recording(self) -> dict:
+        rec = self._recorder
+        with rec["lock"]:
+            if not rec["enabled"]:
+                return {"enabled": False, "file": rec["file"], "events": rec["events"],
+                        "startedAt": rec["startedAt"], "stopped": False}
+            handle = rec["handle"]
+            rec["enabled"] = False
+            rec["handle"] = None
+        if handle is not None:
+            handle.close()
+        return {"enabled": False, "file": rec["file"], "events": rec["events"],
+                "startedAt": rec["startedAt"], "stopped": True}
 
     def record_poll(self, qs: dict) -> dict:
         now = _now()
@@ -1358,6 +1541,8 @@ class BridgeState:
                         "id": job["id"], "type": job["type"], "peer": peer_info["peerId"],
                         "priority": job.get("priority", 5),
                     })
+                    self._record_event("job_handed", jobId=job["id"], kind=job["type"],
+                                       peer=peer_info["peerId"], dm=peer_info["dm"])
                     return {
                         "id": job["id"],
                         "type": job["type"],
@@ -1629,6 +1814,8 @@ class BridgeState:
                 "id": jid, "type": kind, "dm": effective_dm, "priority": priority,
                 "note": note, "idempotencyKey": idempotency_key,
             })
+            self._record_event("job_queued", jobId=jid, kind=kind, dm=effective_dm,
+                               targetPeer=peer_id, priority=priority)
             if kind in self.MUTATING_JOB_TYPES:
                 self.telemetry.audit.append(
                     "job.enqueue", actor=note or "agent", target=jid,
@@ -1680,6 +1867,9 @@ class BridgeState:
                     "id": jid, "type": job["type"], "retry": job["retries"],
                     "error": str(body.get("error"))[:200],
                 }, level="warn")
+                self._record_event("job_result", jobId=jid, kind=job["type"], ok=False,
+                                   error=str(body.get("error") or "")[:200],
+                                   durationMs=None, terminal=False)
                 self.poll_cv.notify_all()
                 return True
 
@@ -1695,6 +1885,9 @@ class BridgeState:
             job["finished"] = now
             start_t = job.get("claimed") or job["created"]
             job["duration_ms"] = round((now - start_t) * 1000, 1)
+            self._record_event("job_result", jobId=jid, kind=job["type"], ok=ok,
+                               error=str(job.get("error") or "")[:200] or None,
+                               durationMs=job["duration_ms"], terminal=True)
             # The plugin just answered for this peer, which is proof of
             # liveness. During a long job the peer cannot poll, so its
             # lastPoll ages past PEER_ONLINE_WINDOW; the moment the job
@@ -3320,7 +3513,8 @@ def make_http_handler(state: BridgeState):
                     # Count before sending: _send flushes the response, and a
                     # client reading health/state right after would otherwise
                     # race this increment and see a stale zero.
-                    state.note_plugin_auth_rejection(code, req_path)
+                    state.note_plugin_auth_rejection(
+                        code, req_path, (qs.get("tf") or [""])[0])
                 self._send(code, payload, extra_headers=headers or None)
                 state.telemetry.metrics.inc(
                     "bridge_auth_rejections_total", 1,
@@ -3785,6 +3979,19 @@ def make_http_handler(state: BridgeState):
                 smoke_allowed = not state.read_only and ctx.get("role") in ("write", "admin")
                 return self._send(200, run_bridge_self_test(state.mcp_client, include_studio_smoke=smoke_allowed, timeout=600))
 
+            if path == "/api/tasks":
+                if not self._require(qs, "read"):
+                    return
+                return self._send(200, {"tasks": state.async_tasks_list()})
+
+            if path.startswith("/api/tasks/"):
+                if not self._require(qs, "read"):
+                    return
+                view = state.async_task_view(path[len("/api/tasks/"):])
+                if view is None:
+                    return self._send(404, {"error": "no such task"})
+                return self._send(200, view)
+
             if path == "/api/agent-guide":
                 if not self._require(qs, "read", allow_loopback=True):
                     return
@@ -3797,6 +4004,11 @@ def make_http_handler(state: BridgeState):
                 if not self._require(qs, "read"):
                     return
                 return self._send(200, state.direct_dispatch("peers", {}))
+
+            if path == "/api/recording":
+                if not self._require(qs, "read", allow_loopback=True):
+                    return
+                return self._send(200, state.recording_status())
 
             if path == "/api/studios":
                 if not self._require(qs, "read"):
@@ -3995,6 +4207,7 @@ def make_http_handler(state: BridgeState):
                 if not self._require(qs, "write"):
                     return
                 peer_info = state.record_poll(qs)
+                state._record_event("poll", peer=peer_info.get("peerId"), dm=peer_info.get("dm"))
                 if peer_info.get("goodbye"):
                     return self._send(200, {"ok": True, "goodbye": True, "job": None, "paused": state.queue_paused})
                 try:
@@ -4122,6 +4335,49 @@ def make_http_handler(state: BridgeState):
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
                 return self._send(200, report)
+
+            if path == "/api/self-test/start":
+                ctx = self._require(qs, "write")
+                if not ctx:
+                    return
+                # Same smoke gating as the legacy held GET: a read token or
+                # Inspector mode never initiates the live write/delete cycle.
+                smoke_allowed = not state.read_only and ctx.get("role") in ("write", "admin")
+                try:
+                    timeout = int((qs.get("timeout") or ["600"])[0])
+                except (TypeError, ValueError):
+                    timeout = 600
+                smoke_param = str((qs.get("smoke") or ["1"])[0]).lower()
+                view = state.start_self_test_task(
+                    include_studio_smoke=smoke_allowed and smoke_param not in ("0", "false", "no"),
+                    timeout=max(10, min(timeout, 900)))
+                return self._send(202, view)
+
+            if path.startswith("/api/tasks/") and path.endswith("/cancel"):
+                if not self._require(qs, "write"):
+                    return
+                view = state.cancel_async_task(path[len("/api/tasks/"):-len("/cancel")])
+                if view is None:
+                    return self._send(404, {"error": "no such task"})
+                return self._send(200, view)
+
+            if path == "/api/recording":
+                if not self._require(qs, "write"):
+                    return
+                try:
+                    body = self._body()
+                except BodyLimitError as exc:
+                    return self._send(exc.status_code, {"error": exc.message})
+                action = str(body.get("action") or "").lower()
+                if action == "start":
+                    # Basename only: recordings always land under recordings/,
+                    # so the endpoint cannot be aimed at arbitrary paths.
+                    name = Path(str(body.get("file") or "")).name
+                    target = (HERE / "recordings" / name) if name else None
+                    return self._send(200, state.start_recording(target))
+                if action == "stop":
+                    return self._send(200, state.stop_recording())
+                return self._send(400, {"error": "action must be start or stop"})
 
             if path == "/api/subscriptions/close":
                 if not self._require(qs, "admin"):

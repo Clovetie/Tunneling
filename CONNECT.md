@@ -1,6 +1,11 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
-> **v8.5 note (2026-12-24):** the bridge is now `8.5.0`, and so is the `ArenaBridge.lua`
+> **v8.6 note (2026-12-27):** the bridge is now `8.6.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. v8.6 adds token-fingerprint poll diagnostics (`setup.py --fix` unifies
+> sibling checkouts' `bridge.token` files), async dashboard self-test tasks
+> (`POST /api/self-test/start`), an opt-in session recorder with offline replay
+> (`replay_session.py`), and a Jan-2027 kit deadline sweep
+> (`tools/check_kit_deadlines.py`). The v8.5 De-Slopper coverage is unchanged:
 > Studio plugin. The De-Slopper now covers generated UI structure and Luau code, not
 > just prose: `de_slop_audit` audits UI trees (`uiSpecs`, or the live StarterGui tree)
 > for gradient washes, emoji/placeholder copy, contrast, tap targets, and HUD sprawl,
