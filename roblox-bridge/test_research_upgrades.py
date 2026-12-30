@@ -526,6 +526,126 @@ class TestTunnelMetricsIntegration(unittest.TestCase):
         self.assertEqual(status["metrics"]["connectorId"], "itest")
 
 
+class TestPortConflictGuard(unittest.TestCase):
+    """Two bridges on one port: detect it instead of racing for every request."""
+
+    def _serve(self, payload):
+        import http.server
+        import threading
+
+        body = json.dumps(payload).encode("utf-8")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 - http.server's interface
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def test_running_bridge_on_the_port_is_named_before_binding(self):
+        import server as bridge_server
+        port = self._serve({"ok": True, "version": "8.6.2", "mcp_tools": 135})
+        found = bridge_server.probe_existing_bridge("127.0.0.1", port)
+        self.assertIsNotNone(found)
+        self.assertEqual(found["version"], "8.6.2")
+        # setup.py runs before the bridge exists, so it needs the same answer.
+        import setup as bridge_setup
+        self.assertEqual(bridge_setup.existing_bridge_on_port(port)["version"], "8.6.2")
+        # 0 means "pick a free port", so it can never be a conflict.
+        self.assertIsNone(bridge_server.probe_existing_bridge("127.0.0.1", 0))
+
+    def test_other_services_on_the_port_are_not_mistaken_for_a_bridge(self):
+        import server as bridge_server
+        port = self._serve({"ok": True, "version": "8.6.2"})       # no mcp_tools
+        self.assertIsNone(bridge_server.probe_existing_bridge("127.0.0.1", port))
+        port = self._serve({"status": "fine"})                      # not a bridge at all
+        self.assertIsNone(bridge_server.probe_existing_bridge("127.0.0.1", port))
+        self.assertIsNone(bridge_server.probe_existing_bridge("127.0.0.1", 1, timeout=0.3))
+
+    def test_a_live_bridge_is_never_waited_on(self):
+        # The bind retry exists for a port whose previous listener is still leaving
+        # TIME_WAIT. A bridge that answers /api/health is a different story: fail at
+        # once, because waiting would just race an operator for the same port.
+        import threading
+        import time as _time
+        import server as bridge_server
+        first, state = bridge_server.create_http_server(
+            port=0, token="guard-token", state_dir=tempfile.mkdtemp(prefix="arena-bind-"))
+        self.addCleanup(state._reaper_stop.set)
+        self.addCleanup(first.server_close)
+        threading.Thread(target=first.serve_forever, daemon=True).start()
+        self.addCleanup(first.shutdown)
+        port = first.server_address[1]
+        started = _time.monotonic()
+        with self.assertRaises(OSError):
+            bridge_server.create_http_server(port=port, token="guard-token",
+                                             state_dir=tempfile.mkdtemp(prefix="arena-bind-"))
+        self.assertLess(_time.monotonic() - started, 2.5,
+                        "a live bridge must be reported immediately, not retried into")
+
+    def test_windows_listener_is_exclusive_and_unix_keeps_reuse(self):
+        import os as _os
+        import server as bridge_server
+        self.assertEqual(bridge_server.BoundedThreadingHTTPServer.allow_reuse_address,
+                         _os.name != "nt")
+
+
+class TestTunnelPendingMessage(unittest.TestCase):
+    """The startup banner must not contradict the flags the operator just passed."""
+
+    NAMED_TOKEN = "eyJhIjoiY2Y4ZjQxY2EiLCJ0IjoiYWJjZGVmIn0="
+
+    def test_withheld_named_tunnel_is_not_told_to_pass_the_hostname_it_has(self):
+        import setup as bridge_setup
+        message = bridge_setup.tunnel_pending_message({
+            "state": "online", "named": True, "name": "mcp.mygame.dev",
+            "publicUrl": None, "urlVerificationPending": True,
+            "lastError": "Tunnel URL withheld: public /api/health did not confirm bridge 8.6.2",
+            "health": {"probes": 1, "detail": "No address associated with hostname"},
+            "version": "8.6.2",
+        })
+        self.assertIn("withheld", message)
+        self.assertIn("Public Hostname", message)
+        self.assertNotIn("Pass --tunnel-name", message)
+        self.assertNotIn("mcp.mygame.dev", message, "the candidate URL stays unprinted")
+
+    def test_named_tunnel_without_any_hostname_still_gets_the_flag(self):
+        import setup as bridge_setup
+        message = bridge_setup.tunnel_pending_message(
+            {"state": "online", "named": True, "publicUrl": None})
+        self.assertIn("Pass --tunnel-name", message)
+        self.assertIn("clear TUNNEL_TOKEN", message)
+
+    def test_live_status_of_a_named_manager_takes_the_withheld_path(self):
+        import setup as bridge_setup
+        import tunnel_manager
+        tmp = tempfile.mkdtemp(prefix="arena-tunnel-pending-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        tunnel = tunnel_manager.TunnelManager(
+            port=8077, flavor="cloudflared", binary=sys.executable,
+            named_token=self.NAMED_TOKEN, name="mcp.mygame.dev", state_dir=tmp)
+        tunnel.flavor = "cloudflared"
+        tunnel.binary = sys.executable
+        tunnel.state = "online"
+        # The supervisor sets the candidate as soon as it launches the connector;
+        # do the same here so the status snapshot looks like a connected tunnel
+        # whose public health check has not passed yet.
+        tunnel.candidate_url = tunnel.named_public_url
+        status = tunnel.status()
+        self.assertTrue(status["urlVerificationPending"])
+        self.assertNotIn("Pass --tunnel-name", bridge_setup.tunnel_pending_message(status))
+
+
 class TestTunnelTransportLimits(unittest.TestCase):
     """The endpoint's documented capabilities, not just whether it answers."""
 
@@ -578,6 +698,18 @@ class TestTunnelTransportLimits(unittest.TestCase):
         # Nothing requested and nothing detected: claim no provider's limits.
         idle = self._manager(flavor="auto")
         self.assertEqual(idle.status()["limits"]["provider"], "none")
+
+    def test_placeholder_hostname_is_named_as_the_problem(self):
+        placeholder = self._manager(
+            named_token=TestTunnelMetricsChannel.NAMED_TOKEN, name="mcp.example.com")
+        warnings = placeholder.status()["warnings"]
+        self.assertTrue(any("documentation placeholder" in w for w in warnings), warnings)
+        self.assertNotIn("mcp.example.com", json.dumps(warnings),
+                         "a warning must not echo the hostname")
+        real = self._manager(
+            named_token=TestTunnelMetricsChannel.NAMED_TOKEN, name="mcp.mygame.dev")
+        self.assertFalse([w for w in real.status()["warnings"]
+                          if "documentation placeholder" in w])
 
     def test_doctor_warns_about_quick_tunnel_transport_limits(self):
         import server as bridge_server

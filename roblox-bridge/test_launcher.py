@@ -166,12 +166,16 @@ class TestLauncherUpdater(unittest.TestCase):
             launcher.ArenaUpdater(self.tmp, run=run).check()
 
     def test_named_token_is_environment_only_and_schedule_command_is_safe(self):
+        # A real-looking hostname: `mcp.example.com` is now refused as the
+        # documentation placeholder the prompt used to suggest.
         with mock.patch.object(launcher.getpass, "getpass", return_value="secret-token"), \
-                mock.patch("builtins.input", return_value="mcp.example.com"), \
+                mock.patch("builtins.input", return_value="mcp.mygame.dev"), \
                 mock.patch.object(launcher, "run_setup", return_value=0) as setup:
             self.assertEqual(launcher.run_named_tunnel(), 0)
         args, kwargs = setup.call_args
         self.assertNotIn("secret-token", args[0])
+        self.assertIn("--tunnel-name", args[0])
+        self.assertIn("mcp.mygame.dev", args[0])
         self.assertEqual(kwargs["env"]["TUNNEL_TOKEN"], "secret-token")
         command = launcher.schedule_command("install", python=Path("C:/Python/python.exe"),
                                             launcher=Path("C:/Bridge/arena_launcher.py"))
@@ -201,6 +205,26 @@ class TestLauncherUpdater(unittest.TestCase):
         for name in ("..\\evil.py", "C:/evil.py", "/tmp/evil.py"):
             with self.assertRaises(launcher.UpdateError):
                 launcher._safe_relative(name)
+
+    def test_named_tunnel_option_refuses_a_documentation_placeholder(self):
+        # The prompt used to say "(optional, e.g. mcp.example.com)", and typing that
+        # example produced a bridge that waited forever for a hostname nobody owns.
+        with mock.patch("getpass.getpass", return_value="eyJhIjoiY2Y4ZjQxY2EiLCJ0IjoiYWJjZGVmIn0="), \
+                mock.patch("builtins.input", return_value="mcp.example.com"), \
+                mock.patch.object(launcher, "run_setup") as run_setup:
+            self.assertEqual(launcher.run_named_tunnel(), 2)
+        run_setup.assert_not_called()
+
+    def test_named_tunnel_option_passes_a_real_hostname_through_the_environment(self):
+        token = "eyJhIjoiY2Y4ZjQxY2EiLCJ0IjoiYWJjZGVmIn0="
+        with mock.patch("getpass.getpass", return_value=token), \
+                mock.patch("builtins.input", return_value="mcp.mygame.dev"), \
+                mock.patch.object(launcher, "run_setup", return_value=0) as run_setup:
+            self.assertEqual(launcher.run_named_tunnel(), 0)
+        run_setup.assert_called_once()
+        extra, env = run_setup.call_args[0][0], run_setup.call_args[1]["env"]
+        self.assertEqual(extra, ["--tunnel", "--tunnel-name", "mcp.mygame.dev"])
+        self.assertEqual(env["TUNNEL_TOKEN"], token)
 
     def test_http_mcp_rejects_non_https_origins(self):
         with mock.patch("builtins.input", return_value="http://example.com"), \

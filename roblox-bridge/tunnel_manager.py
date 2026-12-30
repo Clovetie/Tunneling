@@ -1465,6 +1465,14 @@ class TunnelManager:
         out = []
         if self.quick_tunnel():
             out.append(QUICK_TUNNEL_WARNING)
+        name = str(self.name or "").strip().lower()
+        if name.endswith(("example.com", "example.org", "yourdomain.com")):
+            out.append(
+                "The configured tunnel hostname looks like the documentation placeholder. "
+                "Cloudflare only serves a hostname that has a Public Hostname route on this "
+                "tunnel, so the public health check will never pass until you pass the "
+                "hostname you actually routed."
+            )
         metrics = self.metrics if isinstance(self.metrics, dict) else {}
         if (
             self.flavor == "cloudflared"

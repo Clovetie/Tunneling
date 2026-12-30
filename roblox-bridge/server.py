@@ -22,6 +22,7 @@ Simultaneously serves:
 """
 
 import argparse
+import errno
 import gzip
 import hashlib
 import math
@@ -5213,6 +5214,35 @@ def _bind_is_public(host: str) -> bool:
     return not addr.is_loopback
 
 
+def probe_existing_bridge(host: str, port: int, timeout: float = 0.75):
+    """Return the `/api/health` payload of a bridge already listening on this port.
+
+    Two bridges on one port is not a supported configuration, and on Windows it
+    used to happen silently: `SO_REUSEADDR` there is a *share* flag, so a second
+    process binds 8077 and then both processes race for every connection. The
+    operator sees an old bridge's state (for example "named tunnel connected, no
+    hostname") while the new bridge's flags were correct all along. This probe
+    turns that into one sentence before a socket is bound.
+    """
+    if not port:
+        return None
+    target = "127.0.0.1" if _bind_is_public(host) or str(host or "").startswith("::") else host
+    url = f"http://{target}:{int(port)}/api/health"
+    try:
+        with urllib.request.urlopen(
+            urllib.request.Request(url, headers={"Accept": "application/json"}),
+            timeout=timeout,
+        ) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - "nothing answered" is the normal case
+        return None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return None
+    if not isinstance(payload.get("version"), str) or "mcp_tools" not in payload:
+        return None        # some other service on this port, not a bridge
+    return payload
+
+
 def mint_owner_token(path: Path = None, verbose: bool = True) -> str:
     """Create `bridge.token` at mode 0600 and return the new secret.
 
@@ -5294,6 +5324,14 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
 
+    #: On Windows `SO_REUSEADDR` is a *share* flag: it lets a second process bind a
+    #: port that is already listening, and then both processes race for every
+    #: connection. That silently produced the "my named tunnel has no hostname"
+    #: report while the process answering was an older bridge. Ask for an
+    #: exclusive listener there instead; Unix keeps `SO_REUSEADDR` so a quick
+    #: restart is not blocked by TIME_WAIT.
+    allow_reuse_address = os.name != "nt"
+
     def __init__(self, *args, max_concurrent: int = None, **kwargs):
         super().__init__(*args, **kwargs)
         raw = (max_concurrent if max_concurrent is not None
@@ -5307,7 +5345,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._last_saturation_event = 0.0
 
     def server_bind(self):
-        """Bind like `socketserver.TCPServer`, naming the server by address.
+        """Bind exclusively on Windows, and name the server by address everywhere.
 
         `http.server.HTTPServer.server_bind` fills `server_name` with
         `socket.getfqdn(host)` — a reverse DNS lookup of the bind address
@@ -5317,7 +5355,16 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         time out against a perfectly healthy tree. Nothing in the bridge
         reads the FQDN — the handler uses the numeric `server_port` — so
         keep the bound tuple and skip the lookup entirely.
+
+        Windows needs one extra step: `SO_EXCLUSIVEADDRUSE` is the flag that
+        makes a second bind on the same port fail (see `allow_reuse_address`),
+        and it has to be set before `bind()`.
         """
+        if os.name == "nt":
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except (AttributeError, OSError):
+                pass
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
         self.server_name = str(host)
@@ -5451,6 +5498,39 @@ class _LoopbackV6Server(BoundedThreadingHTTPServer):
     daemon_threads = True
 
 
+#: How long a restart may wait for the previous listener to release its port.
+BIND_RETRY_SECONDS = 6.0
+
+
+def _bind_with_grace(host, port, state, max_concurrent_requests):
+    """Bind the listener, tolerating the port's previous owner for a few seconds.
+
+    `BoundedThreadingHTTPServer` sets `SO_EXCLUSIVEADDRUSE` on Windows instead of
+    `SO_REUSEADDR` (see `allow_reuse_address`), so a port whose last listener left
+    connections in `TIME_WAIT` can refuse a bind for a moment. That is exactly the
+    Ctrl+C-then-restart rhythm, and failing on it would be a worse trade than the
+    hazard the exclusive flag removes. A *live* bridge is different: it answers
+    `/api/health`, so the wait is skipped and the error surfaces immediately.
+    """
+    deadline = time.monotonic() + BIND_RETRY_SECONDS
+    while True:
+        try:
+            return BoundedThreadingHTTPServer((host, port), make_http_handler(state),
+                                              max_concurrent=max_concurrent_requests)
+        except OSError as exc:
+            busy = getattr(exc, "errno", None) == errno.EADDRINUSE or (
+                os.name == "nt" and getattr(exc, "winerror", None) == 10048)
+            if not busy or probe_existing_bridge(host, port):
+                raise
+            if time.monotonic() >= deadline:
+                raise OSError(
+                    errno.EADDRINUSE,
+                    f"{host}:{port} is still held by something that is not an Arena bridge; "
+                    "stop it or choose another --port",
+                ) from exc
+            time.sleep(0.5)
+
+
 def create_http_server(
     host: str = "127.0.0.1",
     port: int = 8077,
@@ -5535,8 +5615,7 @@ def create_http_server(
         if isinstance(frame_ancestors, str):
             frame_ancestors = [o.strip() for o in frame_ancestors.split(",") if o.strip()]
         state.frame_ancestors = [str(o).strip().rstrip("/") for o in frame_ancestors if str(o).strip()]
-    httpd = BoundedThreadingHTTPServer((host, port), make_http_handler(state),
-                                       max_concurrent=max_concurrent_requests)
+    httpd = _bind_with_grace(host, port, state, max_concurrent_requests)
     httpd.daemon_threads = True
     # Set before serving: `_report_saturation` reads it off the server instance.
     httpd.bridge_state = state
@@ -5719,6 +5798,26 @@ def main():
         os.environ["BRIDGE_WEB_DENY_HOSTS"] = ",".join(args.web_deny_host)
     if args.web_max_bytes:
         os.environ["BRIDGE_WEB_MAX_BYTES"] = str(args.web_max_bytes)
+
+    # One bridge per port. Starting a second one does not "just fail": on Windows
+    # both binds succeed (`SO_REUSEADDR` is a share flag there) and the two
+    # processes race for every request, so the operator debugs the wrong bridge.
+    # Refuse before a socket exists.
+    existing = probe_existing_bridge(args.host, args.port)
+    if existing:
+        print(
+            f"[bridge] port {args.port} is already served by Arena bridge "
+            f"v{existing.get('version') or 'unknown'}. Refusing to start a second bridge on "
+            "one port: requests would be split between two processes (on Windows both binds "
+            "succeed silently), and the flags you just passed would not be the ones answering.",
+            flush=True,
+        )
+        print(
+            f"[bridge] Stop the running bridge (Ctrl+C in that window) and retry, or use a "
+            f"different port: --port {int(args.port) + 1}",
+            flush=True,
+        )
+        raise SystemExit(2)
 
     effective_read_only, effective_require_confirm = args.read_only, args.require_confirm
     if args.preset:

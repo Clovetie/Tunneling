@@ -523,7 +523,16 @@ def run_named_tunnel():
     if not token:
         print("No token entered.")
         return 2
-    hostname = input("Public hostname (optional, e.g. mcp.example.com): ").strip()
+    hostname = input(
+        "Public hostname (optional; one you already routed to this tunnel in Cloudflare, "
+        "e.g. mcp.yourdomain.com): "
+    ).strip()
+    if hostname and hostname.lower().endswith(("example.com", "example.org", "yourdomain.com")):
+        print(f"'{hostname}' is a documentation placeholder, not a hostname you own.")
+        print("Create a Public Hostname route in Cloudflare first (Networks -> Tunnels ->")
+        print("your tunnel -> Public Hostname -> HTTP -> 127.0.0.1:8077), then re-run this")
+        print("option with that hostname.")
+        return 2
     extra = ["--tunnel"]
     # setup.py reads TUNNEL_TOKEN from its environment; the secret is never
     # exposed in the child command line or process listings.

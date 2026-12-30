@@ -73,6 +73,10 @@ cloudflared tunnel token arena-studio        # copy the token value, not the UUI
 python3 setup.py --tunnel --tunnel-token "$CF_TOKEN" --tunnel-name mcp.example.com
 ```
 
+`mcp.example.com` above stands in for a hostname you have routed; the launcher
+refuses `example.com`/`yourdomain.com` outright, because a name without a
+Public Hostname route can never pass the public health check.
+
 The composed command is `cloudflared tunnel --no-autoupdate --metrics … run --token …`.
 `--url` is a quick-tunnel flag and is never added to a named connector.
 
@@ -208,6 +212,20 @@ between the internet and a Studio write, in this order:
 The doctor checklist in `/api/tunnel` reports all three, so "the tunnel is
 online" never gets confused with "this is safe to hand to an agent".
 
+### One bridge per port
+
+A bridge owns exactly one port. On Unix a second bind fails with `EADDRINUSE`; on
+Windows the default `SO_REUSEADDR` is a *share* flag, so a second process binds
+the same port and then both race for every connection. The symptom is not an
+error, it is a report that describes a tunnel you did not configure, because the
+process answering is the older one. The bridge now checks `GET /api/health` on
+its port before binding and refuses to start, and it asks Windows for an
+exclusive listener (`SO_EXCLUSIVEADDRUSE`) with `SO_REUSEADDR` off. A restart a
+second after Ctrl+C is still allowed: when nothing answers `/api/health` on the
+port, the bind is retried for up to six seconds (the previous listener's
+`TIME_WAIT` children) before giving up with `EADDRINUSE` and a message. Check by
+hand with `netstat -ano | findstr :8077` (one PID expected) or `Get-Process python`.
+
 ## 7. Verification recipes
 
 ```bash
@@ -252,6 +270,9 @@ hosts scrubbed).
 | Edge never connects, logs show QUIC timeouts | UDP 7844 blocked | `--tunnel-protocol http2`, or `BRIDGE_TUNNEL_EDGE_IP_VERSION=4` on IPv4-only egress |
 | Quick tunnel misbehaves on a machine that runs named tunnels | a `config.yaml` in `~/.cloudflared` changes ingress | move it aside while using a quick tunnel (documented by Cloudflare) |
 | `metrics.failures` climbing | metrics port occupied or blocked | tunnel is unaffected; edge counts fall back to stdout |
+| Terminal describes a tunnel you did not configure (for example "named tunnel connected, no hostname" right after you passed `--tunnel-name`) | a second bridge already owns the port. On Windows `SO_REUSEADDR` lets both processes bind and they race for every request, so the probe answers from the older one | the bridge now refuses to start when `/api/health` answers on its port, and Windows binds exclusively. Stop the other process (Ctrl+C in its window) or pass `--port <other>` |
+| Console says "no public hostname is configured" although `--tunnel-name` was passed | that wording only fits a tunnel with no known hostname; before this bundle it also matched a named tunnel whose URL was merely withheld | update the bridge (fixed), and if it still happens the process answering belongs to another bridge: see the port row above |
+| `state=starting` with `urlVerificationPending` forever after `--tunnel-name` | that hostname has no Public Hostname route in Cloudflare (or it is the `mcp.example.com` placeholder) | add the route: Networks, Tunnels, your tunnel, Public Hostname, service `HTTP`, `127.0.0.1:8077` |
 
 Provider-side diagnostics worth knowing: `cloudflared tunnel diag` collects logs,
 metrics and system info from a running connector, and

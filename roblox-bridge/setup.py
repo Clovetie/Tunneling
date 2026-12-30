@@ -460,6 +460,28 @@ def find_binary(name: str):
 CHILDREN = []
 
 
+def existing_bridge_on_port(port: int, timeout: float = 0.6):
+    """Return the `/api/health` payload of a bridge already listening, else None.
+
+    Starting a second bridge on one port does not fail cleanly on Windows: both
+    binds succeed and the two processes race for every request, so the terminal
+    ends up watching an older bridge (for example one without `--tunnel-name`)
+    while the flags you just passed belong to a process that may never answer.
+    """
+    url = f"http://127.0.0.1:{int(port)}/api/health"
+    try:
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - "nothing answered" is the normal case
+        return None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return None
+    if not isinstance(payload.get("version"), str) or "mcp_tools" not in payload:
+        return None
+    return payload
+
+
 def spawn(cmd, name: str, pattern=None, on_match=None):
     say(f"  starting {name}: {DIM}{' '.join(cmd)}{OFF}")
     proc = subprocess.Popen(
@@ -542,28 +564,41 @@ def tunnel_pending_message(info: dict) -> str:
             "provisioning request in time. The supervisor is restarting it and "
             "falling back to HTTP/2. For a stable endpoint, use a named tunnel."
         )
+    # "Connected but withheld" is not "no hostname configured". A named tunnel with
+    # --tunnel-name goes online before its public /api/health check passes, and in
+    # that window there is no publicUrl yet — the old ordering matched this branch
+    # and told an operator who *did* pass a hostname to go and pass one.
+    health = status.get("health") if isinstance(status.get("health"), dict) else {}
+    known_hostname = bool(status.get("name") or status.get("namedPublicUrl")
+                          or status.get("urlVerificationPending"))
+    if status.get("urlVerificationPending"):
+        version = str(status.get("version") or "current")
+        detail = health.get("detail")
+        hint = (
+            " If the hostname came from --tunnel-name, that exact hostname needs a Public "
+            "Hostname route in Cloudflare (Networks -> Tunnels -> your tunnel) pointing at "
+            "http://127.0.0.1:<port>; a placeholder such as mcp.example.com will never verify."
+        )
+        if detail and health.get("probes"):
+            return (
+                f"Tunnel URL withheld until public /api/health confirms bridge v{version}; "
+                f"latest check: {str(detail)[:160]}." + hint
+            )
+        return (
+            f"Tunnel URL detected; withholding it until public /api/health confirms bridge "
+            f"v{version}." + hint
+        )
     if status.get("lastErrorCode") == "named_no_url" or (
         status.get("named")
         and state in ("online", "degraded")
         and not status.get("publicUrl")
+        and not known_hostname
     ):
         return (
             f"Tunnel: {state} — named Cloudflare tunnel is connected, but no public "
             "hostname is configured, so the bridge cannot advertise or probe a URL. "
             "Pass --tunnel-name <hostname> and restart; if you meant a random quick "
             "tunnel, clear TUNNEL_TOKEN in this shell and restart."
-        )
-    if status.get("urlVerificationPending"):
-        health = status.get("health") if isinstance(status.get("health"), dict) else {}
-        version = str(status.get("version") or "current")
-        detail = health.get("detail")
-        if detail and health.get("probes"):
-            return (
-                f"Tunnel URL withheld until public /api/health confirms bridge v{version}; "
-                f"latest check: {str(detail)[:160]}."
-            )
-        return (
-            f"Tunnel URL detected; withholding it until public /api/health confirms bridge v{version}."
         )
     return f"Tunnel: {state} — no public URL yet (this can take a few seconds)."
 
@@ -700,6 +735,18 @@ def main():
                                            args.public_url, args.port, args.tunnel_protocol):
             say(line, color)
         return 0
+
+    running = existing_bridge_on_port(args.port)
+    if running:
+        say("", "")
+        say(f"  Port {args.port} is already served by a running bridge "
+            f"(v{running.get('version')}).", YELLOW)
+        say("  Refusing to start a second one: a second bridge on the same port splits", DIM)
+        say("  every request between two processes, and on Windows both binds succeed", DIM)
+        say("  silently, so the flags you pass now may not be the ones answering.", DIM)
+        say("  Stop that bridge (Ctrl+C in its window) and re-run, or use another port:", DIM)
+        say(f"    python setup.py --port {args.port + 1} --tunnel ...", DIM)
+        return 2
 
     spawn(server_cmd, "bridge")
     time.sleep(0.8)
