@@ -601,6 +601,83 @@ class TestPortConflictGuard(unittest.TestCase):
                          _os.name != "nt")
 
 
+class TestTunnelFlavorDetection(unittest.TestCase):
+    """A requested provider is that binary or nothing, never the other one's."""
+
+    def _manager(self, **kwargs):
+        import tunnel_manager
+        tmp = tempfile.mkdtemp(prefix="arena-tunnel-flavor-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        kwargs.setdefault("binary", None)
+        kwargs.setdefault("state_dir", tmp)
+        return tunnel_manager, tunnel_manager.TunnelManager(port=8077, **kwargs)
+
+    @staticmethod
+    def _only(mapping):
+        return lambda name: mapping.get(name)
+
+    def test_requested_ngrok_without_ngrok_does_not_run_cloudflared(self):
+        module, tunnel = self._manager(flavor="ngrok")
+        with mock.patch.object(module.shutil, "which",
+                               side_effect=self._only({"cloudflared": "C:/cf/cloudflared.exe"})):
+            status = tunnel.start()
+        self.assertEqual(status["state"], "unavailable")
+        self.assertIsNone(tunnel.binary, "never pair flavor ngrok with cloudflared.exe")
+        self.assertIn("ngrok", status["lastError"])
+        self.assertIn("cloudflared", status["lastError"], "name the provider that IS installed")
+        self.assertIn("NEW terminal", status["lastError"])
+        self.assertEqual(status["limits"]["provider"], "ngrok")
+        self.assertTrue(any("ngrok" in hint for hint in status["installHints"]))
+
+    def test_requested_cloudflared_without_cloudflared_does_not_run_ngrok(self):
+        module, tunnel = self._manager(flavor="cloudflared")
+        with mock.patch.object(module.shutil, "which",
+                               side_effect=self._only({"ngrok": "C:/tools/ngrok.exe"})):
+            status = tunnel.start()
+        self.assertEqual(status["state"], "unavailable")
+        self.assertIsNone(tunnel.binary)
+        self.assertIn("cloudflared", status["lastError"])
+        self.assertIn("ngrok", status["lastError"])
+
+    def test_requested_provider_that_exists_is_the_one_that_runs(self):
+        module, tunnel = self._manager(flavor="ngrok")
+        with mock.patch.object(module.shutil, "which",
+                               side_effect=self._only({"ngrok": "C:/tools/ngrok.exe",
+                                                       "cloudflared": "C:/cf/cloudflared.exe"})):
+            self.assertTrue(tunnel._detect())
+        self.assertEqual(tunnel.flavor, "ngrok")
+        self.assertEqual(tunnel.binary, "C:/tools/ngrok.exe")
+        self.assertEqual(tunnel._command()[:2], ["C:/tools/ngrok.exe", "http"])
+
+    def test_auto_still_picks_whatever_is_installed(self):
+        module, tunnel = self._manager(flavor="auto")
+        with mock.patch.object(module.shutil, "which",
+                               side_effect=self._only({"cloudflared": "C:/cf/cloudflared.exe"})):
+            self.assertTrue(tunnel._detect())
+        self.assertEqual((tunnel.flavor, tunnel.binary), ("cloudflared", "C:/cf/cloudflared.exe"))
+
+    def test_an_explicit_binary_named_after_a_provider_sets_the_flavor(self):
+        # `--tunnel-flavor ngrok --tunnel-binary ...\cloudflared.exe` must not run
+        # cloudflared with ngrok's arguments; the path is what executes.
+        module, tunnel = self._manager(flavor="ngrok", binary="C:/cf/cloudflared.exe")
+        # `shutil.which` answers for an explicit path when the file exists.
+        with mock.patch.object(module.shutil, "which",
+                               side_effect=lambda name: name if "cloudflared" in name else None):
+            self.assertTrue(tunnel._detect())
+        self.assertEqual(tunnel.flavor, "cloudflared")
+        self.assertEqual(tunnel.binary, "C:/cf/cloudflared.exe")
+
+    def test_a_renamed_wrapper_keeps_the_requested_flavor(self):
+        # Pinned builds, shims and the test suite's fake connector are all
+        # "cloudflared" behind a name that says nothing; the flag is the contract.
+        module, tunnel = self._manager(flavor="cloudflared", binary="C:/tmp/fake-gated-tunnel")
+        with mock.patch.object(module.shutil, "which",
+                               side_effect=lambda name: name if "fake-gated" in name else None):
+            self.assertTrue(tunnel._detect())
+        self.assertEqual(tunnel.flavor, "cloudflared")
+        self.assertIn("tunnel", tunnel._command())
+
+
 class TestNamedTunnelScript(unittest.TestCase):
     """`tools/start_named_tunnel.ps1` is the documented named-tunnel path on Windows."""
 

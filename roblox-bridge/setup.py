@@ -709,6 +709,11 @@ def main():
             say("    cloudflared: winget install --id Cloudflare.cloudflared", DIM)
             say("    ngrok:       winget install --id Ngrok.Ngrok", DIM)
             say("    The bridge still starts and serves 127.0.0.1 — no public URL will appear.", DIM)
+            installed_other = [w for w in ("cloudflared", "ngrok") if found.get(w) and w not in wanted]
+            if installed_other:
+                say(f"    {installed_other[0]} IS on PATH: drop --tunnel-flavor {flavor} to use it.", YELLOW)
+            say("    Installed one just now? Open a NEW terminal: winget updates PATH for new", DIM)
+            say("    windows only, and this one still has the old PATH.", DIM)
         else:
             say(f"\n  Tunnel: starting supervised {', '.join(w for w in wanted if found.get(w))} tunnel…", GREEN)
             if args.tunnel_token and have_cloudflared:

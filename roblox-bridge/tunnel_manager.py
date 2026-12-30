@@ -593,19 +593,61 @@ class TunnelManager:
         raise RuntimeError(f"Unsupported tunnel flavor: {self.flavor}")
 
     def _detect(self):
-        flavor, path = find_tunnel_binary(self.binary_arg)
-        if not flavor and self.requested_flavor in ("cloudflared", "ngrok"):
-            found = shutil.which(self.requested_flavor)
-            if found:
-                flavor, path = self.requested_flavor, found
+        """Resolve (flavor, binary) so the two always name the same provider.
+
+        An explicit `--tunnel-flavor` used to keep its label while `binary` fell
+        back to whatever else was installed: `--tunnel-flavor ngrok` on a machine
+        with only cloudflared produced the *flavor* ngrok and the *binary*
+        cloudflared.exe, so the supervisor ran `cloudflared.exe http 8077 --log
+        stdout`, the child died, and the console blamed ngrok for a command it
+        never ran. A requested flavor now means that binary or nothing.
+        """
+        requested = self.requested_flavor if self.requested_flavor in ("cloudflared", "ngrok") else None
+        if self.binary_arg:
+            # An explicit path wins over PATH: it is what will actually execute.
+            # Its flavor comes from the file name when that name names a provider
+            # (so `--tunnel-flavor ngrok --tunnel-binary ...\cloudflared.exe` cannot
+            # run cloudflared with ngrok's arguments); a renamed wrapper keeps the
+            # flavour that was asked for, which is how tests and pinned builds work.
+            flavor, path = find_tunnel_binary(self.binary_arg)
+            name = Path(str(self.binary_arg)).name.lower()
+            if requested and not ("cloudflared" in name or "ngrok" in name):
+                flavor = requested
+        elif requested:
+            path = shutil.which(requested)
+            flavor = requested if path else None
+        else:
+            flavor, path = find_tunnel_binary(None)
         with self.lock:
-            self.flavor = (
-                flavor
-                if not self.requested_flavor or self.requested_flavor == "auto"
-                else (self.requested_flavor if path else flavor)
-            )
+            self.flavor = flavor
             self.binary = path
         return bool(path)
+
+    def _missing_binary_reason(self) -> str:
+        """Say which provider is missing, and what else this machine already has."""
+        requested = self.requested_flavor if self.requested_flavor in ("cloudflared", "ngrok") else None
+        if not requested:
+            return (
+                "No tunnel binary found on PATH. Install cloudflared or ngrok, "
+                "or pass BRIDGE_PUBLIC_URL for a tunnel you run yourself."
+            )
+        # Keep the label so the install hints and capability report describe the
+        # provider that was actually asked for.
+        with self.lock:
+            self.flavor = requested
+        other_flavor, other_path = find_tunnel_binary(None)
+        if other_flavor and other_flavor != requested and other_path:
+            return (
+                f"Tunnel provider '{requested}' is not on PATH, so no public URL can appear. "
+                f"{other_flavor} is installed at {other_path}: drop --tunnel-flavor {requested} "
+                f"to use it, or install {requested} and open a NEW terminal (a winget install "
+                "only updates PATH for new windows)."
+            )
+        return (
+            f"Tunnel provider '{requested}' is not on PATH. Install it and open a NEW terminal "
+            "(a winget install only updates PATH for new windows), or pass BRIDGE_PUBLIC_URL "
+            "for a tunnel you run yourself."
+        )
 
     def available(self) -> bool:
         return self.binary is not None or shutil.which(self.binary_arg or "") is not None
@@ -644,10 +686,8 @@ class TunnelManager:
                     return self.status()
             if not self._detect():
                 self.state = "unavailable"
-                self.last_error = (
-                    "No tunnel binary found on PATH. Install cloudflared or ngrok, "
-                    "or pass BRIDGE_PUBLIC_URL for a tunnel you run yourself."
-                )
+                self.last_error = self._missing_binary_reason()
+                self._append_log_unlocked("[supervisor] " + self.last_error)
                 return self.status()
             self.stop_event.clear()
             now = _now()
