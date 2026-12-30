@@ -14,6 +14,7 @@ Dispatcher-level tests use a stub client, so no Studio peer or port is needed.
 """
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -598,6 +599,35 @@ class TestPortConflictGuard(unittest.TestCase):
         import server as bridge_server
         self.assertEqual(bridge_server.BoundedThreadingHTTPServer.allow_reuse_address,
                          _os.name != "nt")
+
+
+class TestNamedTunnelScript(unittest.TestCase):
+    """`tools/start_named_tunnel.ps1` is the documented named-tunnel path on Windows."""
+
+    def _script(self):
+        return (pathlib.Path(HERE) / "tools" / "start_named_tunnel.ps1").read_text(encoding="utf-8")
+
+    def test_it_drives_the_supervised_tunnel_and_never_holds_a_token(self):
+        text = self._script()
+        self.assertIn("--tunnel-name", text)
+        self.assertIn("TUNNEL_TOKEN", text)
+        self.assertNotIn("--tunnel-token", text, "a token in argv is visible in the process list")
+        self.assertIn("PASTE_YOUR_CLOUDFLARE_TUNNEL_TOKEN_HERE", text)
+        # A real connector token is base64 JSON well past 60 characters. The script
+        # may only carry the placeholder, so a pasted credential cannot ship.
+        self.assertFalse([blob for blob in re.findall(r"[A-Za-z0-9+/=]{60,}", text)],
+                         "the script must not carry a token literal")
+
+    def test_it_refuses_the_mistakes_the_bridge_refuses(self):
+        text = self._script()
+        for guard in ("example", "yourdomain", "already served by a bridge",
+                      "does not resolve yet"):
+            self.assertIn(guard, text, f"{guard} guard is missing")
+
+    def test_the_release_zip_ships_it(self):
+        manifest = (pathlib.Path(HERE) / "tools" / "build_release.py").read_text(encoding="utf-8")
+        self.assertIn("roblox-bridge/tools/start_named_tunnel.ps1", manifest,
+                      "the curated release ZIP would ship without the script")
 
 
 class TestTunnelPendingMessage(unittest.TestCase):

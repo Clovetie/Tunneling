@@ -77,6 +77,22 @@ python3 setup.py --tunnel --tunnel-token "$CF_TOKEN" --tunnel-name mcp.example.c
 refuses `example.com`/`yourdomain.com` outright, because a name without a
 Public Hostname route can never pass the public health check.
 
+On Windows, `tools/start_named_tunnel.ps1` does the same thing in one step and
+checks the mistakes that look like provider failures: it validates the token
+shape (a tunnel UUID pasted as the token is the classic one), strips a pasted
+`https://` from the hostname, refuses placeholders and names with no dot, warns
+when the hostname does not resolve yet, refuses to start when another bridge
+already answers on the port, and then runs `setup.py --tunnel --tunnel-name`
+with the token in `TUNNEL_TOKEN` so it never reaches argv.
+
+```powershell
+# roblox-bridge\tools\start_named_tunnel.ps1
+# edit the $Token line (or leave the placeholder to be prompted), then:
+.\tools\start_named_tunnel.ps1
+.\tools\start_named_tunnel.ps1 -Hostname mcp.mygame.dev -Protocol http2   # UDP 7844 blocked
+.\tools\start_named_tunnel.ps1 -DryRun
+```
+
 The composed command is `cloudflared tunnel --no-autoupdate --metrics … run --token …`.
 `--url` is a quick-tunnel flag and is never added to a named connector.
 
