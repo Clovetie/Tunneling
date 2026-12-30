@@ -3092,7 +3092,7 @@ async function tick(){
     } else if (peers.length) {
       const lastAge = Math.min(...peers.map(p => Number(p.ageSeconds) || 0));
       st.textContent = 'Waiting for Studio · last seen ' + (lastAge < 60 ? Math.round(lastAge) + 's ago' : Math.round(lastAge / 60) + 'm ago');
-      st.title = 'A Studio peer polled recently but is stale — Studio may be closed, or polling is failing (check the plugin Output; HTTP 401 means a token mismatch: re-run setup.py).';
+      st.title = 'A Studio peer polled recently but is stale: Studio may be closed, or polling is failing (check the plugin Output; HTTP 401 means a token mismatch: re-run setup.py).';
     } else {
       st.textContent = 'Waiting for Studio';
       const authRejections = (s.pluginAuth && s.pluginAuth.rejections) || 0;
@@ -3101,8 +3101,8 @@ async function tick(){
         ? ' Plugin fingerprint ' + s.pluginAuth.lastPresentedFingerprint + ' does not match this bridge (' + s.pluginAuth.expectedFingerprint + '): the plugin was installed by another folder\'s setup.py. Run setup.py --fix in this folder.'
         : '';
       st.title = authRejections > 0
-        ? 'The bridge is rejecting plugin polls (HTTP ' + (s.pluginAuth.lastStatus || '?') + ', ' + authRejections + ' rejected) — the plugin token does not match this bridge.' + fpNote + ' Re-run setup.py from this folder to reinstall the plugin, then restart Studio.'
-        : 'No Studio peer has polled yet — install ArenaBridge.lua via setup.py, open Studio with a place, and connect the plugin (matching token and port).';
+        ? 'The bridge is rejecting plugin polls (HTTP ' + (s.pluginAuth.lastStatus || '?') + ', ' + authRejections + ' rejected): the plugin token does not match this bridge.' + fpNote + ' Re-run setup.py from this folder to reinstall the plugin, then restart Studio.'
+        : 'No Studio peer has polled yet: install ArenaBridge.lua via setup.py, open Studio with a place, and connect the plugin (matching token and port).';
     }
     st.className = 'pill ' + (s.studio_connected ? 'on' : 'off');
     document.getElementById('ro-badge').style.display = s.read_only ? 'inline-block' : 'none';
@@ -3473,6 +3473,9 @@ async function refreshOps(){
       // A state name is not advice. `/api/tunnel` pairs a reason with a remedy,
       // so a tunnel that cannot publish says what to do about it right here.
       (t.remedy && !t.publicUrl ? ' · Fix: ' + t.remedy : '') +
+      // Transport limits are a property of the endpoint, not a fault: a Quick
+      // Tunnel answers /api/health and still cannot carry SSE. Say so here.
+      ((t.warnings || []).length ? ' · Note: ' + t.warnings[0] : '') +
       (t.doctor && t.doctor.worstDetail ? ' · Tunnel doctor: ' + t.doctor.worstDetail : '');
     document.getElementById('ops-tunnel-lan').textContent = (t.lanUrls || []).length ? 'LAN: ' + t.lanUrls.join('  ·  ') : '';
     const kpiTunnel = document.getElementById('c-tunnel-kpi');

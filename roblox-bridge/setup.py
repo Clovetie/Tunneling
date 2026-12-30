@@ -772,6 +772,14 @@ def main():
                     say(f"    TOKEN:    {token}", CYAN)
                     say("  The supervisor auto-restarts the tunnel and re-prints a new URL if it changes.", DIM)
                     say("=" * 70, GREEN)
+                    if info.get("quickTunnel"):
+                        # Cloudflare documents these limits; the bridge surfaces them
+                        # because "the URL answers" is not the same as "streaming works".
+                        say("  Quick Tunnel limits: no Server-Sent Events, 200 in-flight "
+                            "requests, no uptime guarantee.", YELLOW)
+                        say("    Plain request/response MCP calls work. MCP stream responses, "
+                            "/api/events and chat live updates need a named tunnel:", DIM)
+                        say("    re-run with --tunnel-token <token> --tunnel-name <hostname>.", DIM)
                     print()
                 if state in ("error", "blocked") and not unavailable_reported:
                     unavailable_reported = True

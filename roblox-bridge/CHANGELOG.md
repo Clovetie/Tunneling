@@ -4,6 +4,20 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## Unreleased
+
+### Added
+- **Structured connector state (`/ready`, `/quicktunnel`)** — every cloudflared child now starts with `--metrics 127.0.0.1:<port>` (port claimed per child, documented range first) and the supervisor polls the child's own routes instead of inferring everything from log text: `/ready` gives `readyConnections` and `connectorId`, `/quicktunnel` gives the assigned Quick Tunnel hostname. `/api/tunnel` exposes `metrics` (`ready`, `readyConnections`, `connectorId`, `endpoint`, `polls`, `failures`) and `edgeConnectionsSource` (`metrics` or `stdout`). A hostname learned this way is still only a candidate: the public `/api/health` version gate is unchanged, and nothing unverified reaches `publicUrl`, `urlHistory` or `logTail`. The channel is optional; `BRIDGE_TUNNEL_METRICS=0` turns it off and the stdout path keeps working.
+- **Transport capability reporting** — `/api/tunnel` now carries `quickTunnel`, a `limits` block (`provider`, `sse`, `maxInFlightRequests`, `stableHostname`, `uptimeGuarantee`, `documented`) and a `warnings` array, and the tunnel doctor adds a `tunnelLimits` check. Cloudflare documents that Quick Tunnels do not support Server-Sent Events and cap in-flight requests at 200, while this bridge serves MCP stream responses, `/api/events`, chat live updates and `subscriptions/listen` as SSE: those endpoints open and stay silent through a Quick Tunnel. `setup.py --tunnel` prints the note when a Quick Tunnel goes live, and the Operations panel shows the first warning beside the URL.
+- **`docs/TUNNEL.md`** — the transport model (outbound QUIC/UDP 7844 with an HTTP/2 fallback), quick vs named vs ngrok capability matrix, the connector metrics routes, verification recipes, symptom table and environment reference, with provider documentation links.
+
+### Changed
+- **`--grace-period` is pinned to 5 s** (was cloudflared's 30 s default, which a 5 s terminate window turned into a kill). Override with `BRIDGE_TUNNEL_GRACE_PERIOD` (`500ms`, `5s`, `1m`; invalid values fall back).
+- **`--edge-ip-version` is configurable** via `BRIDGE_TUNNEL_EDGE_IP_VERSION` (`4`, `6`, `auto`) and reported as `edgeIpVersion`. Current cloudflared builds default to `auto`, which can pick IPv6 for the edge and stall on IPv4-only egress.
+
+### Compatibility notes
+- No tool, schema, or MCP-surface change (still 135 tools). Additive `/api/tunnel` fields only; the composed cloudflared command gains `--metrics`, `--grace-period`, and (only when configured) `--edge-ip-version`. Operator pickup: pull and restart the bridge. If your firewall blocks loopback `20241`-`20245`, the supervisor falls back to an ephemeral port and then to stdout parsing.
+
 ## 8.6.2 (2026-12-28)
 
 ### Fixed

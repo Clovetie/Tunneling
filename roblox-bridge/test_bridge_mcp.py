@@ -2577,7 +2577,18 @@ class TestV5OpsPlatform(unittest.TestCase):
                               name="studio.example.com")
         named.binary, named.flavor = "/bin/true", "cloudflared"
         cmd = named._command()
-        self.assertEqual(cmd, ["/bin/true", "tunnel", "--no-autoupdate", "run", "--token", good])
+        # Runs before `run --token`: the child's own metrics server (structured
+        # /ready + /quicktunnel) and a short graceful-shutdown window instead of
+        # cloudflared's 30 s default.
+        metrics_at = cmd.index("--metrics")
+        self.assertTrue(cmd[metrics_at + 1].startswith("127.0.0.1:"))
+        self.assertEqual(cmd[cmd.index("--grace-period") + 1], "5s")
+        without_metrics = [a for i, a in enumerate(cmd) if i not in (metrics_at, metrics_at + 1)]
+        self.assertEqual(
+            without_metrics,
+            ["/bin/true", "tunnel", "--no-autoupdate", "--grace-period", "5s", "run", "--token", good],
+        )
+        self.assertLess(metrics_at, cmd.index("run"))
         self.assertNotIn("--url", cmd)
         shown = named.status()
         self.assertTrue(shown["namedTokenValid"])

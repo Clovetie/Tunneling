@@ -989,3 +989,6 @@ body[data-density="compact"] .card{padding:10px 12px}
 body[data-density="compact"] .tab-btn{padding:5px 10px}
 body[data-density="compact"] main{padding-top:14px}
 @media (forced-colors:active){.palette{border:1px solid CanvasText}.swatch{border:1px solid ButtonText}}
+
+/* Layout that used to be an inline style on #live-viewport-meta. */
+#live-viewport-meta{margin-top:6px}

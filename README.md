@@ -32,6 +32,13 @@ python3 roblox-bridge/setup.py --tunnel --tunnel-protocol auto
 python3 roblox-bridge/setup.py --tunnel --tunnel-token "$CF_TUNNEL_TOKEN" --public-url https://mcp.example.com
 ```
 
+A quick tunnel is fine for plain request/response MCP calls, and Cloudflare
+documents two limits that streaming needs a named tunnel for: no Server-Sent
+Events and 200 in-flight requests. `/api/tunnel` reports both as `limits` and
+`warnings`, and the supervisor reads the connector's own `/ready` and
+`/quicktunnel` routes instead of guessing from log text. Transport model,
+environment switches and troubleshooting: [tunnel engineering](roblox-bridge/docs/TUNNEL.md).
+
 ### 3. No Studio on This Machine? Virtual Sandbox or GitHub Relay
 
 ```bash

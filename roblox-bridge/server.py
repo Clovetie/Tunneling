@@ -2501,6 +2501,36 @@ class BridgeState:
         else:
             check("urlStability", "URL stability", "info",
                   "External tunnel URL; its stability is managed outside the bridge.")
+        # What the endpoint can carry, not just whether it answers. A Cloudflare
+        # Quick Tunnel is documented to have no SSE and a 200 in-flight request
+        # cap; this bridge serves MCP stream responses, /api/events and chat live
+        # updates over SSE, so "public health passes" is not the whole story.
+        limits = report.get("limits") if isinstance(report.get("limits"), dict) else {}
+        provider = limits.get("provider")
+        if report.get("quickTunnel") or provider == "cloudflare-quick":
+            check("tunnelLimits", "Transport limits", "warn",
+                  "Cloudflare Quick Tunnel: no Server-Sent Events, 200 in-flight requests, "
+                  "no uptime guarantee and a new hostname on every run. MCP stream responses, "
+                  "/api/events, chat live updates and long-lived streams stall on this URL. "
+                  "Use a named tunnel (--tunnel-token with --tunnel-name) for anything a "
+                  "remote agent depends on.")
+        elif provider == "cloudflare-named":
+            check("tunnelLimits", "Transport limits", "pass",
+                  "Named Cloudflare Tunnel: SSE stream responses work, there is no Quick Tunnel "
+                  "in-flight cap, and the hostname lives in Cloudflare instead of rotating with "
+                  "the process.")
+        elif provider == "ngrok":
+            check("tunnelLimits", "Transport limits", "info",
+                  "ngrok tunnel: SSE works. Your plan's limits apply, and an endpoint without a "
+                  "reserved domain changes hostname on restart.")
+        elif provider == "external":
+            check("tunnelLimits", "Transport limits", "info",
+                  "External tunnel: its transport limits (SSE, concurrency, uptime) are managed "
+                  "outside the bridge.")
+        else:
+            check("tunnelLimits", "Transport limits", "info",
+                  "No tunnel is running yet, so no transport limits apply. They appear here "
+                  "once one starts.")
         if "*" in self.allowed_origins:
             check("cors", "CORS allowlist", "fail",
                   "BRIDGE_ALLOWED_ORIGINS contains '*', so any web origin can drive the bridge. Remove it.")

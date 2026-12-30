@@ -209,8 +209,12 @@ class TestLauncherUpdater(unittest.TestCase):
         run.assert_not_called()
 
     def test_current_stage_compiles_and_bridge_health_smoke_succeeds(self):
-        version = launcher.validate_stage(ROOT, expected_version="8.5.0", smoke=True)
-        self.assertEqual(version, "8.5.0")
+        # The staged tree is *this* checkout, so the expected version comes from
+        # the single version source instead of a literal that goes stale on
+        # every release.
+        from _version import VERSION
+        version = launcher.validate_stage(ROOT, expected_version=VERSION, smoke=True)
+        self.assertEqual(version, VERSION)
 
     def test_double_click_wrappers_are_present_and_do_not_store_tokens(self):
         start = (ROOT / "Start Arena Bridge.cmd").read_text(encoding="utf-8")

@@ -79,6 +79,10 @@ tunnel/LAN page is refused and asks for the token instead.
 | URL history | Only verified URLs are persisted in the capped `urlHistory` in `bridge_state/tunnel.json` (last 10 with first/last seen + adoption count); `/api/tunnel` and the Operations section expose verified history. Legacy history without a verification marker is ignored |
 | Auto-restart | Exponential backoff 1 → 2 → 4 … 30 s with ±25% decorrelation when the child exits. Cloudflare HTTP `429` provisioning failures use a separate 30 → 60 → … 300 s cooldown so retries do not intensify the throttle |
 | Retry diagnostics | `rate_limited` identifies Cloudflare throttling; `nextRetryAt` and `retryInSeconds` expose the current automatic retry time while starting or reconnecting, including after stop/start or manual restart. The Ops panel renders the countdown. Final current-process output is retained after exit, but exited output can never publish a URL |
+| Child metrics channel | Each cloudflared child is started with `--metrics 127.0.0.1:<port>` and polled every 2 s: `/ready` supplies `readyConnections` and `connectorId`, `/quicktunnel` supplies the assigned quick-tunnel hostname, and `/metrics` stays available for Prometheus. `edgeConnectionsSource` reports whether `metrics` or `stdout` answered; a hostname learned this way is still only a candidate that the public health gate must verify. `BRIDGE_TUNNEL_METRICS=0` disables the channel |
+| Graceful shutdown | `--grace-period 5s` (`BRIDGE_TUNNEL_GRACE_PERIOD`) so a restart drains normal in-flight work without inheriting cloudflared's 30 s default and paying the supervisor's kill window instead |
+| Edge address family | `--edge-ip-version` from `BRIDGE_TUNNEL_EDGE_IP_VERSION` (`4`, `6` or `auto`). Current cloudflared builds default to `auto`, which can pick IPv6 for the edge and stall on IPv4-only egress |
+| Transport capabilities | `/api/tunnel` reports `quickTunnel`, a `limits` block (`sse`, `maxInFlightRequests`, `stableHostname`, `uptimeGuarantee`, `documented`) and a `warnings` array; the doctor adds a `tunnelLimits` check. A Cloudflare Quick Tunnel has no Server-Sent Events and a 200 in-flight request cap, so it cannot carry MCP stream responses, `/api/events` or chat live updates. See [TUNNEL.md](TUNNEL.md) |
 | Health probes | A managed candidate must respond directly (redirects are rejected) with HTTP 200 JSON containing `ok: true` and the exact `TUNNEL_VERSION` before it is advertised or persisted. Failed candidates retry every 5 s; a later failed health/version check withdraws a verified URL and requires re-verification. After promotion, probes run every 20 s (`BRIDGE_TUNNEL_HEALTH_INTERVAL`, seconds, 2–600); repeated failures restart the child. `BRIDGE_TUNNEL_PROBE_ON_CONNECT=0` cannot bypass the mandatory readiness gate |
 | Latency window | Rolling last-50 probe latencies in `health.latency` (`samples`, `minMs`, `avgMs`, `p50Ms`, `p95Ms`, `maxMs`, nearest-rank); `health.probes` counts probes and `health.versionMatch` reports exact-version agreement |
 | Token hygiene | Named-tunnel tokens are scrubbed to `[redacted-token]`; unverified URLs and bare hostnames become `[unverified tunnel URL]` / `[unverified tunnel host]` before process output reaches the in-memory `logTail` |
@@ -86,6 +90,18 @@ tunnel/LAN page is refused and asks for the token instead.
 | LAN sharing | `lanUrls` for phones/tablets on the same Wi-Fi (no tunnel needed) |
 | Named tunnel | `--tunnel-token` runs `cloudflared tunnel run --token …` for a stable hostname |
 | Kill switch | Operations section buttons or `POST /api/tunnel {"action":"stop"}` |
+
+**A published URL is not a supported transport.** Cloudflare documents two
+limits on Quick Tunnels that decide whether a remote agent can work at all: no
+Server-Sent Events (the edge buffers `text/event-stream`) and 200 in-flight
+requests. This bridge serves MCP stream responses, `/api/events`, chat live
+updates and `subscriptions/listen` as SSE, so those endpoints open and then stay
+silent through a Quick Tunnel. Plain request/response MCP calls are unaffected.
+`/api/tunnel` therefore reports `quickTunnel`, the endpoint's `limits` and a
+`warnings` array, `setup.py --tunnel` prints the same note when a Quick Tunnel
+goes live, and the doctor's `tunnelLimits` check says it in one sentence. Use a
+named tunnel (`--tunnel-token` with `--tunnel-name`) for streaming and for
+anything you depend on. Full transport notes and recipes: [TUNNEL.md](TUNNEL.md).
 
 If `cloudflared` sits silently on `Requesting new quick Tunnel on
 trycloudflare.com...`, the edge/provisioning request may never answer. The

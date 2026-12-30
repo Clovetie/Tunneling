@@ -5191,9 +5191,9 @@ if DM_MODE == "edit" then
 				elseif running and pollFailures > 0 then Color3.fromRGB(232, 116, 98)
 				else Color3.fromRGB(210, 153, 34)
 			connectionState.Text = if not running then "Bridge polling is paused"
-				elseif lastPollAuthStatus ~= 0 then string.format("Token rejected (HTTP %d) — re-run setup.py", lastPollAuthStatus)
-				elseif pollIpBlocked then "HttpService blocks literal IPs — use http://localhost:<port>"
-				elseif pollFailures > 0 then string.format("Bridge unreachable — %d polls failing (check %s)", pollFailures, BRIDGE_URL)
+				elseif lastPollAuthStatus ~= 0 then string.format("Token rejected (HTTP %d): re-run setup.py", lastPollAuthStatus)
+				elseif pollIpBlocked then "HttpService blocks literal IPs: use http://localhost:<port>"
+				elseif pollFailures > 0 then string.format("Bridge unreachable: %d polls failing (check %s)", pollFailures, BRIDGE_URL)
 				else "Bridge polling is active"
 			connectionState.TextColor3 = if running and pollFailures == 0 then Color3.fromRGB(196, 214, 226)
 				elseif running then Color3.fromRGB(232, 116, 98)

@@ -6,7 +6,9 @@
 - Property-name suggestions (EL4CTEO/rbx-studio-mcp pattern): a failed
   `set_properties` key like `Anchorred` comes back with `Anchored` attached.
 - Tunnel doctor: `GET /api/tunnel` gains a secret-free exposure checklist
-  (credential, binary, named token, public health, CORS, gate posture).
+  (credential, binary, named token, public health, CORS, gate posture), a
+  transport-limits check (a Cloudflare Quick Tunnel has no SSE and a 200
+  in-flight cap) and the child's own metrics channel (`/ready`, `/quicktunnel`).
 
 Dispatcher-level tests use a stub client, so no Studio peer or port is needed.
 """
@@ -231,6 +233,378 @@ class TestTunnelDoctor(unittest.TestCase):
         self.assertIn("urlStability", checks)
         self.assertEqual(checks["urlStability"]["status"], "warn")
         self.assertIn("rotates", checks["urlStability"]["detail"])
+
+
+class _FakeChild:
+    """Stands in for a live cloudflared process: only `poll` is inspected."""
+
+    pid = 4242
+
+    def poll(self):
+        return None
+
+
+class TestTunnelMetricsChannel(unittest.TestCase):
+    """cloudflared's own routes replace guessing edge state from log lines.
+
+    `/ready` answers `{"readyConnections": N}` (503 with 0 while unconnected) and
+    `/quicktunnel` answers `{"hostname": "..."}`. Both are read from the loopback
+    metrics server the supervisor pins with `--metrics`.
+    """
+
+    NAMED_TOKEN = "eyJhIjoiY2Y4ZjQxY2EiLCJ0IjoiYWJjZGVmIn0="
+
+    def _manager(self, **kwargs):
+        import tunnel_manager
+        tmp = tempfile.mkdtemp(prefix="arena-tunnel-metrics-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        flavor = kwargs.pop("flavor", "cloudflared")
+        kwargs.setdefault("binary", sys.executable)
+        kwargs.setdefault("state_dir", tmp)
+        tunnel = tunnel_manager.TunnelManager(port=8077, flavor=flavor, **kwargs)
+        # `_detect()` resolves a PATH binary and these unit tests never spawn one,
+        # so set the resolved pair directly.
+        tunnel.flavor = flavor
+        tunnel.binary = sys.executable
+        return tunnel_manager, tunnel
+
+    def _attach(self, tunnel):
+        child = _FakeChild()
+        tunnel.metrics_port = 20241
+        tunnel._proc = child
+        tunnel._last_metrics_poll = 0.0
+        return child
+
+    def test_cloudflared_command_pins_metrics_and_short_grace_period(self):
+        _module, tunnel = self._manager()
+        tunnel.grace_period = "12s"
+        cmd = tunnel._command()
+        self.assertIn("--metrics", cmd)
+        endpoint = cmd[cmd.index("--metrics") + 1]
+        self.assertTrue(endpoint.startswith("127.0.0.1:"), endpoint)
+        self.assertEqual(cmd[cmd.index("--grace-period") + 1], "12s")
+        # Quick tunnels still get their --url; the new flags are additive.
+        self.assertIn("--url", cmd)
+        # ... and a named connector keeps `run --token`, never `--url`.
+        _module, named = self._manager(named_token=self.NAMED_TOKEN)
+        named_cmd = named._command()
+        self.assertIn("run", named_cmd)
+        self.assertIn("--token", named_cmd)
+        self.assertNotIn("--url", named_cmd)
+        self.assertIn("--metrics", named_cmd)
+
+    def test_metrics_and_edge_flags_are_opt_out_and_validated(self):
+        module, tunnel = self._manager()
+        tunnel.metrics_enabled = False
+        self.assertNotIn("--metrics", tunnel._command())
+        with mock.patch.dict(os.environ, {module.GRACE_PERIOD_ENV: "soon"}, clear=False):
+            self.assertEqual(module._env_grace_period(), module.DEFAULT_GRACE_PERIOD)
+        with mock.patch.dict(os.environ, {module.GRACE_PERIOD_ENV: "45s"}, clear=False):
+            self.assertEqual(module._env_grace_period(), "45s")
+        with mock.patch.dict(os.environ, {module.EDGE_IP_VERSION_ENV: "6"}, clear=False):
+            self.assertEqual(module._env_edge_ip_version(), "6")
+            tunnel.edge_ip_version = "6"
+            cmd = tunnel._command()
+            self.assertEqual(cmd[cmd.index("--edge-ip-version") + 1], "6")
+        with mock.patch.dict(os.environ, {module.EDGE_IP_VERSION_ENV: "7"}, clear=False):
+            self.assertIsNone(module._env_edge_ip_version())
+        tunnel.edge_ip_version = None
+        self.assertNotIn("--edge-ip-version", tunnel._command())
+
+    def test_ready_route_reports_edge_connections_without_log_lines(self):
+        module, tunnel = self._manager()
+        child = self._attach(tunnel)
+        tunnel.state = "starting"
+
+        def fake_json(url, timeout=None):
+            if url.endswith("/ready"):
+                return {"status": 200, "readyConnections": 3, "connectorId": "conn-1"}
+            return {"hostname": ""}
+
+        with mock.patch.object(module, "_local_json", side_effect=fake_json):
+            tunnel._poll_child_metrics(child)
+        status = tunnel.status()
+        self.assertEqual(status["metrics"]["readyConnections"], 3)
+        self.assertTrue(status["metrics"]["ready"])
+        self.assertEqual(status["metrics"]["connectorId"], "conn-1")
+        self.assertEqual(status["edgeConnections"], 3)
+        self.assertEqual(status["edgeConnectionsSource"], "metrics")
+        self.assertEqual(status["metrics"]["endpoint"], "http://127.0.0.1:20241")
+
+    def test_unconnected_ready_route_is_not_read_as_success(self):
+        module, tunnel = self._manager()
+        child = self._attach(tunnel)
+        tunnel.state = "starting"
+
+        def fake_json(url, timeout=None):
+            if url.endswith("/ready"):
+                return {"status": 503, "readyConnections": 0}
+            return {"hostname": ""}
+
+        with mock.patch.object(module, "_local_json", side_effect=fake_json):
+            tunnel._poll_child_metrics(child)
+        status = tunnel.status()
+        self.assertFalse(status["metrics"]["ready"])
+        self.assertEqual(status["metrics"]["readyConnections"], 0)
+        self.assertEqual(status["edgeConnections"], 0)
+        self.assertNotEqual(status["state"], "online")
+
+    def test_dead_metrics_route_is_a_note_not_a_tunnel_failure(self):
+        module, tunnel = self._manager()
+        child = self._attach(tunnel)
+        with mock.patch.object(module, "_local_json", return_value=None):
+            for _ in range(3):
+                tunnel._last_metrics_poll = 0.0
+                tunnel._poll_child_metrics(child)
+        self.assertEqual(tunnel.metrics["polls"], 0)
+        self.assertEqual(tunnel.metrics["failures"], 3)
+        warnings = tunnel.status()["warnings"]
+        self.assertTrue(any("metrics server is not answering" in w for w in warnings))
+        # Fallback behaviour: the supervisor itself is not in an error state.
+        self.assertNotEqual(tunnel.status()["state"], "error")
+
+    def test_quicktunnel_hostname_is_only_a_health_gated_candidate(self):
+        module, tunnel = self._manager()
+        child = self._attach(tunnel)
+        tunnel.state = "starting"
+
+        def fake_json(url, timeout=None):
+            if url.endswith("/quicktunnel"):
+                return {"hostname": "metrics-gated-test.trycloudflare.com"}
+            return {"status": 503, "readyConnections": 0}
+
+        seen = []
+        with mock.patch.object(module, "_local_json", side_effect=fake_json), \
+                mock.patch.object(tunnel, "_set_url",
+                                  side_effect=lambda url, source_proc=None: seen.append((url, source_proc))):
+            tunnel._poll_child_metrics(child)
+        self.assertEqual(seen, [("https://metrics-gated-test.trycloudflare.com", child)])
+        # The structured path feeds the same candidate gate, so nothing is published or logged.
+        status = tunnel.status()
+        self.assertIsNone(status["publicUrl"])
+        self.assertNotIn("metrics-gated-test", json.dumps(status))
+
+    def test_ready_route_body_is_parsed_even_when_it_answers_503(self):
+        """`/ready` uses 503 to say "not connected yet", and that body still counts."""
+        import http.server
+        import threading
+        import tunnel_manager
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 - http.server's interface
+                if self.path == "/ready":
+                    body = json.dumps({"status": 503, "readyConnections": 0}).encode("utf-8")
+                    self.send_response(503)
+                else:
+                    body = json.dumps({"hostname": "parse-check.trycloudflare.com"}).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                return
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        ready = tunnel_manager._local_json(f"http://127.0.0.1:{port}/ready")
+        self.assertEqual(ready["readyConnections"], 0)
+        quick = tunnel_manager._local_json(f"http://127.0.0.1:{port}/quicktunnel")
+        self.assertEqual(quick["hostname"], "parse-check.trycloudflare.com")
+        # A closed port is "no channel", never an exception in the supervisor loop.
+        self.assertIsNone(tunnel_manager._local_json("http://127.0.0.1:1/ready", timeout=0.5))
+
+    def test_named_connector_goes_online_from_ready_route(self):
+        module, tunnel = self._manager(named_token=self.NAMED_TOKEN)
+        child = self._attach(tunnel)
+        tunnel.state = "starting"
+        with mock.patch.object(module, "_local_json",
+                              return_value={"status": 200, "readyConnections": 4}):
+            tunnel._poll_child_metrics(child)
+        status = tunnel.status()
+        self.assertEqual(status["state"], "online")
+        self.assertEqual(status["edgeConnections"], 4)
+        self.assertIsNone(status["publicUrl"])
+
+
+class TestTunnelMetricsIntegration(unittest.TestCase):
+    """End to end through the supervisor: a real metrics server on loopback.
+
+    The fake `cloudflared` prints nothing at all, so the only way this bridge can
+    learn a hostname is the structured `/quicktunnel` route. Promotion still has
+    to pass the public `/api/health` version check, which the dispatcher mocks.
+    """
+
+    def test_supervisor_promotes_a_metrics_discovered_hostname(self):
+        import socket
+        import time
+        import tunnel_manager
+        from _version import VERSION
+
+        host = "metrics-integration.trycloudflare.com"
+        tmp = tempfile.mkdtemp(prefix="arena-metrics-e2e-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        metrics_port = probe.getsockname()[1]
+        probe.close()
+
+        fake = pathlib.Path(tmp) / "fake-cloudflared-metrics"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "args = sys.argv\n"
+            "port = int(args[args.index('--metrics') + 1].rsplit(':', 1)[1])\n"
+            "class Handler(BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/ready':\n"
+            "            body = {'status': 200, 'readyConnections': 2, 'connectorId': 'itest'}\n"
+            "        else:\n"
+            "            body = {'hostname': '" + host + "'}\n"
+            "        raw = json.dumps(body).encode('utf-8')\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Type', 'application/json')\n"
+            "        self.send_header('Content-Length', str(len(raw)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(raw)\n"
+            "    def log_message(self, *args):\n"
+            "        return\n"
+            "print('INF metrics-only fake connector', flush=True)\n"
+            "HTTPServer(('127.0.0.1', port), Handler).serve_forever()\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+
+        class HealthResponse:
+            status = 200
+
+            def read(self):
+                return json.dumps({"ok": True, "version": VERSION}).encode("utf-8")
+
+            def geturl(self):
+                return None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        tunnel = tunnel_manager.TunnelManager(
+            port=8077, binary=str(fake), flavor="cloudflared", state_dir=tmp,
+            health_interval=3600,
+        )
+        tunnel.metrics_port = metrics_port
+        real_urlopen = tunnel_manager.urllib.request.urlopen
+
+        def dispatcher(request, *args, **kwargs):
+            url = getattr(request, "full_url", str(request))
+            if host in url:
+                return HealthResponse()
+            return real_urlopen(request, *args, **kwargs)
+
+        try:
+            with mock.patch.object(tunnel_manager.urllib.request, "urlopen",
+                                   side_effect=dispatcher):
+                tunnel.start()
+                deadline = time.time() + 20
+                while time.time() < deadline and tunnel.status()["state"] != "online":
+                    time.sleep(0.1)
+                status = tunnel.status()
+        finally:
+            tunnel.stop()
+        self.assertEqual(status["state"], "online",
+                         f"metrics-only discovery failed: {status.get('lastError')}")
+        self.assertEqual(status["publicUrl"], "https://" + host)
+        self.assertEqual(status["edgeConnectionsSource"], "metrics")
+        self.assertEqual(status["metrics"]["readyConnections"], 2)
+        self.assertEqual(status["metrics"]["connectorId"], "itest")
+
+
+class TestTunnelTransportLimits(unittest.TestCase):
+    """The endpoint's documented capabilities, not just whether it answers."""
+
+    NAMED_TOKEN = TestTunnelMetricsChannel.NAMED_TOKEN
+
+    def _manager(self, **kwargs):
+        import tunnel_manager
+        tmp = tempfile.mkdtemp(prefix="arena-tunnel-limits-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        flavor = kwargs.pop("flavor", "cloudflared")
+        kwargs.setdefault("binary", sys.executable)
+        kwargs.setdefault("state_dir", tmp)
+        tunnel = tunnel_manager.TunnelManager(port=8077, flavor=flavor, **kwargs)
+        tunnel.flavor = flavor
+        tunnel.binary = sys.executable
+        return tunnel
+
+    def test_quick_tunnel_reports_documented_limits(self):
+        tunnel = self._manager()
+        status = tunnel.status()
+        self.assertTrue(status["quickTunnel"])
+        limits = status["limits"]
+        self.assertFalse(limits["sse"])
+        self.assertEqual(limits["maxInFlightRequests"], 200)
+        self.assertFalse(limits["stableHostname"])
+        self.assertFalse(limits["uptimeGuarantee"])
+        self.assertIn("trycloudflare", limits["documented"])
+        self.assertTrue(status["warnings"])
+        self.assertIn("Server-Sent Events", status["warnings"][0])
+        self.assertIn("named tunnel", status["warnings"][0])
+
+    def test_named_and_ngrok_tunnels_do_not_claim_quick_tunnel_limits(self):
+        named = self._manager(named_token=self.NAMED_TOKEN)
+        status = named.status()
+        self.assertFalse(status["quickTunnel"])
+        self.assertEqual(status["limits"]["provider"], "cloudflare-named")
+        self.assertTrue(status["limits"]["sse"])
+        self.assertEqual(status["warnings"], [])
+
+        ngrok = self._manager(flavor="ngrok")
+        ngrok_status = ngrok.status()
+        self.assertEqual(ngrok_status["limits"]["provider"], "ngrok")
+        self.assertFalse(ngrok_status["quickTunnel"])
+
+        external = self._manager(public_url="https://mcp.example.com")
+        external_status = external.status()
+        self.assertEqual(external_status["limits"]["provider"], "external")
+        self.assertIsNone(external_status["limits"]["sse"])
+
+        # Nothing requested and nothing detected: claim no provider's limits.
+        idle = self._manager(flavor="auto")
+        self.assertEqual(idle.status()["limits"]["provider"], "none")
+
+    def test_doctor_warns_about_quick_tunnel_transport_limits(self):
+        import server as bridge_server
+        tmp = tempfile.mkdtemp(prefix="arena-doctor-limits-")
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        state = bridge_server.BridgeState(token="doctor-limits-token", state_dir=tmp)
+        state.tunnel.flavor = "cloudflared"
+        state.tunnel.state = "online"
+        state.tunnel.public_url = "https://limits-check.trycloudflare.com"
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.6.2)"})
+        checks = {c["id"]: c for c in state.tunnel_report()["doctor"]["checks"]}
+        self.assertIn("tunnelLimits", checks)
+        self.assertEqual(checks["tunnelLimits"]["status"], "warn")
+        detail = checks["tunnelLimits"]["detail"]
+        self.assertIn("Server-Sent Events", detail)
+        self.assertIn("200", detail)
+        self.assertIn("named tunnel", detail)
+        # A warning never echoes the endpoint it is warning about.
+        self.assertNotIn("limits-check", json.dumps(checks["tunnelLimits"]))
+
+        named_state = bridge_server.BridgeState(token="doctor-limits-token",
+                                                state_dir=tmp + "-named")
+        self.addCleanup(lambda: shutil.rmtree(tmp + "-named", ignore_errors=True))
+        named_state.tunnel.flavor = "cloudflared"
+        named_state.tunnel.named_token = self.NAMED_TOKEN
+        named_checks = {c["id"]: c for c in named_state.tunnel_report()["doctor"]["checks"]}
+        self.assertEqual(named_checks["tunnelLimits"]["status"], "pass")
 
 
 class TestToolsetsAndPresets(unittest.TestCase):
