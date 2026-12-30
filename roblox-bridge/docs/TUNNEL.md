@@ -96,6 +96,69 @@ with the token in `TUNNEL_TOKEN` so it never reaches argv.
 The composed command is `cloudflared tunnel --no-autoupdate --metrics … run --token …`.
 `--url` is a quick-tunnel flag and is never added to a named connector.
 
+### No domain, and the Quick Tunnel is not carrying the traffic
+
+A named tunnel needs a hostname in a zone you control, so "no domain" rules it
+out. The Quick Tunnel fills that gap only for plain request/response and only
+while it is lucky: no SSE, a new name on every run, provisioning rate limits.
+Three paths work without buying a domain.
+
+| Path | Hostname you get | Stable across restarts | SSE | Who runs it |
+|---|---|---|---|---|
+| ngrok free dev domain | `your-name.ngrok-free.app` (assigned to the account, reused automatically) | yes | yes | the bridge (`--tunnel-flavor ngrok`) |
+| Tailscale Funnel | `<machine>.<tailnet>.ts.net` | yes | yes | you (`tailscale funnel`), bridge reports it |
+| Cloudflare Quick Tunnel | random `*.trycloudflare.com` | no | no | the bridge |
+
+**ngrok, the managed path** (fewest moving parts, and the supervisor restarts
+the connector and re-reads the URL like it does for cloudflared):
+
+```powershell
+winget install --id ngrok.ngrok          # or https://ngrok.com/download
+ngrok config add-authtoken <token>       # dashboard.ngrok.com -> Your Authtoken, once per machine
+cd roblox-bridge
+python setup.py --tunnel --tunnel-flavor ngrok
+```
+
+The free plan includes exactly one dev domain; `ngrok http` reuses it every run,
+so the MCP URL survives restarts. Quotas: 1 GB out and 20,000 requests a month,
+3 online endpoints, 4,000 requests/min. A browser opening the Control Center
+also meets ngrok's interstitial page once per domain per 7 days (click Visit);
+API traffic, including MCP, is not affected. Without `ngrok config
+add-authtoken` the child exits with `ERR_NGROK_4018` and `/api/tunnel` shows
+`state=error` with that line in `logTail`.
+
+**Tailscale Funnel, the unmanaged path** (free on every Tailscale plan, no
+domain, TLS terminated on your machine):
+
+```powershell
+winget install Tailscale.Tailscale        # sign in; enable HTTPS certs and Funnel in the admin console
+cd roblox-bridge
+python setup.py --public-url https://<machine>.<tailnet>.ts.net
+# in another window:
+tailscale funnel 8077
+```
+
+Funnel listens only on 443/8443/10000 and only over TLS, needs MagicDNS plus the
+`funnel` node attribute (the CLI offers to add it), and public DNS can take ten
+minutes on a fresh tailnet. `--public-url` is report-only: the bridge publishes
+the URL as given and does not health-gate it, so verify it yourself with
+`Invoke-RestMethod https://<machine>.<tailnet>.ts.net/api/health`.
+
+**If the Quick Tunnel worked before and now fails right after a named-tunnel
+attempt**, look for `%USERPROFILE%\.cloudflared\config.yaml` (Linux/macOS:
+`~/.cloudflared/config.yaml`). Cloudflare documents that a config file makes
+quick tunnels stop working; rename it (the named tunnel does not need it, its
+token carries the routing) and retry. The same symptom appears when UDP 7844 is
+blocked: `--tunnel-protocol http2` is the
+fallback, and if that is blocked too, no Cloudflare path works from that network
+and ngrok or Funnel is the answer.
+
+**One failure no tunnel fixes:** a client whose egress is an allowlist
+(`CONNECT.md` §5 — an Arena sandbox that may only reach GitHub/PyPI/npm) fails
+at the TLS ClientHello for `*.trycloudflare.com`, `*.ngrok-free.app` and
+`*.ts.net` alike. If that is where the request comes from, use the GitHub relay
+(`gh_relay.py`) or the virtual Studio (`sandbox_up.py`) instead of a tunnel.
+
 ---
 
 ## 3. The child's own metrics channel (what changed, and why)
