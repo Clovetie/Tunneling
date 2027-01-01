@@ -10,6 +10,10 @@ tunnel_manager.py — Supervised public tunnel for the Arena Roblox Studio bridg
     when UDP 7844 is blocked by corporate/container/Windows firewalls,
   * scrapes quick-tunnel URLs from stdout AND recognizes named-tunnel edge
     registrations (`cloudflared tunnel run --token ...`),
+  * asks the child's own metrics server (`--metrics 127.0.0.1:<port>`) for
+    structured truth where the provider supports it: `/quicktunnel` returns the
+    assigned quick-tunnel hostname and `/ready` returns `readyConnections` plus a
+    connector id, so edge state no longer depends on a log line matching a regex,
   * keeps each scraped hostname as an internal candidate until its public
     `/api/health` returns HTTP 200, `{"ok": true}`, and this exact bridge version;
     only verified URLs become `publicUrl`, MCP endpoints, or persisted history,
@@ -21,6 +25,10 @@ tunnel_manager.py — Supervised public tunnel for the Arena Roblox Studio bridg
     the in-memory `logTail` shown by the dashboard,
   * never leaks dead quick-tunnel URLs from prior sessions as active `publicUrl`,
   * reports LAN URLs so phones/tablets on the same Wi-Fi can reach the dashboard,
+  * names the documented transport limits of the tunnel it is running (a
+    Cloudflare Quick Tunnel has no Server-Sent Events, a 200 in-flight request
+    cap and no uptime guarantee), so an endpoint that "works" is not handed out
+    as if it supported MCP streaming,
   * exposes everything as JSON for `GET /api/tunnel` and the Control Center.
 
 Zero dependencies; works on Windows, macOS and Linux.
@@ -41,7 +49,7 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-TUNNEL_VERSION = "7.5.0"
+from _version import VERSION as TUNNEL_VERSION  # noqa: F401 (single source; see _version.py)
 DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "bridge_state"
 
 CLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9][a-z0-9-]*\.trycloudflare\.com", re.I)
@@ -177,6 +185,140 @@ RATE_LIMIT_MESSAGE = (
     "avoid repeated restarts. For a stable endpoint, configure a named tunnel."
 )
 
+# -- child metrics channel -------------------------------------------------
+# cloudflared starts a Prometheus/metrics HTTP server on `--metrics <ip:port>`
+# (default: the first free port in 20241-20245). Two routes on it are the
+# structured version of what `_read_output` has to infer from log text:
+#   GET /ready       200 {"status":200,"readyConnections":4,"connectorId":"..."}
+#                    503 {"status":503,"readyConnections":0,...} while unconnected
+#   GET /quicktunnel {"hostname":"quiet-marble-otter.trycloudflare.com"} ("" until assigned)
+# An explicit port is pinned per child so two bridges on one machine cannot read
+# each other's connector. Parsing stays optional: any failure falls back to the
+# stdout scraping that shipped before this channel existed.
+METRICS_ENV = "BRIDGE_TUNNEL_METRICS"
+METRICS_PORT_RANGE = (20241, 20242, 20243, 20244, 20245)
+METRICS_POLL_INTERVAL = 2.0
+METRICS_TIMEOUT = 2.0
+GRACE_PERIOD_ENV = "BRIDGE_TUNNEL_GRACE_PERIOD"
+DEFAULT_GRACE_PERIOD = "5s"
+EDGE_IP_VERSION_ENV = "BRIDGE_TUNNEL_EDGE_IP_VERSION"
+GRACE_PERIOD_RE = re.compile(r"^[0-9]{1,3}(?:ms|s|m)$")
+
+# Documented provider limits, quoted from Cloudflare's Quick Tunnels page
+# (https://developers.cloudflare.com/cloudflare-one/networks/connectors/
+# cloudflare-tunnel/do-more-with-tunnels/trycloudflare/). These are capabilities
+# of the endpoint an operator is about to hand to an agent, not opinions about it.
+QUICK_TUNNEL_DOC = (
+    "https://developers.cloudflare.com/cloudflare-one/networks/connectors/"
+    "cloudflare-tunnel/do-more-with-tunnels/trycloudflare/"
+)
+QUICK_TUNNEL_LIMITS = {
+    "provider": "cloudflare-quick",
+    "sse": False,
+    "maxInFlightRequests": 200,
+    "stableHostname": False,
+    "uptimeGuarantee": False,
+    "documented": QUICK_TUNNEL_DOC,
+}
+NAMED_TUNNEL_LIMITS = {
+    "provider": "cloudflare-named",
+    "sse": True,
+    "maxInFlightRequests": None,
+    "stableHostname": True,
+    "uptimeGuarantee": None,
+    "documented": QUICK_TUNNEL_DOC,
+}
+NGROK_LIMITS = {
+    "provider": "ngrok",
+    "sse": True,
+    "maxInFlightRequests": None,
+    "stableHostname": None,
+    "uptimeGuarantee": None,
+    "documented": "https://ngrok.com/docs/agent/api",
+}
+NONE_LIMITS = {
+    "provider": "none",
+    "sse": None,
+    "maxInFlightRequests": None,
+    "stableHostname": None,
+    "uptimeGuarantee": None,
+    "documented": None,
+}
+EXTERNAL_LIMITS = {
+    "provider": "external",
+    "sse": None,
+    "maxInFlightRequests": None,
+    "stableHostname": None,
+    "uptimeGuarantee": None,
+    "documented": None,
+}
+
+QUICK_TUNNEL_WARNING = (
+    "Cloudflare Quick Tunnel limits: no Server-Sent Events, 200 in-flight requests, "
+    "no uptime guarantee, and a new hostname on every restart. MCP SSE streams, "
+    "/api/events, chat live updates and any long-lived stream will stall on this URL. "
+    "Use a named tunnel (--tunnel-token plus --tunnel-name) for anything a remote "
+    "agent depends on."
+)
+
+
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+def _env_grace_period(default: str = DEFAULT_GRACE_PERIOD) -> str:
+    raw = (os.environ.get(GRACE_PERIOD_ENV) or "").strip()
+    return raw if GRACE_PERIOD_RE.match(raw) else default
+
+
+def _env_edge_ip_version():
+    raw = (os.environ.get(EDGE_IP_VERSION_ENV) or "").strip().lower()
+    return raw if raw in ("4", "6", "auto") else None
+
+
+def _port_available(port: int) -> bool:
+    """True when this machine can bind `port` on loopback right now."""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def _local_json(url: str, timeout: float = METRICS_TIMEOUT):
+    """GET JSON from a loopback metrics route. Never raises, never logs a secret.
+
+    `/ready` answers 503 while the connector is unconnected, and that body still
+    carries `readyConnections: 0`, so an HTTP error is a valid answer here.
+    """
+    def parse(raw):
+        try:
+            value = json.loads(raw.decode("utf-8", "replace"))
+        except (ValueError, AttributeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    try:
+        with urllib.request.urlopen(
+            urllib.request.Request(url, headers={"Accept": "application/json"}),
+            timeout=timeout,
+        ) as response:
+            return parse(response.read())
+    except urllib.error.HTTPError as exc:
+        try:
+            return parse(exc.read())
+        except OSError:
+            return None
+    except Exception:  # noqa: BLE001 - a metrics route is optional infrastructure
+        return None
+
 
 def _env_float(name: str, default: float, low: float, high: float) -> float:
     raw = (os.environ.get(name) or "").strip()
@@ -249,6 +391,29 @@ class TunnelManager:
         self._proc = None
         self.flavor = None
         self.binary = None
+        # Structured child telemetry (`--metrics`). Pinned per child, so a stale
+        # port from a superseded process can never be read as the current one.
+        self.metrics_enabled = _env_flag(METRICS_ENV, True)
+        self.metrics_port = None
+        self.metrics = {
+            "enabled": self.metrics_enabled,
+            "endpoint": None,
+            "ready": None,
+            "readyConnections": None,
+            "connectorId": None,
+            "lastPoll": None,
+            "polls": 0,
+            "failures": 0,
+            "source": "stdout",
+        }
+        self._last_metrics_poll = 0.0
+        # cloudflared's default graceful-shutdown window is 30 s, which made every
+        # restart wait out the supervisor's 5 s terminate window. 5 s drains normal
+        # in-flight work and keeps a restart responsive; override if you need more.
+        self.grace_period = _env_grace_period()
+        # cloudflared >= 2026.5 resolves the edge over IPv6 first by default; an
+        # IPv4-only egress network stalls there. Pin it when that is your network.
+        self.edge_ip_version = _env_edge_ip_version()
         # `start()` is called both by `--tunnel` and by an explicit operator action.
         # Telling "nobody asked for a tunnel" apart from "asked, but it could not
         # start" is what makes a no-op explainable instead of silent.
@@ -365,12 +530,50 @@ class TunnelManager:
             return self._fallback_protocol
         return "auto"
 
+    def _claim_metrics_port(self):
+        """Reserve the loopback port this child will serve `/ready` and `/quicktunnel` on.
+
+        Preference order: the documented cloudflared range, then an ephemeral
+        port. The socket is closed immediately, so this is a best-effort probe
+        rather than a lock; a collision only costs the metrics channel (the
+        supervisor keeps working from stdout, and a candidate URL still has to
+        pass public health verification).
+        """
+        if not self.metrics_enabled or self.flavor != "cloudflared":
+            return None
+        for port in METRICS_PORT_RANGE:
+            if _port_available(port):
+                return port
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
+        except OSError:
+            return None
+        finally:
+            probe.close()
+
+    def _child_args(self) -> list:
+        """Flags that stay the same for quick and named cloudflared connectors."""
+        args = []
+        if self.metrics_enabled and self.flavor == "cloudflared":
+            if self.metrics_port is None:
+                self.metrics_port = self._claim_metrics_port()
+            if self.metrics_port:
+                args += ["--metrics", f"127.0.0.1:{self.metrics_port}"]
+        if self.flavor == "cloudflared" and self.grace_period:
+            args += ["--grace-period", self.grace_period]
+        if self.flavor == "cloudflared" and self.edge_ip_version:
+            args += ["--edge-ip-version", self.edge_ip_version]
+        return args
+
     def _command(self) -> list:
         if not self.binary:
             raise RuntimeError("No tunnel binary available")
         if self.flavor == "cloudflared":
             proto = self._effective_protocol()
             proto_args = ["--protocol", proto] if proto in ("http2", "quic") else []
+            extra = self._child_args()
             if self.named_token:
                 # Named tunnel: the ingress/hostname config lives in Cloudflare;
                 # `--url` is only valid for quick tunnels.
@@ -378,31 +581,73 @@ class TunnelManager:
                 if not ok:
                     raise RuntimeError(f"Invalid Cloudflare tunnel token: {reason}")
                 return [
-                    self.binary, "tunnel", "--no-autoupdate", *proto_args,
+                    self.binary, "tunnel", "--no-autoupdate", *proto_args, *extra,
                     "run", "--token", self.named_token,
                 ]
             return [
                 self.binary, "tunnel", "--url", self.local_url,
-                "--no-autoupdate", *proto_args,
+                "--no-autoupdate", *proto_args, *extra,
             ]
         if self.flavor == "ngrok":
             return [self.binary, "http", str(self.port), "--log", "stdout", "--log-format", "logfmt"]
         raise RuntimeError(f"Unsupported tunnel flavor: {self.flavor}")
 
     def _detect(self):
-        flavor, path = find_tunnel_binary(self.binary_arg)
-        if not flavor and self.requested_flavor in ("cloudflared", "ngrok"):
-            found = shutil.which(self.requested_flavor)
-            if found:
-                flavor, path = self.requested_flavor, found
+        """Resolve (flavor, binary) so the two always name the same provider.
+
+        An explicit `--tunnel-flavor` used to keep its label while `binary` fell
+        back to whatever else was installed: `--tunnel-flavor ngrok` on a machine
+        with only cloudflared produced the *flavor* ngrok and the *binary*
+        cloudflared.exe, so the supervisor ran `cloudflared.exe http 8077 --log
+        stdout`, the child died, and the console blamed ngrok for a command it
+        never ran. A requested flavor now means that binary or nothing.
+        """
+        requested = self.requested_flavor if self.requested_flavor in ("cloudflared", "ngrok") else None
+        if self.binary_arg:
+            # An explicit path wins over PATH: it is what will actually execute.
+            # Its flavor comes from the file name when that name names a provider
+            # (so `--tunnel-flavor ngrok --tunnel-binary ...\cloudflared.exe` cannot
+            # run cloudflared with ngrok's arguments); a renamed wrapper keeps the
+            # flavour that was asked for, which is how tests and pinned builds work.
+            flavor, path = find_tunnel_binary(self.binary_arg)
+            name = Path(str(self.binary_arg)).name.lower()
+            if requested and not ("cloudflared" in name or "ngrok" in name):
+                flavor = requested
+        elif requested:
+            path = shutil.which(requested)
+            flavor = requested if path else None
+        else:
+            flavor, path = find_tunnel_binary(None)
         with self.lock:
-            self.flavor = (
-                flavor
-                if not self.requested_flavor or self.requested_flavor == "auto"
-                else (self.requested_flavor if path else flavor)
-            )
+            self.flavor = flavor
             self.binary = path
         return bool(path)
+
+    def _missing_binary_reason(self) -> str:
+        """Say which provider is missing, and what else this machine already has."""
+        requested = self.requested_flavor if self.requested_flavor in ("cloudflared", "ngrok") else None
+        if not requested:
+            return (
+                "No tunnel binary found on PATH. Install cloudflared or ngrok, "
+                "or pass BRIDGE_PUBLIC_URL for a tunnel you run yourself."
+            )
+        # Keep the label so the install hints and capability report describe the
+        # provider that was actually asked for.
+        with self.lock:
+            self.flavor = requested
+        other_flavor, other_path = find_tunnel_binary(None)
+        if other_flavor and other_flavor != requested and other_path:
+            return (
+                f"Tunnel provider '{requested}' is not on PATH, so no public URL can appear. "
+                f"{other_flavor} is installed at {other_path}: drop --tunnel-flavor {requested} "
+                f"to use it, or install {requested} and open a NEW terminal (a winget install "
+                "only updates PATH for new windows)."
+            )
+        return (
+            f"Tunnel provider '{requested}' is not on PATH. Install it and open a NEW terminal "
+            "(a winget install only updates PATH for new windows), or pass BRIDGE_PUBLIC_URL "
+            "for a tunnel you run yourself."
+        )
 
     def available(self) -> bool:
         return self.binary is not None or shutil.which(self.binary_arg or "") is not None
@@ -441,10 +686,8 @@ class TunnelManager:
                     return self.status()
             if not self._detect():
                 self.state = "unavailable"
-                self.last_error = (
-                    "No tunnel binary found on PATH. Install cloudflared or ngrok, "
-                    "or pass BRIDGE_PUBLIC_URL for a tunnel you run yourself."
-                )
+                self.last_error = self._missing_binary_reason()
+                self._append_log_unlocked("[supervisor] " + self.last_error)
                 return self.status()
             self.stop_event.clear()
             now = _now()
@@ -486,6 +729,11 @@ class TunnelManager:
             self.proc_pid = None
             self.edge_connections = 0
             self.active_protocol = None
+            self.metrics_port = None
+            self.metrics.update({
+                "endpoint": None, "ready": None, "readyConnections": None,
+                "connectorId": None, "source": "stdout",
+            })
             self._next_retry_at = None
             if self._cooldown_until and self._cooldown_until <= _now():
                 self._cooldown_until = None
@@ -537,6 +785,15 @@ class TunnelManager:
             with self.lock:
                 self._cooldown_until = None
         while not self.stop_event.is_set():
+            # A new child means a new metrics port and a new connector: anything
+            # remembered about the previous one would be a wrong answer.
+            with self.lock:
+                self.metrics_port = None
+                self._last_metrics_poll = 0.0
+                self.metrics.update({
+                    "endpoint": None, "ready": None, "readyConnections": None,
+                    "connectorId": None, "source": "stdout",
+                })
             try:
                 cmd = self._command()
             except RuntimeError as exc:
@@ -586,6 +843,7 @@ class TunnelManager:
             while not self.stop_event.is_set() and proc.poll() is None:
                 if self.stop_event.wait(timeout=1.0):
                     break
+                self._poll_child_metrics(proc)
                 self._maybe_probe()
                 now = _now()
                 with self.lock:
@@ -654,6 +912,9 @@ class TunnelManager:
                 self._proc = None
                 self.proc_pid = None
                 self.edge_connections = 0
+                self.metrics_port = None
+                self.metrics.update({"endpoint": None, "ready": None,
+                                     "readyConnections": None, "source": "stdout"})
                 if (
                     self.flavor == "cloudflared"
                     and self.requested_protocol == "auto"
@@ -890,6 +1151,86 @@ class TunnelManager:
             threading.Thread(target=self._probe_once, name="tunnel-readiness-probe", daemon=True).start()
         return updated
 
+    def _poll_child_metrics(self, proc=None):
+        """Read the child's own `/ready` and `/quicktunnel` routes, when it has them.
+
+        This is the structured counterpart to `_read_output`: `readyConnections`
+        replaces counting `Registered tunnel connection` lines, and `hostname`
+        replaces scraping the printed URL. Both remain optional. A quick-tunnel
+        hostname discovered here is still only a *candidate*, so it cannot skip
+        the public `/api/health` verification that the stdout path also requires.
+        """
+        if self.flavor != "cloudflared" or not self.metrics_enabled:
+            return None
+        with self.lock:
+            port = self.metrics_port
+            if not port or self._proc is not proc or proc.poll() is not None:
+                return None
+            now = _now()
+            if now - self._last_metrics_poll < METRICS_POLL_INTERVAL:
+                return None
+            self._last_metrics_poll = now
+        ready = _local_json(f"http://127.0.0.1:{port}/ready")
+        quick = None
+        if not self.named_token:
+            quick = _local_json(f"http://127.0.0.1:{port}/quicktunnel")
+        if ready is None and quick is None:
+            with self.lock:
+                if self.metrics_port == port:
+                    self.metrics["failures"] = int(self.metrics.get("failures") or 0) + 1
+                    self.metrics["lastPoll"] = _now()
+            return None
+        hostname = None
+        connections = None
+        with self.lock:
+            if self.metrics_port != port:
+                return None
+            self.metrics["polls"] = int(self.metrics.get("polls") or 0) + 1
+            self.metrics["lastPoll"] = _now()
+            self.metrics["failures"] = 0
+            if ready is not None:
+                raw_connections = ready.get("readyConnections")
+                if isinstance(raw_connections, (int, float)) and not isinstance(raw_connections, bool):
+                    connections = max(0, int(raw_connections))
+                connector = ready.get("connectorId")
+                if isinstance(connector, str) and connector:
+                    self.metrics["connectorId"] = connector[:64]
+                status_code = ready.get("status")
+                self.metrics["ready"] = (
+                    connections > 0 if connections is not None
+                    else (status_code == 200 if isinstance(status_code, int) else None)
+                )
+                if connections is not None:
+                    self.metrics["readyConnections"] = connections
+                    self.metrics["source"] = "metrics"
+                    # The log line was a proxy for "the edge accepted us"; this is
+                    # the same fact from the process itself.
+                    self.edge_connections = connections
+                # A named connector never prints a hostname, so readiness is the
+                # only thing that can move it from "starting" to "online".
+                if (
+                    self.named_token
+                    and connections
+                    and self.state in ("starting", "reconnecting")
+                ):
+                    self.state = "online"
+                    self.online_at = self.online_at or _now()
+                    self.last_error = None
+                    self.last_error_code = None
+                    self._next_retry_at = None
+                    self._cooldown_until = None
+            if isinstance(quick, dict):
+                raw_host = quick.get("hostname")
+                if isinstance(raw_host, str) and raw_host.strip():
+                    hostname = raw_host.strip()
+            if hostname:
+                self.metrics["quickHostnameAssigned"] = True
+        if hostname:
+            url = normalize_public_hostname(hostname)
+            if url:
+                self._set_url(url, source_proc=proc)
+        return None
+
     def _maybe_probe(self):
         now = _now()
         schedule_probe = False
@@ -1118,6 +1459,76 @@ class TunnelManager:
 
     # -- reporting -----------------------------------------------------------
 
+    def _provider_flavor(self):
+        """The flavor in force, or the one that was explicitly requested.
+
+        `flavor` is only filled in by `_detect()`, so a report taken before the
+        first start would otherwise describe a cloudflared-only bridge as an
+        unknown external provider.
+        """
+        if self.flavor and self.flavor != "auto":
+            return self.flavor
+        requested = (self.requested_flavor or "auto").lower()
+        return requested if requested in ("cloudflared", "ngrok") else None
+
+    def quick_tunnel(self) -> bool:
+        """True when this supervisor is running a Cloudflare Quick Tunnel."""
+        return (
+            self._provider_flavor() == "cloudflared"
+            and not self.named_token
+            and not self.user_public_url
+        )
+
+    def capabilities(self) -> dict:
+        """What the endpoint being advertised can actually carry.
+
+        Read this before handing a URL to an agent: an SSE-dependent feature
+        (MCP stream responses, `/api/events`, chat live updates) cannot ride a
+        Cloudflare Quick Tunnel, which buffers `text/event-stream`.
+        """
+        if self.user_public_url:
+            return dict(EXTERNAL_LIMITS)
+        if self._provider_flavor() == "ngrok":
+            return dict(NGROK_LIMITS)
+        if self.quick_tunnel():
+            return dict(QUICK_TUNNEL_LIMITS)
+        if self.named_token:
+            limits = dict(NAMED_TUNNEL_LIMITS)
+            limits["stableHostname"] = bool(self.name)
+            return limits
+        # Nothing is configured yet: claim nothing rather than borrow a provider's
+        # limits that this bridge is not actually using.
+        return dict(NONE_LIMITS)
+
+    def warnings_unlocked(self) -> list:
+        """Plain-language notes an operator should read beside the public URL."""
+        out = []
+        if self.quick_tunnel():
+            out.append(QUICK_TUNNEL_WARNING)
+        name = str(self.name or "").strip().lower()
+        if name.endswith(("example.com", "example.org", "yourdomain.com")):
+            out.append(
+                "The configured tunnel hostname looks like the documentation placeholder. "
+                "Cloudflare only serves a hostname that has a Public Hostname route on this "
+                "tunnel, so the public health check will never pass until you pass the "
+                "hostname you actually routed."
+            )
+        metrics = self.metrics if isinstance(self.metrics, dict) else {}
+        if (
+            self.flavor == "cloudflared"
+            and self.metrics_enabled
+            and self.metrics_port
+            and metrics.get("polls") == 0
+            and int(metrics.get("failures") or 0) >= 3
+        ):
+            out.append(
+                "cloudflared's metrics server is not answering on "
+                f"127.0.0.1:{self.metrics_port}, so edge state is being read from "
+                "process output only. A firewall or a cloudflared build without "
+                "--metrics does this; the tunnel itself is unaffected."
+            )
+        return out
+
     def start_block_reason(self) -> str:
         """Why would `start()` be a no-op right now? Empty string when it is fine.
 
@@ -1161,6 +1572,11 @@ class TunnelManager:
             active_url = self.public_url if state in ("online", "degraded") else None
             uptime = round(now - self.online_at, 1) if self.online_at and state in ("online", "degraded") else 0
             lan = [f"http://{ip}:{self.port}" for ip in local_ip_addresses()]
+            metrics = dict(self.metrics)
+            metrics["enabled"] = bool(self.metrics_enabled and self.flavor == "cloudflared")
+            metrics["endpoint"] = (
+                f"http://127.0.0.1:{self.metrics_port}" if self.metrics_port else None
+            )
             named_hint = None
             if self.named_token and state == "online" and not active_url:
                 named_hint = (
@@ -1196,7 +1612,14 @@ class TunnelManager:
                 ),
                 "healthEndpoint": f"{active_url}/api/health" if active_url else None,
                 "edgeConnections": self.edge_connections,
+                "edgeConnectionsSource": metrics.get("source") or "stdout",
                 "edgeLocations": sorted(self.edge_locations),
+                "metrics": metrics,
+                "quickTunnel": self.quick_tunnel(),
+                "limits": self.capabilities(),
+                "warnings": self.warnings_unlocked(),
+                "gracePeriod": self.grace_period,
+                "edgeIpVersion": self.edge_ip_version,
                 "onlineSeconds": uptime,
                 "restarts": self.restarts,
                 "urlChanges": self.url_changes,

@@ -22,6 +22,7 @@ Simultaneously serves:
 """
 
 import argparse
+import errno
 import gzip
 import hashlib
 import math
@@ -30,14 +31,18 @@ import ipaddress
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+import socketserver
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlparse, urlsplit
+import urllib.request
 import uuid
 
 from confirm_gate import (  # noqa: E402
@@ -55,6 +60,7 @@ from mcp_core import (
     META_PROTOCOL_VERSION,
     MCPDispatcher,
     MODERN_PROTOCOL_VERSION,
+    PEER_ONLINE_WINDOW,
     PROMPTS,
     RESOURCES,
     RESOURCE_TEMPLATES,
@@ -69,14 +75,15 @@ from mcp_core import (
     run_bridge_self_test,
     take_subscription_stream,
 )
-from auth_core import PLACEHOLDER_TOKEN, ROLE_RANK, TokenStore, path_scope
+from auth_core import PLACEHOLDER_TOKEN, ROLE_RANK, TokenStore, path_scope, token_fingerprint
 from bus_core import AgentBus
 import workflow_core
 from telemetry import Telemetry
+from mcp_core import resolve_launch_preset
 from tunnel_manager import TunnelManager
 import webtools
 
-VERSION = "7.5.0"
+from _version import VERSION  # noqa: F401 (single source; see _version.py)
 #: What to actually do about a tunnel that is not publishing, keyed by the
 #: machine-readable reason the manager reports. A state name ("blocked",
 #: "unavailable") tells the operator nothing they can act on; this does.
@@ -109,7 +116,8 @@ TUNNEL_REMEDIES = {
     "named_no_url": (
         "A named tunnel is connected, but the bridge cannot read its hostname from "
         "Cloudflare. Pass `--tunnel-name <hostname>` or `--public-url "
-        "https://<hostname>` so it can advertise and probe the public URL."
+        "https://<hostname>` so it can advertise and probe the public URL. "
+        "If you meant a random quick tunnel, clear TUNNEL_TOKEN in this shell and restart."
     ),
     "not_requested": (
         "No tunnel was requested. Add `--tunnel` to publish the bridge, or "
@@ -156,7 +164,9 @@ def _cached_offline_viewport(source: str, seed: int, theme: str, preset: str,
     }
 
 
-PEER_ONLINE_WINDOW = 5.0  # play DataModel peers are transient; do not route work to stale peers
+# PEER_ONLINE_WINDOW is imported from mcp_core (single source of truth,
+# shared with the client-side freshness checks there). It is sized to the
+# plugin poll cadence documented at its definition, not to the happy path.
 DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024  # 32 MB ceiling for .rbxlx / batch image uploads
 HERE = Path(__file__).resolve().parent
 
@@ -314,6 +324,9 @@ class BridgeState:
         self,
         token: str = "",
         read_only: bool = False,
+        compact: bool = None,
+        defer_tools: bool = None,
+        toolsets=None,
         guard_place_id: int = None,
         state_dir: str = None,
         auto_tunnel: bool = False,
@@ -335,6 +348,13 @@ class BridgeState:
     ):
         self.token = token or ""
         self.read_only = bool(read_only)
+        if compact is None:
+            compact = os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on")
+        self.compact = bool(compact)
+        if defer_tools is None:
+            defer_tools = os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on")
+        self.defer_tools = bool(defer_tools)
+        self._toolsets_requested = toolsets  # normalized by MCPDispatcher
         self.guard_place_id = int(guard_place_id) if guard_place_id else None
         self.started = _now()
         self.state_dir = Path(state_dir) if state_dir else (HERE / "bridge_state")
@@ -377,6 +397,35 @@ class BridgeState:
 
         # peer_id -> peer metadata dict
         self.peers = {}
+        # Rejected Studio-plugin poll/result attempts. Auth runs before
+        # record_poll, so without this an empty registry cannot tell
+        # 'plugin polling with a stale token' from 'Studio never opened'.
+        self.plugin_auth_rejections = 0
+        self.plugin_auth_last_at = None
+        self.plugin_auth_last_status = None
+        self.plugin_auth_last_path = None
+        # F1 (2026-12-27): fingerprint the rejected plugin presented (tf=
+        # query param, sent on every poll). Compared against this bridge's
+        # own token fingerprint in plugin_auth_summary so diagnostics can
+        # name a wrong-folder install instead of a bare rejection count.
+        self.plugin_auth_last_fingerprint = None
+        # F2 (2026-12-27): async self-test tasks behind POST
+        # /api/self-test/start + GET /api/tasks/<id> (see start_self_test_task).
+        self.async_tasks = {}
+        self._async_task_lock = threading.Lock()
+        # A2 (2026-12-27): opt-in session recorder. Events carry job ids,
+        # kinds, dms and outcomes only -- never payloads, results or tokens --
+        # so a recording can be replayed in CI (replay_session.py) or shared
+        # for debugging without leaking place content or credentials.
+        self._recorder = {"enabled": False, "startedAt": None, "startedMono": None,
+                          "events": 0, "seq": 0, "file": None, "handle": None,
+                          "lock": threading.Lock()}
+        _record_env = os.environ.get("ARENA_RECORD_SESSION", "").strip()
+        if _record_env:
+            _record_path = None if _record_env == "1" else Path(_record_env)
+            if _record_path is not None and not _record_path.is_absolute():
+                _record_path = HERE / _record_path
+            self.start_recording(_record_path)
         # job_id -> job dict
         self.jobs = {}
         # job_id -> threading.Event signaled immediately on job completion/cancellation
@@ -413,11 +462,23 @@ class BridgeState:
             gate=self.confirm_gate,
             auto_task_ms=auto_task_ms,
             legacy_wait_seconds=confirm_wait_seconds,
+            compact=self.compact,
+            defer_tools=self.defer_tools,
+            toolsets=self._toolsets_requested,
         )
+        self.toolsets = self.mcp_dispatcher.toolsets
+        self.toolset_presets = self.mcp_dispatcher.toolset_presets
 
         # --- v5 ops platform -------------------------------------------------
         self.telemetry = Telemetry(self.state_dir)
         self.bus = AgentBus(self.state_dir / "bus.json")
+        # v8.0.0: outbound webhooks (task/tunnel events -> operator systems).
+        self._webhooks = self._load_webhooks()
+        self._webhook_lock = threading.Lock()
+        self._webhook_queue = []
+        self._webhook_thread = threading.Thread(
+            target=self._webhook_worker, daemon=True, name="arena-webhooks")
+        self._webhook_thread.start()
         self.tokens = TokenStore(self.state_dir / "tokens.json", primary_token=self.token)
         # v6.1.0 (P0-S2): one-shot, short-lived tickets so `EventSource` (which
         # cannot set an Authorization header) can stream without the owner token
@@ -889,6 +950,7 @@ class BridgeState:
             # P1-B4: a pin that vanished because fleet.json was unreadable used to
             # be indistinguishable from a pin nobody ever set.
             "fleetLoadWarning": self.fleet_load_warning,
+            "pluginAuth": self.plugin_auth_summary(),
             "hint": (
                 "Target one with peerId on any tool, or POST /api/studios "
                 "{\"action\":\"set_active\",\"peerId\":\"...\"} to make it the default."
@@ -1038,6 +1100,198 @@ class BridgeState:
         return summary
 
     # -- peer tracking -------------------------------------------------------
+
+    def note_plugin_auth_rejection(self, status: int, path: str, fingerprint: str = None):
+        """Count a Studio-plugin poll/result rejected by `_require`.
+
+        The plugin authenticates with the token baked in by setup.py;
+        when that token no longer matches this bridge (setup.py run
+        from a different folder, token rotated), every poll 401s
+        *before* `record_poll`, so the registry stays empty and every
+        surface reads as a plain 'no peer'. Recording the rejections
+        lets health/state/diagnose name the actual cause.
+        """
+        presented = str(fingerprint or "").strip().lower()
+        if not (len(presented) == 8 and all(c in "0123456789abcdef" for c in presented)):
+            presented = None
+        with self.lock:
+            self.plugin_auth_rejections += 1
+            self.plugin_auth_last_at = _now()
+            self.plugin_auth_last_status = int(status)
+            self.plugin_auth_last_path = str(path)
+            if presented:
+                self.plugin_auth_last_fingerprint = presented
+
+    def plugin_auth_summary(self) -> dict:
+        """Rejected plugin poll/result attempts since bridge start.
+
+        Cumulative by design (an intermittent stale-token plugin must
+        not vanish from diagnostics the moment a good peer polls);
+        `lastAt` carries the recency. Plain int/reference reads — safe
+        with or without the caller's lock.
+        """
+        expected = token_fingerprint(self.token) if self.token else None
+        presented = self.plugin_auth_last_fingerprint
+        return {
+            "rejections": self.plugin_auth_rejections,
+            "lastAt": self.plugin_auth_last_at,
+            "lastStatus": self.plugin_auth_last_status,
+            "lastPath": self.plugin_auth_last_path,
+            # F1: presented-vs-expected fingerprints. Diagnostic only; the
+            # presented value arrives on requests that already failed auth
+            # and is never consulted by any auth decision.
+            "lastPresentedFingerprint": presented,
+            "expectedFingerprint": expected,
+            "fingerprintMatches": (presented == expected) if (presented and expected) else None,
+        }
+
+    # -- F2 async self-test tasks (2026-12-27) --------------------------------
+    # The dashboard used to hold GET /api/self-test open for minutes. These
+    # tasks run the same single-flight self-test on a daemon thread behind
+    # POST /api/self-test/start + GET /api/tasks/<id> polling instead. Cancel
+    # is cooperative: it sets the owning run's cancel event, which the suite
+    # stage polls while waiting on the child process (and honours between
+    # stages). A task whose thread is merely *waiting* on someone else's
+    # single-flight run reports cancelled immediately; its thread exits when
+    # that run finishes without resurrecting the task.
+
+    def _prune_async_tasks_locked(self, now: float, keep: str = None):
+        for stale_id in [t for t, tk in self.async_tasks.items()
+                         if tk["status"] != "working" and t != keep and now - tk["updatedAt"] > 3600]:
+            del self.async_tasks[stale_id]
+
+    @staticmethod
+    def _async_task_view_locked(task: dict) -> dict:
+        return {k: task[k] for k in ("taskId", "kind", "status", "statusMessage",
+                                     "createdAt", "updatedAt", "result", "error")}
+
+    def async_task_view(self, task_id: str):
+        with self._async_task_lock:
+            task = self.async_tasks.get(task_id)
+            if not task:
+                return None
+            self._prune_async_tasks_locked(_now(), keep=task_id)
+            return self._async_task_view_locked(task)
+
+    def async_tasks_list(self) -> list:
+        with self._async_task_lock:
+            self._prune_async_tasks_locked(_now())
+            ordered = sorted(self.async_tasks.values(), key=lambda t: t["createdAt"])
+            return [self._async_task_view_locked(task) for task in ordered]
+
+    def start_self_test_task(self, include_studio_smoke: bool = True, timeout: int = 600) -> dict:
+        task_id = "selftest-" + uuid.uuid4().hex[:16]
+        now = _now()
+        task = {
+            "taskId": task_id, "kind": "self_test", "status": "working",
+            "statusMessage": "Running bridge self-test...",
+            "createdAt": now, "updatedAt": now,
+            "cancelEvent": threading.Event(), "result": None, "error": None,
+        }
+        with self._async_task_lock:
+            self._prune_async_tasks_locked(now)
+            self.async_tasks[task_id] = task
+
+        def worker():
+            result = None
+            error = None
+            try:
+                result = run_bridge_self_test(
+                    self.mcp_client, include_studio_smoke=include_studio_smoke,
+                    timeout=timeout, cancel_event=task["cancelEvent"])
+            except Exception as exc:  # noqa: BLE001 - the task must reach a terminal state
+                error = str(exc)
+            with self._async_task_lock:
+                current = self.async_tasks.get(task_id) or task
+                if current["status"] != "cancelled":
+                    if result is not None and result.get("cancelled"):
+                        current["status"] = "cancelled"
+                        current["result"] = result
+                        current["statusMessage"] = "Self-test cancelled."
+                    elif result is not None:
+                        current["status"] = "completed"
+                        current["result"] = result
+                        current["statusMessage"] = "Self-test finished."
+                    else:
+                        current["status"] = "failed"
+                        current["error"] = error or "self-test crashed"
+                        current["statusMessage"] = "Self-test failed to run."
+                    current["updatedAt"] = _now()
+
+        threading.Thread(target=worker, daemon=True, name="arena-self-test-task").start()
+        return self.async_task_view(task_id)
+
+    def cancel_async_task(self, task_id: str):
+        with self._async_task_lock:
+            task = self.async_tasks.get(task_id)
+            if not task:
+                return None
+            if task["status"] == "working":
+                task["cancelEvent"].set()
+                task["status"] = "cancelled"
+                task["statusMessage"] = "Cancellation requested; stopping the suite child process."
+                task["updatedAt"] = _now()
+        return self.async_task_view(task_id)
+
+    # -- A2 session recorder (2026-12-27) -------------------------------------
+    # Opt-in (POST /api/recording or ARENA_RECORD_SESSION=1|path). Writes one
+    # JSON object per line: poll / job_queued / job_handed / job_result with
+    # relative timestamps. Payloads, result bodies and tokens never enter an
+    # event; replay only needs kinds, dms and ok flags to re-drive the same
+    # bridge-side protocol sequence against a fake peer.
+
+    def _record_event(self, event_type: str, **fields):
+        rec = self._recorder
+        if not rec["enabled"]:
+            return
+        with rec["lock"]:
+            if not rec["enabled"]:
+                return
+            rec["seq"] += 1
+            event = {"seq": rec["seq"],
+                     "t": round(time.monotonic() - rec["startedMono"], 3),
+                     "type": event_type}
+            event.update(fields)
+            if rec["handle"] is not None:
+                rec["handle"].write(json.dumps(event, default=str) + "\n")
+                rec["handle"].flush()
+            rec["events"] += 1
+
+    def recording_status(self) -> dict:
+        rec = self._recorder
+        with rec["lock"]:
+            return {"enabled": rec["enabled"], "file": rec["file"],
+                    "events": rec["events"], "startedAt": rec["startedAt"]}
+
+    def start_recording(self, file_path=None) -> dict:
+        rec = self._recorder
+        with rec["lock"]:
+            if rec["enabled"]:
+                return {"enabled": True, "file": rec["file"],
+                        "events": rec["events"], "startedAt": rec["startedAt"],
+                        "alreadyRecording": True}
+            target = Path(file_path) if file_path else (
+                HERE / "recordings" / ("session-%s.jsonl" % time.strftime("%Y%m%d-%H%M%S")))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            handle = target.open("a", encoding="utf-8")
+            rec.update(enabled=True, startedAt=_now(), startedMono=time.monotonic(),
+                       events=0, seq=0, file=str(target), handle=handle)
+        self._record_event("session_start", bridgeVersion=VERSION)
+        return self.recording_status()
+
+    def stop_recording(self) -> dict:
+        rec = self._recorder
+        with rec["lock"]:
+            if not rec["enabled"]:
+                return {"enabled": False, "file": rec["file"], "events": rec["events"],
+                        "startedAt": rec["startedAt"], "stopped": False}
+            handle = rec["handle"]
+            rec["enabled"] = False
+            rec["handle"] = None
+        if handle is not None:
+            handle.close()
+        return {"enabled": False, "file": rec["file"], "events": rec["events"],
+                "startedAt": rec["startedAt"], "stopped": True}
 
     def record_poll(self, qs: dict) -> dict:
         now = _now()
@@ -1290,6 +1544,8 @@ class BridgeState:
                         "id": job["id"], "type": job["type"], "peer": peer_info["peerId"],
                         "priority": job.get("priority", 5),
                     })
+                    self._record_event("job_handed", jobId=job["id"], kind=job["type"],
+                                       peer=peer_info["peerId"], dm=peer_info["dm"])
                     return {
                         "id": job["id"],
                         "type": job["type"],
@@ -1561,6 +1817,8 @@ class BridgeState:
                 "id": jid, "type": kind, "dm": effective_dm, "priority": priority,
                 "note": note, "idempotencyKey": idempotency_key,
             })
+            self._record_event("job_queued", jobId=jid, kind=kind, dm=effective_dm,
+                               targetPeer=peer_id, priority=priority)
             if kind in self.MUTATING_JOB_TYPES:
                 self.telemetry.audit.append(
                     "job.enqueue", actor=note or "agent", target=jid,
@@ -1612,6 +1870,9 @@ class BridgeState:
                     "id": jid, "type": job["type"], "retry": job["retries"],
                     "error": str(body.get("error"))[:200],
                 }, level="warn")
+                self._record_event("job_result", jobId=jid, kind=job["type"], ok=False,
+                                   error=str(body.get("error") or "")[:200],
+                                   durationMs=None, terminal=False)
                 self.poll_cv.notify_all()
                 return True
 
@@ -1627,6 +1888,9 @@ class BridgeState:
             job["finished"] = now
             start_t = job.get("claimed") or job["created"]
             job["duration_ms"] = round((now - start_t) * 1000, 1)
+            self._record_event("job_result", jobId=jid, kind=job["type"], ok=ok,
+                               error=str(job.get("error") or "")[:200] or None,
+                               durationMs=job["duration_ms"], terminal=True)
             # The plugin just answered for this peer, which is proof of
             # liveness. During a long job the peer cannot poll, so its
             # lastPoll ages past PEER_ONLINE_WINDOW; the moment the job
@@ -1753,6 +2017,138 @@ class BridgeState:
 
     # -- agent-chat event bridge ---------------------------------------------
 
+    WEBHOOK_EVENTS = ("task_created", "task_claimed", "task_completed",
+                      "tunnel_online", "webhook_test")
+
+    # -- outbound webhooks (v8.0.0) -------------------------------------------
+    # Operator systems (chat ops, CI, dashboards) subscribe to bridge events.
+    # Deliveries run on one daemon thread with short retries; secrets are
+    # stored only in the state file and never returned by the list route.
+    def _webhooks_file(self):
+        return self.state_dir / "webhooks.json"
+
+    def _load_webhooks(self):
+        try:
+            data = json.loads(self._webhooks_file().read_text(encoding="utf-8"))
+            return [h for h in data if isinstance(h, dict)] if isinstance(data, list) else []
+        except (OSError, ValueError):
+            return []
+
+    def _save_webhooks(self):
+        path = self._webhooks_file()
+        tmp = path.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(self._webhooks, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    def webhooks_list(self) -> list:
+        with self._webhook_lock:
+            return [{"id": h.get("id"), "url": h.get("url"),
+                     "events": list(h.get("events") or []),
+                     "enabled": bool(h.get("enabled", True)),
+                     "createdAt": h.get("createdAt"),
+                     "secretSet": bool(h.get("secret"))} for h in self._webhooks]
+
+    def webhook_add(self, url, events, secret="") -> dict:
+        import uuid as _uuid
+        from urllib.parse import urlparse as _urlparse
+        url = str(url or "").strip()
+        parsed = _urlparse(url)
+        loopback = (parsed.hostname or "") in ("127.0.0.1", "localhost", "::1")
+        if parsed.scheme == "http":
+            if not loopback:
+                raise ValueError("Webhook URLs must use https (http is allowed only for loopback)")
+        elif parsed.scheme != "https":
+            raise ValueError("Webhook URL must start with https://")
+        clean = [e for e in (events or []) if e in self.WEBHOOK_EVENTS]
+        if not clean:
+            raise ValueError(f"events must include at least one of: {', '.join(self.WEBHOOK_EVENTS)}")
+        hook = {"id": _uuid.uuid4().hex[:12], "url": url, "events": clean,
+                "secret": str(secret or ""), "enabled": True, "createdAt": time.time()}
+        with self._webhook_lock:
+            self._webhooks.append(hook)
+            self._save_webhooks()
+        return {"id": hook["id"], "url": url, "events": clean,
+                "secretSet": bool(hook["secret"])}
+
+    def webhook_remove(self, webhook_id) -> bool:
+        with self._webhook_lock:
+            before = len(self._webhooks)
+            self._webhooks = [h for h in self._webhooks if h.get("id") != webhook_id]
+            if len(self._webhooks) == before:
+                return False
+            self._save_webhooks()
+            return True
+
+    def fire_webhook(self, event, payload) -> int:
+        with self._webhook_lock:
+            targets = [dict(h) for h in self._webhooks
+                       if h.get("enabled", True) and event in (h.get("events") or [])]
+            for hook in targets:
+                self._webhook_queue.append({"hook": hook, "event": event, "payload": payload})
+        return len(targets)
+
+    def fire_webhook_test(self, webhook_id="") -> int:
+        with self._webhook_lock:
+            targets = [dict(h) for h in self._webhooks
+                       if not webhook_id or h.get("id") == webhook_id]
+            for hook in targets:
+                self._webhook_queue.append({"hook": hook, "event": "webhook_test",
+                                            "payload": {"webhookId": hook.get("id")}})
+        return len(targets)
+
+    def maybe_fire_bus_webhook(self, body, result) -> int:
+        if not isinstance(body, dict) or not isinstance(result, dict):
+            return 0
+        mapping = {"task_create": "task_created", "task_claim": "task_claimed",
+                   "task_complete": "task_completed"}
+        event = mapping.get(str(body.get("action") or "").strip().lower())
+        if not event:
+            return 0
+        request = {k: body.get(k) for k in ("taskId", "id", "title", "agentId")
+                   if body.get(k) is not None}
+        return self.fire_webhook(event, {"request": request, "result": result})
+
+    def _webhook_worker(self):
+        while True:
+            with self._webhook_lock:
+                entry = self._webhook_queue.pop(0) if self._webhook_queue else None
+            if entry is None:
+                time.sleep(0.25)
+                continue
+            try:
+                self._deliver_webhook(entry)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                continue  # a malformed hook or payload must not kill the worker
+
+    def _deliver_webhook(self, entry) -> bool:
+        import hmac as _hmac
+        hook, event = entry["hook"], entry["event"]
+        body = json.dumps({"event": event, "ts": time.time(),
+                           "bridgeVersion": VERSION,
+                           "data": entry["payload"]}).encode("utf-8")
+        headers = {"Content-Type": "application/json", "X-Arena-Event": event}
+        if hook.get("secret"):
+            headers["X-Arena-Signature"] = "sha256=" + _hmac.new(
+                str(hook["secret"]).encode("utf-8"), body, hashlib.sha256).hexdigest()
+        for delay in (0, 2, 8):
+            if delay:
+                time.sleep(delay)
+            try:
+                req = urllib.request.Request(hook["url"], data=body, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=10):
+                    pass
+            except (OSError, ValueError):
+                continue
+            self.telemetry.metrics.inc("bridge_webhook_deliveries_total", 1,
+                                        {"event": event, "result": "ok"})
+            return True
+        self.telemetry.metrics.inc("bridge_webhook_deliveries_total", 1,
+                                    {"event": event, "result": "failed"})
+        return False
+
     def emit_agent_chat_event(self, payload: dict, result):
         """Forward persisted bus chat changes to the SSE/telemetry event stream.
 
@@ -1855,6 +2251,7 @@ class BridgeState:
                     },
                     "queuePaused": self.queue_paused,
                     "queuePausedReason": self.queue_paused_reason,
+                    "pluginAuth": self.plugin_auth_summary(),
                     "sweeper": {
                         "intervalSeconds": self.sweep_interval,
                         "offlineSeconds": self.sweep_offline_seconds,
@@ -1876,6 +2273,7 @@ class BridgeState:
                     "peers": peers,
                     "queued": len(self.pending),
                     "snapshots": len(self.snapshots),
+                    "pluginAuth": self.plugin_auth_summary(),
                     "recent": recent,
                     "server_time": _now(),
                     "uptimeSeconds": round(_now() - self.started, 1),
@@ -1937,6 +2335,7 @@ class BridgeState:
         if op == "bus":
             result = self.bus.handle(body)
             self.emit_agent_chat_event(body, result)
+            self.maybe_fire_bus_webhook(body, result)
             return result
         if op == "workflow":
             return self.workflow_action(body)
@@ -2025,6 +2424,148 @@ class BridgeState:
             for key in [k for k, v in self._boot_tickets.items() if v["exp"] <= cutoff]:
                 self._boot_tickets.pop(key, None)
 
+    def _tunnel_doctor(self, report: dict) -> dict:
+        """Attach a plain-language exposure checklist to a tunnel report.
+
+        `TunnelManager.status()` says what the supervisor process is doing;
+        this adds what an operator actually needs before handing the public
+        URL to a remote agent: is a credential in force, is the binary and
+        named-token shape sane, did public `/api/health` verify this exact
+        bridge, and is a human gate between the tunnel and write tools.
+        Secret-free by construction: booleans and counts only, never a token.
+        """
+        checks = []
+
+        def check(cid, label, status, detail):
+            checks.append({"id": cid, "label": label, "status": status, "detail": detail})
+
+        health = report.get("health") or {}
+        public_url = report.get("publicUrl")
+        if self.token:
+            check("credential", "Bridge credential", "pass",
+                  "A bridge token is configured, so the tunnel can publish and /mcp stays authenticated.")
+        else:
+            check("credential", "Bridge credential", "fail",
+                  "No bridge token is configured. Run `python setup.py --tunnel` or start server.py with --token.")
+        if report.get("managed"):
+            if report.get("binaryAvailable"):
+                check("binary", "Tunnel binary", "pass",
+                      f"{report.get('flavor') or 'Tunnel'} binary found on PATH.")
+            elif report.get("requested"):
+                check("binary", "Tunnel binary", "fail",
+                      "No cloudflared or ngrok binary found on PATH.")
+            else:
+                check("binary", "Tunnel binary", "warn",
+                      "No tunnel requested yet. Start one from Operations or with --tunnel.")
+        else:
+            check("binary", "Tunnel binary", "info",
+                  "External tunnel URL configured with --public-url; the bridge reports it but does not supervise it.")
+        if report.get("named"):
+            if report.get("namedTokenValid"):
+                check("namedToken", "Named tunnel token", "pass",
+                      "Cloudflare named-tunnel token shape is valid.")
+            else:
+                check("namedToken", "Named tunnel token", "fail",
+                      "Cloudflare named-tunnel token is missing or malformed; copy the token value from Zero Trust.")
+        if public_url:
+            if health.get("ok"):
+                check("publicHealth", "Public health", "pass",
+                      "Public /api/health returns ok for this exact bridge version.")
+            elif health.get("ok") is False:
+                check("publicHealth", "Public health", "fail",
+                      "Public /api/health is failing: " + str(health.get("detail") or "unknown error"))
+            else:
+                check("publicHealth", "Public health", "warn",
+                      "Public URL is set but its health has not been verified yet.")
+        elif report.get("urlVerificationPending"):
+            check("publicHealth", "Public health", "warn",
+                  "A tunnel URL was detected but stays withheld until public /api/health verifies this exact bridge version.")
+        elif report.get("state") in ("online", "degraded") and report.get("named"):
+            check("publicHealth", "Public health", "warn",
+                  report.get("namedUrlHint") or "Named tunnel is connected; no public hostname is known to the bridge.")
+        elif report.get("state") in ("starting", "reconnecting"):
+            check("publicHealth", "Public health", "warn",
+                  "Tunnel is still starting; no verified public URL yet.")
+        else:
+            check("publicHealth", "Public health", "info", "No verified public URL yet.")
+        if report.get("named"):
+            check("urlStability", "URL stability", "pass",
+                  "Named tunnel keeps a stable hostname across restarts; remote MCP configs stay valid.")
+        elif report.get("managed"):
+            if public_url:
+                check("urlStability", "URL stability", "warn",
+                      "Quick-tunnel URL rotates whenever the tunnel restarts. Update remote MCP configs "
+                      "after each restart, or configure a named tunnel for a stable endpoint.")
+            else:
+                check("urlStability", "URL stability", "info",
+                      "Quick-tunnel URLs rotate on restart once published.")
+        else:
+            check("urlStability", "URL stability", "info",
+                  "External tunnel URL; its stability is managed outside the bridge.")
+        # What the endpoint can carry, not just whether it answers. A Cloudflare
+        # Quick Tunnel is documented to have no SSE and a 200 in-flight request
+        # cap; this bridge serves MCP stream responses, /api/events and chat live
+        # updates over SSE, so "public health passes" is not the whole story.
+        limits = report.get("limits") if isinstance(report.get("limits"), dict) else {}
+        provider = limits.get("provider")
+        if report.get("quickTunnel") or provider == "cloudflare-quick":
+            check("tunnelLimits", "Transport limits", "warn",
+                  "Cloudflare Quick Tunnel: no Server-Sent Events, 200 in-flight requests, "
+                  "no uptime guarantee and a new hostname on every run. MCP stream responses, "
+                  "/api/events, chat live updates and long-lived streams stall on this URL. "
+                  "Use a named tunnel (--tunnel-token with --tunnel-name) for anything a "
+                  "remote agent depends on.")
+        elif provider == "cloudflare-named":
+            check("tunnelLimits", "Transport limits", "pass",
+                  "Named Cloudflare Tunnel: SSE stream responses work, there is no Quick Tunnel "
+                  "in-flight cap, and the hostname lives in Cloudflare instead of rotating with "
+                  "the process.")
+        elif provider == "ngrok":
+            check("tunnelLimits", "Transport limits", "info",
+                  "ngrok tunnel: SSE works. Your plan's limits apply, and an endpoint without a "
+                  "reserved domain changes hostname on restart.")
+        elif provider == "external":
+            check("tunnelLimits", "Transport limits", "info",
+                  "External tunnel: its transport limits (SSE, concurrency, uptime) are managed "
+                  "outside the bridge.")
+        else:
+            check("tunnelLimits", "Transport limits", "info",
+                  "No tunnel is running yet, so no transport limits apply. They appear here "
+                  "once one starts.")
+        if "*" in self.allowed_origins:
+            check("cors", "CORS allowlist", "fail",
+                  "BRIDGE_ALLOWED_ORIGINS contains '*', so any web origin can drive the bridge. Remove it.")
+        else:
+            check("cors", "CORS allowlist", "pass",
+                  "CORS allowlist is explicit (bridge host, tunnel URL, or listed origins).")
+        gate_mode = str(getattr(self, "confirm_mode", "off") or "off")
+        if self.read_only:
+            check("posture", "Exposure posture", "info",
+                  "Read-Only Inspector mode is on, so the tunnel can only serve read tools.")
+        elif gate_mode == "off":
+            check("posture", "Exposure posture", "warn",
+                  "Confirmation gate is off: a tunnel token holder can call write tools without a human answer. "
+                  "Restart with --require-confirm=destructive before handing out a public URL.")
+        else:
+            check("posture", "Exposure posture", "pass",
+                  f"Confirmation gate mode is {gate_mode}, so gated tools need a human answer.")
+        bind_host = getattr(self, "bind_host", None)
+        if bind_host and _bind_is_public(bind_host):
+            check("bind", "Bind address", "warn",
+                  f"Also bound on {bind_host}: the bridge is reachable on the LAN as well as through the tunnel. "
+                  "Prefer 127.0.0.1 plus the tunnel.")
+        failing = [c for c in checks if c["status"] == "fail"]
+        warnings = [c for c in checks if c["status"] == "warn"]
+        worst = (failing or warnings or [None])[0]
+        report["doctor"] = {
+            "publicReady": bool(public_url and health.get("ok") and not failing),
+            "failing": len(failing),
+            "warnings": len(warnings),
+            "worstDetail": worst["detail"] if worst else None,
+            "checks": checks,
+        }
+        return report
+
     def tunnel_report(self) -> dict:
         """`/api/tunnel` with the *reason* when nothing is publishing.
 
@@ -2037,7 +2578,7 @@ class BridgeState:
         """
         report = self.tunnel.status()
         if report.get("publicUrl"):
-            return report          # publishing
+            return self._tunnel_doctor(report)          # publishing
         if report.get("state") in ("online", "degraded"):
             # A *named* tunnel connects to the edge without telling us its
             # hostname (the route lives in Cloudflare), so there is no URL to
@@ -2051,12 +2592,12 @@ class BridgeState:
                     report.get("namedUrlHint") or "Named tunnel is connected; no public URL is known.",
                 )
                 report.setdefault("remedy", _tunnel_remedy("named_no_url"))
-            return report
+            return self._tunnel_doctor(report)
         if report.get("state") in ("starting", "reconnecting"):
             code = report.get("lastErrorCode")
             if code:
                 report.setdefault("remedy", _tunnel_remedy(code))
-            return report          # genuinely on its way there, with any known remedy
+            return self._tunnel_doctor(report)          # genuinely on its way there, with any known remedy
         if not self.token:
             reason = "blocked_no_token"
         elif not self.tunnel.requested:
@@ -2072,7 +2613,7 @@ class BridgeState:
             else self.tunnel.start_block_message(reason)
         ))
         report.setdefault("remedy", _tunnel_remedy(reason))
-        return report
+        return self._tunnel_doctor(report)
 
     # -- tunnel control ------------------------------------------------------
 
@@ -2101,11 +2642,16 @@ class BridgeState:
             })
             self.telemetry.events.emit("tunnel.blocked", {"reason": "no_token"}, level="warn")
             self.telemetry.audit.append("tunnel.blocked", actor="system", detail={"reason": "no_token"}, outcome="denied")
-            return status
+            return self._tunnel_doctor(status)
         self.tunnel.handle(payload)
         # One report for every caller: the same function the GET route serves, so a
         # start that did nothing cannot look different from a status poll.
-        return self.tunnel_report()
+        report = self.tunnel_report()
+        if action in ("start", "restart") and report.get("publicUrl"):
+            self.fire_webhook("tunnel_online", {
+                "publicUrl": report["publicUrl"], "state": report.get("state"),
+                "flavor": report.get("flavor")})
+        return report
 
     # -- ops reporting -------------------------------------------------------
 
@@ -2275,6 +2821,7 @@ class BridgeState:
         return {
             "version": VERSION,
             "generatedAt": now,
+            "mcpTools": self.mcp_dispatcher.tool_list_estimate(),
             "riskLevel": worst,
             "actionableRisks": len(actionable),
             "exposed": bool(auth_mode == "open" or bind_public or (public_url and auth_mode == "open")),
@@ -2389,7 +2936,9 @@ class BridgeState:
             "version": VERSION,
             "uptimeSeconds": round(_now() - self.started, 1),
             "health": health,
-            "tunnel": self.tunnel.status(),
+            "tunnel": self.tunnel_report(),
+            "webhooks": {"count": len(self._webhooks), "events": list(self.WEBHOOK_EVENTS)},
+            "mcpTools": self.mcp_dispatcher.tool_list_estimate(),
             "metrics": {
                 "counters": {f"{c['name']}{json.dumps(c['labels'], sort_keys=True) if c['labels'] else ''}": c["value"] for c in metrics["counters"][:80]},
                 "histograms": metrics["histograms"][:20],
@@ -2771,11 +3320,23 @@ def make_http_handler(state: BridgeState):
             public_discovery: bool = False,
         ):
             if isinstance(body, (dict, list)):
-                body = json.dumps(body)
+                body = json.dumps(body, separators=(",", ":"))
             data = body.encode("utf-8") if isinstance(body, str) else body
+            # v8.0.0 perf: gzip large text/JSON responses (dashboard assets and
+            # the ~200KB tools/list payload shrink ~75-85% over tunnels).
+            # Clients that do not send Accept-Encoding: gzip see identical bytes.
+            gzipped = False
+            accept_encoding = self.headers.get("Accept-Encoding", "") or ""
+            if (len(data) >= 4096 and "gzip" in accept_encoding
+                    and (ctype.startswith("text/") or "json" in ctype or "javascript" in ctype)):
+                data = gzip.compress(data, 6)
+                gzipped = True
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            if gzipped:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Access-Control-Allow-Origin", self._cors_origin(public_discovery=public_discovery))
             self.send_header(
@@ -2812,11 +3373,20 @@ def make_http_handler(state: BridgeState):
             if extra_headers:
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)
-            self.end_headers()
             try:
+                self.end_headers()
                 if data:
                     self.wfile.write(data)
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:
+                # Client went away mid-response (browser tab closed during
+                # a minutes-long /api/self-test, tunnel dropped, ...). On
+                # Windows that surfaces as ConnectionAbortedError
+                # (WSAECONNABORTED 10053) — a *sibling* of ConnectionResetError
+                # under ConnectionError, so the old
+                # `except (BrokenPipeError, ConnectionResetError)` let it
+                # escape and socketserver printed a full traceback per abort.
+                # Any OSError on a client socket write means the same thing:
+                # nobody is listening any more, and there is nothing to send.
                 pass
 
         def handle_expect_100(self):
@@ -2971,10 +3541,17 @@ def make_http_handler(state: BridgeState):
                 payload = {"error": err.get("error")}
                 if err.get("retryAfter"):
                     payload["retryAfter"] = err["retryAfter"]
+                req_path = urlparse(self.path).path
+                if req_path in PLUGIN_QUERY_TOKEN_PATHS:
+                    # Count before sending: _send flushes the response, and a
+                    # client reading health/state right after would otherwise
+                    # race this increment and see a stale zero.
+                    state.note_plugin_auth_rejection(
+                        code, req_path, (qs.get("tf") or [""])[0])
                 self._send(code, payload, extra_headers=headers or None)
                 state.telemetry.metrics.inc(
                     "bridge_auth_rejections_total", 1,
-                    {"code": str(code), "path": urlparse(self.path).path},
+                    {"code": str(code), "path": req_path},
                 )
                 return None
             return ctx
@@ -3435,6 +4012,19 @@ def make_http_handler(state: BridgeState):
                 smoke_allowed = not state.read_only and ctx.get("role") in ("write", "admin")
                 return self._send(200, run_bridge_self_test(state.mcp_client, include_studio_smoke=smoke_allowed, timeout=600))
 
+            if path == "/api/tasks":
+                if not self._require(qs, "read"):
+                    return
+                return self._send(200, {"tasks": state.async_tasks_list()})
+
+            if path.startswith("/api/tasks/"):
+                if not self._require(qs, "read"):
+                    return
+                view = state.async_task_view(path[len("/api/tasks/"):])
+                if view is None:
+                    return self._send(404, {"error": "no such task"})
+                return self._send(200, view)
+
             if path == "/api/agent-guide":
                 if not self._require(qs, "read", allow_loopback=True):
                     return
@@ -3447,6 +4037,11 @@ def make_http_handler(state: BridgeState):
                 if not self._require(qs, "read"):
                     return
                 return self._send(200, state.direct_dispatch("peers", {}))
+
+            if path == "/api/recording":
+                if not self._require(qs, "read", allow_loopback=True):
+                    return
+                return self._send(200, state.recording_status())
 
             if path == "/api/studios":
                 if not self._require(qs, "read"):
@@ -3465,6 +4060,12 @@ def make_http_handler(state: BridgeState):
                 if not self._require(qs, "read"):
                     return
                 return self._send(200, state.policy_report())
+
+            if path == "/api/webhooks":
+                if not self._require(qs, "read"):
+                    return
+                return self._send(200, {"webhooks": state.webhooks_list(),
+                                          "events": list(state.WEBHOOK_EVENTS)})
 
             if path == "/api/metrics":
                 if not self._require(qs, "read"):
@@ -3639,6 +4240,7 @@ def make_http_handler(state: BridgeState):
                 if not self._require(qs, "write"):
                     return
                 peer_info = state.record_poll(qs)
+                state._record_event("poll", peer=peer_info.get("peerId"), dm=peer_info.get("dm"))
                 if peer_info.get("goodbye"):
                     return self._send(200, {"ok": True, "goodbye": True, "job": None, "paused": state.queue_paused})
                 try:
@@ -3766,6 +4368,49 @@ def make_http_handler(state: BridgeState):
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
                 return self._send(200, report)
+
+            if path == "/api/self-test/start":
+                ctx = self._require(qs, "write")
+                if not ctx:
+                    return
+                # Same smoke gating as the legacy held GET: a read token or
+                # Inspector mode never initiates the live write/delete cycle.
+                smoke_allowed = not state.read_only and ctx.get("role") in ("write", "admin")
+                try:
+                    timeout = int((qs.get("timeout") or ["600"])[0])
+                except (TypeError, ValueError):
+                    timeout = 600
+                smoke_param = str((qs.get("smoke") or ["1"])[0]).lower()
+                view = state.start_self_test_task(
+                    include_studio_smoke=smoke_allowed and smoke_param not in ("0", "false", "no"),
+                    timeout=max(10, min(timeout, 900)))
+                return self._send(202, view)
+
+            if path.startswith("/api/tasks/") and path.endswith("/cancel"):
+                if not self._require(qs, "write"):
+                    return
+                view = state.cancel_async_task(path[len("/api/tasks/"):-len("/cancel")])
+                if view is None:
+                    return self._send(404, {"error": "no such task"})
+                return self._send(200, view)
+
+            if path == "/api/recording":
+                if not self._require(qs, "write"):
+                    return
+                try:
+                    body = self._body()
+                except BodyLimitError as exc:
+                    return self._send(exc.status_code, {"error": exc.message})
+                action = str(body.get("action") or "").lower()
+                if action == "start":
+                    # Basename only: recordings always land under recordings/,
+                    # so the endpoint cannot be aimed at arbitrary paths.
+                    name = Path(str(body.get("file") or "")).name
+                    target = (HERE / "recordings" / name) if name else None
+                    return self._send(200, state.start_recording(target))
+                if action == "stop":
+                    return self._send(200, state.stop_recording())
+                return self._send(400, {"error": "action must be start or stop"})
 
             if path == "/api/subscriptions/close":
                 if not self._require(qs, "admin"):
@@ -4032,6 +4677,29 @@ def make_http_handler(state: BridgeState):
                     return self._send(400, {"error": str(exc)})
 
             # --- v5/v6 collaboration, direct live chat & web UI import --------
+            if path == "/api/webhooks":
+                if not self._require(qs, "write"):
+                    return
+                act = str(body.get("action") or "add").strip().lower()
+                try:
+                    if act == "add":
+                        hook = state.webhook_add(body.get("url"), body.get("events") or [],
+                                                 body.get("secret") or "")
+                        return self._send(200, {"ok": True, "webhook": hook})
+                    if act == "remove":
+                        removed = state.webhook_remove(str(body.get("id") or ""))
+                        if removed:
+                            return self._send(200, {"ok": True, "removed": body.get("id")})
+                        return self._send(404, {"error": "unknown webhook id"})
+                    if act == "test":
+                        queued = state.fire_webhook_test(str(body.get("id") or ""))
+                        if body.get("id") and not queued:
+                            return self._send(404, {"error": "unknown webhook id"})
+                        return self._send(200, {"ok": True, "queued": queued})
+                    return self._send(400, {"error": f"unknown webhooks action: {act}"})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+
             if path == "/api/chat":
                 act = str(body.get("action") or "send").strip().lower()
                 is_ro = act in ("history", "list") or (act == "poll" and body.get("markDelivered") is False)
@@ -4546,6 +5214,35 @@ def _bind_is_public(host: str) -> bool:
     return not addr.is_loopback
 
 
+def probe_existing_bridge(host: str, port: int, timeout: float = 0.75):
+    """Return the `/api/health` payload of a bridge already listening on this port.
+
+    Two bridges on one port is not a supported configuration, and on Windows it
+    used to happen silently: `SO_REUSEADDR` there is a *share* flag, so a second
+    process binds 8077 and then both processes race for every connection. The
+    operator sees an old bridge's state (for example "named tunnel connected, no
+    hostname") while the new bridge's flags were correct all along. This probe
+    turns that into one sentence before a socket is bound.
+    """
+    if not port:
+        return None
+    target = "127.0.0.1" if _bind_is_public(host) or str(host or "").startswith("::") else host
+    url = f"http://{target}:{int(port)}/api/health"
+    try:
+        with urllib.request.urlopen(
+            urllib.request.Request(url, headers={"Accept": "application/json"}),
+            timeout=timeout,
+        ) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - "nothing answered" is the normal case
+        return None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return None
+    if not isinstance(payload.get("version"), str) or "mcp_tools" not in payload:
+        return None        # some other service on this port, not a bridge
+    return payload
+
+
 def mint_owner_token(path: Path = None, verbose: bool = True) -> str:
     """Create `bridge.token` at mode 0600 and return the new secret.
 
@@ -4627,6 +5324,14 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     daemon_threads = True
 
+    #: On Windows `SO_REUSEADDR` is a *share* flag: it lets a second process bind a
+    #: port that is already listening, and then both processes race for every
+    #: connection. That silently produced the "my named tunnel has no hostname"
+    #: report while the process answering was an older bridge. Ask for an
+    #: exclusive listener there instead; Unix keeps `SO_REUSEADDR` so a quick
+    #: restart is not blocked by TIME_WAIT.
+    allow_reuse_address = os.name != "nt"
+
     def __init__(self, *args, max_concurrent: int = None, **kwargs):
         super().__init__(*args, **kwargs)
         raw = (max_concurrent if max_concurrent is not None
@@ -4638,6 +5343,53 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._inflight = threading.Semaphore(self.max_concurrent)
         self.rejected_connections = 0
         self._last_saturation_event = 0.0
+
+    def server_bind(self):
+        """Bind exclusively on Windows, and name the server by address everywhere.
+
+        `http.server.HTTPServer.server_bind` fills `server_name` with
+        `socket.getfqdn(host)` — a reverse DNS lookup of the bind address
+        that runs *before* `listen()`, so on hosts where that lookup stalls
+        (measured at 35 s on some macOS/VM resolvers) the bridge socket is
+        bound but answers nothing for the whole stall: readiness probes
+        time out against a perfectly healthy tree. Nothing in the bridge
+        reads the FQDN — the handler uses the numeric `server_port` — so
+        keep the bound tuple and skip the lookup entirely.
+
+        Windows needs one extra step: `SO_EXCLUSIVEADDRUSE` is the flag that
+        makes a second bind on the same port fail (see `allow_reuse_address`),
+        and it has to be set before `bind()`.
+        """
+        if os.name == "nt":
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except (AttributeError, OSError):
+                pass
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
+
+    # Companion IPv6-loopback listener (Dec 2026 localhost fix): created by
+    # create_http_server when bound to IPv4 loopback, stored on the primary
+    # so lifecycle calls here tear it down too. Its own attribute is never
+    # set, so these overrides do not recurse when it shuts down itself.
+    def shutdown(self):
+        super().shutdown()
+        v6 = getattr(self, "bridge_ipv6_server", None)
+        if v6 is not None:
+            v6.shutdown()
+            v6.server_close()
+
+    def server_close(self):
+        super().server_close()
+        v6 = getattr(self, "bridge_ipv6_server", None)
+        if v6 is not None:
+            try:
+                v6.shutdown()
+            except OSError:
+                pass
+            v6.server_close()
 
     def process_request(self, request, client_address):
         if not self._inflight.acquire(blocking=False):
@@ -4677,6 +5429,24 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         finally:
             self._inflight.release()
 
+    def handle_error(self, request, client_address):
+        """Swallow client-disconnect tracebacks; report everything else.
+
+        socketserver's default prints a full traceback per aborted
+        connection. A browser giving up on a long-running request
+        (the self-test takes minutes) is routine operator behaviour,
+        not a bridge fault — on Windows it arrives as
+        ConnectionAbortedError/WSAECONNABORTED (10053), on Unix as
+        ECONNRESET/EPIPE. Real handler bugs still go to stderr.
+        """
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionAbortedError,
+                           ConnectionResetError, ConnectionRefusedError)):
+            return
+        if isinstance(exc, OSError) and exc.errno in (32, 104, 10052, 10053, 10054, 10055):
+            return
+        super().handle_error(request, client_address)
+
     def _send_busy(self, request):
         body = json.dumps({
             "error": (f"bridge is at its concurrent-request limit "
@@ -4713,11 +5483,62 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             pass
 
 
+class _LoopbackV6Server(BoundedThreadingHTTPServer):
+    """IPv6-loopback companion listener (Dec 2026 localhost fix).
+
+    Same handler and BridgeState as the primary IPv4 server; exists only so
+    a client that resolves `localhost` to ::1 first still reaches the
+    bridge. Studio 0.751+ refuses HttpService to literal IPs, so the plugin
+    polls the name `localhost`, whose resolution order is the client's
+    choice. Bound best-effort by create_http_server; the primary's
+    shutdown/server_close tear this one down.
+    """
+
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+
+#: How long a restart may wait for the previous listener to release its port.
+BIND_RETRY_SECONDS = 6.0
+
+
+def _bind_with_grace(host, port, state, max_concurrent_requests):
+    """Bind the listener, tolerating the port's previous owner for a few seconds.
+
+    `BoundedThreadingHTTPServer` sets `SO_EXCLUSIVEADDRUSE` on Windows instead of
+    `SO_REUSEADDR` (see `allow_reuse_address`), so a port whose last listener left
+    connections in `TIME_WAIT` can refuse a bind for a moment. That is exactly the
+    Ctrl+C-then-restart rhythm, and failing on it would be a worse trade than the
+    hazard the exclusive flag removes. A *live* bridge is different: it answers
+    `/api/health`, so the wait is skipped and the error surfaces immediately.
+    """
+    deadline = time.monotonic() + BIND_RETRY_SECONDS
+    while True:
+        try:
+            return BoundedThreadingHTTPServer((host, port), make_http_handler(state),
+                                              max_concurrent=max_concurrent_requests)
+        except OSError as exc:
+            busy = getattr(exc, "errno", None) == errno.EADDRINUSE or (
+                os.name == "nt" and getattr(exc, "winerror", None) == 10048)
+            if not busy or probe_existing_bridge(host, port):
+                raise
+            if time.monotonic() >= deadline:
+                raise OSError(
+                    errno.EADDRINUSE,
+                    f"{host}:{port} is still held by something that is not an Arena bridge; "
+                    "stop it or choose another --port",
+                ) from exc
+            time.sleep(0.5)
+
+
 def create_http_server(
     host: str = "127.0.0.1",
     port: int = 8077,
     token: str = None,
     read_only: bool = False,
+    compact: bool = None,
+    defer_tools: bool = None,
+    toolsets=None,
     guard_place_id: int = None,
     state_dir: str = None,
     auto_tunnel: bool = False,
@@ -4766,6 +5587,9 @@ def create_http_server(
     state = BridgeState(
         token=resolved_token,
         read_only=read_only,
+        compact=compact,
+        defer_tools=defer_tools,
+        toolsets=toolsets,
         guard_place_id=guard_place_id,
         state_dir=state_dir,
         auto_tunnel=False,  # started after the socket is bound, so the port is known
@@ -4791,12 +5615,24 @@ def create_http_server(
         if isinstance(frame_ancestors, str):
             frame_ancestors = [o.strip() for o in frame_ancestors.split(",") if o.strip()]
         state.frame_ancestors = [str(o).strip().rstrip("/") for o in frame_ancestors if str(o).strip()]
-    httpd = BoundedThreadingHTTPServer((host, port), make_http_handler(state),
-                                       max_concurrent=max_concurrent_requests)
+    httpd = _bind_with_grace(host, port, state, max_concurrent_requests)
     httpd.daemon_threads = True
     # Set before serving: `_report_saturation` reads it off the server instance.
     httpd.bridge_state = state
     bound_port = httpd.server_address[1]
+    if host in ("127.0.0.1", "localhost"):
+        try:
+            v6_httpd = _LoopbackV6Server(("::1", int(httpd.server_address[1]), 0, 0),
+                                         make_http_handler(state),
+                                         max_concurrent=max_concurrent_requests)
+            v6_httpd.daemon_threads = True
+            v6_httpd.bridge_state = state
+            httpd.bridge_ipv6_server = v6_httpd
+            threading.Thread(target=v6_httpd.serve_forever,
+                             kwargs={"poll_interval": 0.5}, daemon=True,
+                             name="arena-bridge-ipv6-loopback").start()
+        except OSError as exc:
+            print(f"[bridge] IPv6 loopback listener unavailable ({exc}); localhost clients will use IPv4.", flush=True)
     state.bind_host = host
     state.bind_port = int(bound_port)
     state.tunnel.port = int(bound_port)
@@ -4921,6 +5757,17 @@ def main():
                              if os.environ.get("BRIDGE_MCP_AUTO_TASK_MS") else 0.0),
                     help="Promote a tool call to an MCP task handle when it runs longer than this many "
                          "milliseconds (0 = never; needs the client to declare the tasks extension)")
+    ap.add_argument("--compact", action="store_true",
+                    default=os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Compact tool-result text (shorter trees/source/results; structuredContent stays complete)")
+    ap.add_argument("--defer-tools", action="store_true",
+                    default=os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Advertise only the core tools until search_tools reveals specialized ones (hidden tools stay callable by name)")
+    ap.add_argument("--toolsets", default=os.environ.get("BRIDGE_TOOLSETS", ""),
+                    help="Comma-separated tool presets to advertise (core, studio, build, qa, media, ops, web); empty = all tools")
+    ap.add_argument("--preset", choices=["safe", "balanced", "full"],
+                    default=os.environ.get("BRIDGE_PRESET") or None,
+                    help="Launch preset: safe (Inspector + gate all), balanced (token + gate destructive), full (gate off). Explicit --read-only/--require-confirm win.")
     ap.add_argument("--state-dir", default=os.environ.get("BRIDGE_STATE_DIR"),
                     help="Directory for bus/token/audit/tunnel state (default: roblox-bridge/bridge_state)")
     ap.add_argument("--web", choices=["off", "read", "write"], default=None,
@@ -4952,11 +5799,38 @@ def main():
     if args.web_max_bytes:
         os.environ["BRIDGE_WEB_MAX_BYTES"] = str(args.web_max_bytes)
 
+    # One bridge per port. Starting a second one does not "just fail": on Windows
+    # both binds succeed (`SO_REUSEADDR` is a share flag there) and the two
+    # processes race for every request, so the operator debugs the wrong bridge.
+    # Refuse before a socket exists.
+    existing = probe_existing_bridge(args.host, args.port)
+    if existing:
+        print(
+            f"[bridge] port {args.port} is already served by Arena bridge "
+            f"v{existing.get('version') or 'unknown'}. Refusing to start a second bridge on "
+            "one port: requests would be split between two processes (on Windows both binds "
+            "succeed silently), and the flags you just passed would not be the ones answering.",
+            flush=True,
+        )
+        print(
+            f"[bridge] Stop the running bridge (Ctrl+C in that window) and retry, or use a "
+            f"different port: --port {int(args.port) + 1}",
+            flush=True,
+        )
+        raise SystemExit(2)
+
+    effective_read_only, effective_require_confirm = args.read_only, args.require_confirm
+    if args.preset:
+        effective_read_only, effective_require_confirm = resolve_launch_preset(
+            args.preset,
+            read_only=True if "--read-only" in sys.argv else None,
+            require_confirm=args.require_confirm if "--require-confirm" in sys.argv else None,
+        )
     srv, state = create_http_server(
         host=args.host,
         port=args.port,
         token=args.token,
-        read_only=args.read_only,
+        read_only=effective_read_only,
         guard_place_id=args.place_id,
         state_dir=args.state_dir,
         auto_tunnel=args.tunnel,
@@ -4967,11 +5841,14 @@ def main():
         public_url=args.public_url,
         sweep_interval=args.sweep_interval,
         sweep_offline_seconds=args.sweep_offline,
-        require_confirm=args.require_confirm,
+        require_confirm=effective_require_confirm,
         confirm_ttl_seconds=args.confirm_ttl,
         confirm_allowance_seconds=args.confirm_allowance,
         confirm_wait_seconds=args.confirm_wait,
         auto_task_ms=args.auto_task_ms,
+        compact=args.compact,
+        defer_tools=args.defer_tools,
+        toolsets=args.toolsets or None,
         # v7.0.2 made authentication opt-in, but `not bool(args.auth)` alone meant
         # that a credential the caller *explicitly supplied* was thrown away:
         # `--token X` (and `setup.py --tunnel`, which always passes one) still
@@ -4987,6 +5864,10 @@ def main():
         frame_ancestors=args.frame_ancestors,
     )
     ro_str = " [READ-ONLY INSPECTOR]" if state.read_only else ""
+    compact_str = " [COMPACT]" if getattr(state, "compact", False) else ""
+    defer_str = " [DEFER-TOOLS]" if getattr(state, "defer_tools", False) else ""
+    toolsets_str = (" [TOOLSETS:" + ",".join(getattr(state, "toolset_presets", ()) or ()) + "]"
+                    if getattr(state, "toolset_presets", ()) else "")
     bound_port = srv.server_address[1]
     if not state.token:
         # v6.1.0 (P0-S5): open mode is an explicit choice now, so it is recorded
@@ -5003,7 +5884,7 @@ def main():
         except Exception:  # noqa: BLE001 - telemetry must never stop startup
             pass
     print(
-        f"[bridge] v{VERSION}{ro_str} listening on {args.host}:{bound_port} "
+        f"[bridge] v{VERSION}{ro_str}{compact_str}{defer_str}{toolsets_str} listening on {args.host}:{bound_port} "
         f"(token {'set' if state.token else 'DISABLED (open admin)'}, "
         f"Control Center http://127.0.0.1:{bound_port}/, "
         f"MCP http://127.0.0.1:{bound_port}/mcp, ops http://127.0.0.1:{bound_port}/#ops)",

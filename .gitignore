@@ -8,9 +8,15 @@ roblox-bridge/snapshots/*.tmp
 roblox-bridge/tools/luau-compile.exe
 roblox-bridge/tools/luau-analyze.exe
 roblox-bridge/bridge_state/
+roblox-bridge/recordings/
 roblox-bridge/dist/
 .arena-update.json
 .arena-managed-files
+
+# Generated MCP client configs (setup.py --write-mcp). The HTTP variant
+# embeds the bridge Bearer token, so these stay local-only, never committed.
+.mcp.json
+.vscode/mcp.json
 
 # Generated release artifacts (rebuild with roblox-bridge/tools/build_release.py)
 release-artifacts/

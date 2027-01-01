@@ -165,6 +165,9 @@ jobs:
         # indented so badly that this file did not parse as YAML at all.
         run: make docs-check
 
+      - name: UI de-slop gate
+        run: make deslop
+
       - name: No credential, state file or private key is tracked
         run: make secrets
 

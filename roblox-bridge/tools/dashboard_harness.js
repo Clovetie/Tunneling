@@ -205,6 +205,15 @@ function loadDashboard() {
     copyMcpConfig: typeof copyMcpConfig === 'function' ? copyMcpConfig : null,
     POLICY_PILL_CLASS: typeof POLICY_PILL_CLASS === 'object' ? POLICY_PILL_CLASS : null,
     CHORD_TARGETS: typeof CHORD_TARGETS === 'object' ? CHORD_TARGETS : null,
+    filterPalette: typeof filterPalette === 'function' ? filterPalette : null,
+    paletteActions: typeof paletteActions === 'function' ? paletteActions : null,
+    paletteScore: typeof paletteScore === 'function' ? paletteScore : null,
+    openPalette: typeof openPalette === 'function' ? openPalette : null,
+    closePalette: typeof closePalette === 'function' ? closePalette : null,
+    paletteOpen: () => (typeof PALETTE_OPEN === 'boolean' ? PALETTE_OPEN : null),
+    toggleDensity: typeof toggleDensity === 'function' ? toggleDensity : null,
+    setAccent: typeof setAccent === 'function' ? setAccent : null,
+    cycleAccent: typeof cycleAccent === 'function' ? cycleAccent : null,
     lastTunnel: () => LAST_TUNNEL,
     policyReport: () => POLICY_REPORT,
   })`, sandbox, { filename: 'dashboard-expose.js' });
@@ -509,7 +518,7 @@ check('delegated listeners are registered for every action event', () => {
    test that says which side to update, instead of silently testing a shape the
    bridge no longer emits.
    --------------------------------------------------------------------------- */
-const POLICY_REPORT_KEYS = ['version', 'generatedAt', 'riskLevel', 'actionableRisks',
+const POLICY_REPORT_KEYS = ['version', 'generatedAt', 'mcpTools', 'riskLevel', 'actionableRisks',
   'exposed', 'risks', 'auth', 'confirmGate', 'network', 'tunnel', 'web', 'surface'];
 
 function policyFixture(over) {
@@ -537,6 +546,8 @@ function policyFixture(over) {
            searchProviders: [], searchFallback: 'duckduckgo',
            blockPrivateNetworks: true, warning: null },
     surface: { mcpTools: 107, mcpResources: 14, mcpResourceTemplates: 3, mcpPrompts: 16 },
+    mcpTools: { tools: 130, totalTools: 130, chars: 200110, approxTokens: 50027,
+                deferTools: false, toolsets: [] },
   };
   return Object.assign(base, over || {});
 }
@@ -554,7 +565,7 @@ check('Control Center groups the expanded workbenches with accessible tabs', () 
     assert(new RegExp(`id="tab-${name}"[^>]*role="tabpanel"[^>]*aria-labelledby="nav-${name}"`).test(html), `missing labelled panel ${name}`);
   }
   assert(/\.nav-group/.test(css) && /@media\(max-width:760px\)/.test(css), 'grouped navigation has no responsive treatment');
-  assert(/id="tab-quality"/.test(html) && /120 MCP tools/.test(html), 'Quality Bench or current tool count is missing');
+  assert(/id="tab-quality"/.test(html) && /135 MCP tools/.test(html), 'Quality Bench or current tool count is missing');
   assert(!/118 Total MCP Tools|33 reusable Luau modules/.test(html), 'stale dashboard counts remain visible');
   return '13 named panels, grouped navigation, roving tab semantics and current tool inventory';
 });
@@ -809,6 +820,38 @@ check('U3: shortcuts never fire while typing or with a modifier held', () => {
   return '5 guard cases inert, / prevents quick-find and toasts, g+o → Operations, g+w → Workflow';
 });
 
+check('v8 command palette filters, opens, and view prefs toggle safely', () => {
+  const items = [
+    { title: 'Refresh operations panel', hint: 'ops' },
+    { title: 'Go to Overview', hint: 'section' },
+    { title: 'Refresh metrics', hint: 'metrics' },
+  ];
+  assert(ctx.filterPalette(items, '').length === 3, 'empty query keeps every item');
+  assert(ctx.filterPalette(items, 'ref')[0].title === 'Refresh operations panel', 'prefix match ranks first');
+  assert(ctx.filterPalette(items, 'metrics')[0].title === 'Refresh metrics', 'substring match works');
+  assert(ctx.filterPalette(items, 'rfrshm').length >= 1, 'subsequence match works');
+  assert(ctx.filterPalette(items, 'zzzz').length === 0, 'non-match empties the list');
+  const actions = ctx.paletteActions();
+  assert(actions.some(a => a.title === 'Refresh operations panel'), 'palette offers ops refresh');
+  // Section jumps are built from [role=tab] elements; the harness stub DOM
+  // returns no querySelectorAll matches, so that source is exercised in the
+  // browser only. The ops actions below are the stub-verifiable half.
+  ctx.openPalette();
+  assert(ctx.paletteOpen() === true, 'openPalette marks the palette open');
+  assert(!el('palette').hidden, 'palette element is shown');
+  assert(el('palette-list').children.length > 0, 'palette rows rendered');
+  ctx.closePalette();
+  assert(ctx.paletteOpen() === false && el('palette').hidden, 'closePalette hides it');
+  ctx.toggleDensity();
+  assert(ctx.document.body.dataset.density === 'compact', 'density toggles to compact');
+  ctx.toggleDensity();
+  assert(!ctx.document.body.dataset.density, 'density toggles back');
+  assert(ctx.setAccent('teal') === true && ctx.document.body.dataset.accent === 'teal', 'teal accent applies');
+  assert(ctx.setAccent('nope') === false, 'unknown accent refused');
+  ctx.setAccent('blue');
+  return 'fuzzy filter ranks prefix over substring over subsequence; palette and prefs verified';
+});
+
 check('the page keeps its token out of URLs', () => {
   const src = stripComments(fs.readFileSync(path.join(STATIC, 'dashboard.js'), 'utf8'));
   const leaks = src.match(/[?&]token=/g) || [];
@@ -1059,7 +1102,7 @@ check('workflow canvas minimap and bounded layout export/import work safely', ()
 const fac = ctx.Facility;
 
 check('Facility starts lazy and stops polling when deactivated via showTab', () => {
-  assert(fac && fac.VERSION === '7.5.0', 'window.Facility version missing');
+  assert(fac && fac.VERSION === '8.3.0', 'window.Facility version missing');
   assert(fac.state.active === false && fac.state.mounted === false, 'Facility polled or mounted before tab activation');
   fac.activate(false);
   assert(fac.state.mounted === false && fac.state.timer === null, 'activate(false) must leave Facility unmounted and stopped');

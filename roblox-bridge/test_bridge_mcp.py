@@ -102,7 +102,7 @@ def dashboard_bundle() -> str:
 
 
 class _MockTunnelHealthResponse:
-    def __init__(self, version="7.5.0", ok=True, status=200, final_url=None):
+    def __init__(self, version="8.6.2", ok=True, status=200, final_url=None):
         self.status = status
         self.final_url = final_url
         self._body = json.dumps({"ok": ok, "version": version}).encode("utf-8")
@@ -120,7 +120,7 @@ class _MockTunnelHealthResponse:
         return False
 
 
-def _mock_tunnel_health_response(version="7.5.0", ok=True, status=200, final_url=None):
+def _mock_tunnel_health_response(version="8.6.2", ok=True, status=200, final_url=None):
     return _MockTunnelHealthResponse(version=version, ok=ok, status=status, final_url=final_url)
 
 
@@ -640,8 +640,9 @@ class TestServerJobLifecycle(unittest.TestCase):
         peer = self.state.record_poll({"peer": ["server-long"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
         job, _ = self.state.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=30)
         with self.state.lock:
-            self.state.jobs[job["id"]].update({"status": "running", "claimedBy": peer["peerId"], "claimed": time.time() - 8})
-            self.state.peers[peer["peerId"]]["lastPoll"] = time.time() - 8
+            stale_at = time.time() - (bridge_server.PEER_ONLINE_WINDOW + 3)
+            self.state.jobs[job["id"]].update({"status": "running", "claimedBy": peer["peerId"], "claimed": stale_at})
+            self.state.peers[peer["peerId"]]["lastPoll"] = stale_at
         with self.state.lock:
             rows = self.state._active_peers_unlocked()
         row = next(p for p in rows if p["peerId"] == peer["peerId"])
@@ -674,6 +675,54 @@ class TestServerJobLifecycle(unittest.TestCase):
         final = self.state.direct_dispatch("get_job", {"id": job["id"]})
         self.assertEqual(final["error"].split(":", 1)[0], "probe_timeout")
         self.assertIsInstance(final.get("auditSeq"), int)
+
+    def test_self_test_single_flight_shares_one_run_across_concurrent_callers(self):
+        """Regression: concurrent self-test calls each spawned a full suite.
+
+        The suite runs for minutes; an operator re-clicking after a browser
+        timeout (or a retrying agent) used to launch a second full run in
+        parallel, doubling CPU load and racing the first for state. Concurrent
+        callers must share the in-flight run; a call after completion runs fresh.
+        """
+        import mcp_core
+
+        calls = []
+        release = threading.Event()
+
+        def fake_impl(client, include_studio_smoke=True, timeout=600):
+            calls.append(1)
+            release.wait(timeout=10)
+            return {"ok": True, "marker": len(calls)}
+
+        results = []
+        errors = []
+
+        def call():
+            try:
+                results.append(mcp_core.run_bridge_self_test(None, include_studio_smoke=False, timeout=30))
+            except Exception as exc:  # noqa: BLE001 - asserted empty below
+                errors.append(exc)
+
+        with mock.patch.object(mcp_core, "_run_bridge_self_test_impl", side_effect=fake_impl):
+            threads = [threading.Thread(target=call) for _ in range(3)]
+            for t in threads:
+                t.start()
+            # Give the other two threads time to pile onto the guard, then let
+            # the single shared run finish.
+            deadline = time.monotonic() + 10
+            while not calls and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            release.set()
+            for t in threads:
+                t.join(timeout=30)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(calls), 1, "concurrent self-test calls must share one run")
+            self.assertEqual(len(results), 3)
+            self.assertTrue(all(r is results[0] for r in results))
+            again = mcp_core.run_bridge_self_test(None, include_studio_smoke=False, timeout=30)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(again["marker"], 2)
 
 
 class TestServerDmJobHardening(unittest.TestCase):
@@ -847,9 +896,10 @@ class TestServerDmJobHardening(unittest.TestCase):
             peer = st.record_poll({"peer": ["srv"], "dm": ["server"], "place": ["Test"], "placeId": ["1"]})
             job, _done = st.enqueue_job("run_luau", {"code": "task.wait(10)"}, dm="server", timeout=60)
             with st.lock:
+                stale_at = time.time() - (bridge_server.PEER_ONLINE_WINDOW + 3)
                 st.jobs[job["id"]].update({"status": "running", "claimedBy": peer["peerId"],
-                                           "claimed": time.time() - 8})
-                st.peers[peer["peerId"]]["lastPoll"] = time.time() - 8  # stale: past PEER_ONLINE_WINDOW
+                                           "claimed": stale_at})
+                st.peers[peer["peerId"]]["lastPoll"] = stale_at  # stale: past PEER_ONLINE_WINDOW
             # The heartbeat is stale, but a busy peer must still read as online + busy.
             with st.lock:
                 rows = st._active_peers_unlocked()
@@ -933,7 +983,7 @@ class TestServerDmJobHardening(unittest.TestCase):
             st.poll_for_job(peer, wait_seconds=0.01)
             # Heartbeat starvation while busy: the plugin cannot poll mid-job.
             with st.lock:
-                st.peers[peer["peerId"]]["lastPoll"] = time.time() - 10.25
+                st.peers[peer["peerId"]]["lastPoll"] = time.time() - (bridge_server.PEER_ONLINE_WINDOW + 0.25)
             st.complete_job({"id": job["id"], "ok": True,
                              "result": {"returned": '{"elapsed":10.0}', "stdout": "", "stderr": ""},
                              "peerId": peer["peerId"], "dm": "server"})
@@ -947,6 +997,44 @@ class TestServerDmJobHardening(unittest.TestCase):
             self.assertTrue(row["online"], "peer reads offline right after completing a job")
             self.assertLess(float(row["ageSeconds"]), 5.0)
             self.assertFalse(row["busy"])
+        finally:
+            st._reaper_stop.set()
+            st.tunnel.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_idle_peer_in_plugin_backoff_gap_stays_online(self):
+        """Regression: a healthy Studio read as offline between polls.
+
+        The plugin refreshes `lastPoll` throughout the server's 8s
+        long-poll, but after an empty poll it idle-backs-off (up to
+        ~5.25s, plus a 3s wait on its HTTP-error path) before polling
+        again. The old 5.0s PEER_ONLINE_WINDOW expired in the tail of
+        that legitimate gap, so /api/state reported studio_connected=
+        False — the dashboard's permanent "Waiting for Studio" — for a
+        peer that was polling happily all along. The window must cover
+        the gap (an 8s-old heartbeat is a live idle peer) while still
+        expiring for a peer that really has gone away.
+        """
+        st, tmp = self._new_state()
+        try:
+            peer = st.record_poll({"peer": ["srv"], "dm": ["edit"], "place": ["Test"], "placeId": ["1"]})
+            # 8s since the last refresh: past the old window, inside the
+            # plugin's worst legitimate idle gap (backoff + error wait).
+            with st.lock:
+                st.peers[peer["peerId"]]["lastPoll"] = time.time() - 8.0
+                rows = st._active_peers_unlocked()
+                online, _summary = st.legacy_studio_summary_unlocked()
+            row = next(p for p in rows if p["peerId"] == peer["peerId"])
+            self.assertTrue(row["online"], "idle peer in its plugin backoff gap reads offline")
+            self.assertTrue(online, "legacy studio summary disagrees: dashboard would say offline")
+            # ...but a peer silent for longer than the window is gone.
+            with st.lock:
+                st.peers[peer["peerId"]]["lastPoll"] = time.time() - (bridge_server.PEER_ONLINE_WINDOW + 1.0)
+                rows = st._active_peers_unlocked()
+                online, _summary = st.legacy_studio_summary_unlocked()
+            row = next(p for p in rows if p["peerId"] == peer["peerId"])
+            self.assertFalse(row["online"])
+            self.assertFalse(online)
         finally:
             st._reaper_stop.set()
             st.tunnel.stop()
@@ -1456,13 +1544,144 @@ class TestConnectionDiagnostics(unittest.TestCase):
         self.assertEqual(invalid["status"], "bridge_error")
         self.assertEqual(invalid["peers"]["status"], "unknown")
 
+    def test_diagnose_blames_rejected_plugin_polls_when_no_peer(self):
+        """A plugin polling with a stale token never registers, so the
+        registry is empty \u2014 diagnose must name the rejected polls (with
+        the setup.py fix and the localhost rule), not just say open Studio."""
+        from mcp_core import diagnose_connection_helper
+        client = mock.Mock()
+        client.direct_dispatch = None
+        client.read_only = False
+        client.health.return_value = {"ok": True, "version": "8.5.0", "authMode": "scoped",
+                                      "read_only": False, "queuePaused": False,
+                                      "pluginAuth": {"rejections": 7, "lastStatus": 401,
+                                                     "lastPath": "/api/poll", "lastAt": 123.5}}
+        client.peers.return_value = {"peers": [], "onlineCount": 0}
+        result = diagnose_connection_helper(client)
+        self.assertEqual(result["status"], "no_peer")
+        self.assertEqual(result["pluginAuth"]["rejections"], 7)
+        self.assertEqual(result["pluginAuth"]["lastStatus"], 401)
+        self.assertEqual(result["pluginAuth"]["lastPath"], "/api/poll")
+        entry = next(c for c in result["checks"] if c["code"] == "plugin_auth_rejected")
+        self.assertEqual(entry["severity"], "error")
+        self.assertIn("setup.py", entry["nextStep"])
+        self.assertIn("localhost", entry["nextStep"])
+        self.assertIn("cannot use wss://", entry["nextStep"])
+        client.submit_job.assert_not_called()
+
+    def test_diagnose_names_token_fingerprints_on_mismatch(self):
+        """F1: with presented/expected fingerprints, diagnose names the
+        wrong-folder install (and setup.py --fix); a matching fingerprint
+        reads as a rotation race. Garbage fingerprints are dropped, never
+        echoed into the report."""
+        from mcp_core import diagnose_connection_helper
+
+        def run_with(plugin_auth):
+            client = mock.Mock()
+            client.direct_dispatch = None
+            client.read_only = False
+            client.health.return_value = {"ok": True, "version": "8.5.0", "authMode": "scoped",
+                                          "read_only": False, "queuePaused": False,
+                                          "pluginAuth": plugin_auth}
+            client.peers.return_value = {"peers": [], "onlineCount": 0}
+            return diagnose_connection_helper(client)
+
+        base_auth = {"rejections": 3, "lastStatus": 401, "lastPath": "/api/poll", "lastAt": 1.0}
+        mismatch = run_with({**base_auth, "lastPresentedFingerprint": "deadbeef",
+                             "expectedFingerprint": "0123abcd"})
+        self.assertEqual(mismatch["pluginAuth"]["fingerprintMatches"], False)
+        entry = next(c for c in mismatch["checks"] if c["code"] == "plugin_auth_rejected")
+        self.assertIn("deadbeef", entry["nextStep"])
+        self.assertIn("0123abcd", entry["nextStep"])
+        self.assertIn("--fix", entry["nextStep"])
+        matching = run_with({**base_auth, "lastPresentedFingerprint": "0123abcd",
+                             "expectedFingerprint": "0123abcd"})
+        self.assertEqual(matching["pluginAuth"]["fingerprintMatches"], True)
+        entry = next(c for c in matching["checks"] if c["code"] == "plugin_auth_rejected")
+        self.assertIn("rotation race", entry["nextStep"])
+        garbage = run_with({**base_auth, "lastPresentedFingerprint": "not-a-fingerprint!",
+                            "expectedFingerprint": "0123abcd"})
+        self.assertIsNone(garbage["pluginAuth"]["lastPresentedFingerprint"])
+        self.assertIsNone(garbage["pluginAuth"]["fingerprintMatches"])
+        self.assertNotIn("not-a-fingerprint", json.dumps(garbage))
+
+    def test_setup_fix_unifies_sibling_checkout_tokens(self):
+        """I3: fix_sibling_checkouts copies this folder's token into
+        mismatching and token-less sibling checkouts and reports rows by
+        fingerprint only -- no token value appears anywhere in the report."""
+        from auth_core import token_fingerprint
+        parent = Path(tempfile.mkdtemp(prefix="arena-i3-"))
+        folders = {}
+        for name, tok in (("checkout-a", "token-alpha-123"),
+                          ("checkout-b", "token-bravo-456"), ("checkout-c", None)):
+            folder = parent / name
+            folder.mkdir(parents=True)
+            (folder / "ArenaBridge.lua").write_text("-- stub", encoding="utf-8")
+            (folder / "server.py").write_text("# stub", encoding="utf-8")
+            if tok:
+                (folder / "bridge.token").write_text(tok, encoding="utf-8")
+            folders[name] = folder
+        with mock.patch.object(bridge_setup, "HERE", folders["checkout-a"]):
+            rows = bridge_setup.fix_sibling_checkouts("token-alpha-123")
+        by_name = {Path(r["path"]).name: r for r in rows}
+        self.assertIn("checkout-b", by_name)
+        self.assertIn("checkout-c", by_name)
+        self.assertEqual(by_name["checkout-b"]["action"], "bridge.token unified")
+        self.assertEqual(by_name["checkout-c"]["action"], "bridge.token unified")
+        self.assertEqual((folders["checkout-b"] / "bridge.token").read_text(encoding="utf-8"),
+                         "token-alpha-123")
+        self.assertEqual((folders["checkout-c"] / "bridge.token").read_text(encoding="utf-8"),
+                         "token-alpha-123")
+        self.assertEqual(by_name["checkout-b"]["fingerprint"], token_fingerprint("token-alpha-123"))
+        self.assertNotIn("token-alpha-123", json.dumps(rows))
+        self.assertNotIn("token-bravo-456", json.dumps(rows))
+
+    def test_kit_deadline_checker_flags_january_2027_patterns(self):
+        """I4: tools/check_kit_deadlines.py fails on GetProductInfoAsync
+        ProductId reads, PlayerOwnsBundleAsync, and unreviewed GameId use;
+        reviewed lines (-- deadline-ok) and .Id reads pass."""
+        import subprocess
+        script = Path(__file__).resolve().parent.parent / "tools" / "check_kit_deadlines.py"
+        bad_dir = Path(tempfile.mkdtemp(prefix="arena-i4-"))
+        (bad_dir / "Bad.luau").write_text(
+            "local info = MarketplaceService:GetProductInfoAsync(1, Enum.InfoType.Asset)\n"
+            "print(info.ProductId)\n"
+            "local own = MarketplaceService:PlayerOwnsBundleAsync(player, 7)\n"
+            "print(game.GameId)\n", encoding="utf-8")
+        proc = subprocess.run([sys.executable, "-B", str(script), str(bad_dir)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("productid-field", proc.stdout)
+        self.assertIn("owns-bundle", proc.stdout)
+        self.assertIn("game-id", proc.stdout)
+        (bad_dir / "Bad.luau").write_text(
+            "local info = MarketplaceService:GetProductInfoAsync(1, Enum.InfoType.Asset)\n"
+            "print(info.Id)\n"
+            "print(game.GameId) -- deadline-ok: identity reporting only\n", encoding="utf-8")
+        proc = subprocess.run([sys.executable, "-B", str(script), str(bad_dir)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
+    def test_plugin_uses_localhost_name_not_ip_literal(self):
+        """Studio 0.751+ (Dec 2026) refuses HttpService to literal private
+        IPs before sending; the plugin must default to (and setup.py bake)
+        the localhost NAME, and its poll loop must classify the refusal."""
+        lua = (HERE / "ArenaBridge.lua").read_text(encoding="utf-8")
+        self.assertIn('local BRIDGE_URL = "http://localhost:8077"', lua)
+        self.assertNotIn('local BRIDGE_URL = "http://127.0.0.1', lua)
+        self.assertIn("private/reserved", lua)
+        self.assertIn("pollIpBlocked", lua)
+        setup_src = (HERE / "setup.py").read_text(encoding="utf-8")
+        self.assertIn('local BRIDGE_URL = "http://localhost:{port}"', setup_src)
+        self.assertNotIn('local BRIDGE_URL = "http://127.0.0.1:{port}"', setup_src)
+
     def test_registry_only_mode_never_probes_or_reads_the_local_plugin(self):
         from mcp_core import diagnose_connection_helper
         client = mock.Mock()
         client.direct_dispatch = None
         client.read_only = True
-        client.health.return_value = {"ok": True, "version": "7.5.0", "authMode": "scoped"}
-        client.peers.return_value = {"peers": [{"online": True, "dm": "edit", "pluginVersion": "7.5.0"}]}
+        client.health.return_value = {"ok": True, "version": "8.5.0", "authMode": "scoped"}
+        client.peers.return_value = {"peers": [{"online": True, "dm": "edit", "pluginVersion": "8.5.0"}]}
         with mock.patch.object(bridge_setup, "plugins_dir", side_effect=AssertionError("must stay opt-in")):
             result = diagnose_connection_helper(client)
         self.assertNotIn("studioProbe", result)
@@ -1480,13 +1699,13 @@ class TestConnectionDiagnostics(unittest.TestCase):
         client = mock.Mock()
         client.direct_dispatch = None
         client.read_only = True
-        client.health.return_value = {"ok": True, "version": "7.5.0", "authMode": "scoped"}
+        client.health.return_value = {"ok": True, "version": "8.5.0", "authMode": "scoped"}
         client.peers.return_value = {"peers": [
-            {"online": True, "dm": "edit", "pluginVersion": "7.5.0", "peerId": "private-peer-id"},
+            {"online": True, "dm": "edit", "pluginVersion": "8.5.0", "peerId": "private-peer-id"},
         ]}
         client.submit_job.return_value = {"status": "done", "result": {
             "place": "Private Place Name", "placeId": 123, "peerId": "private-peer-id",
-            "pluginVersion": "7.5.0", "studio": "0.640.0.0", "dm": "edit",
+            "pluginVersion": "8.5.0", "studio": "0.640.0.0", "dm": "edit",
         }}
         result = execute_tool(client, "diagnose_connection", {
             "probeStudio": True, "dm": "edit", "peerId": "private-peer-id",
@@ -1497,7 +1716,7 @@ class TestConnectionDiagnostics(unittest.TestCase):
             dm="edit", peer_id="private-peer-id")
         self.assertEqual(result["studioProbe"]["status"], "responded")
         self.assertEqual(result["studioProbe"]["dataModel"], "edit")
-        self.assertEqual(result["studioProbe"]["pluginVersion"], "7.5.0")
+        self.assertEqual(result["studioProbe"]["pluginVersion"], "8.5.0")
         encoded = json.dumps(result)
         self.assertNotIn("Private Place Name", encoded)
         self.assertNotIn("private-peer-id", encoded)
@@ -1517,7 +1736,7 @@ class TestConnectionDiagnostics(unittest.TestCase):
         client = mock.Mock()
         client.direct_dispatch = None
         client.read_only = False
-        client.health.return_value = {"ok": True, "version": "7.5.0", "authMode": "scoped"}
+        client.health.return_value = {"ok": True, "version": "8.5.0", "authMode": "scoped"}
         client.peers.return_value = {"peers": []}
         with tempfile.TemporaryDirectory(prefix="arena-doctor-plugin-") as temp:
             plugin_file = Path(temp) / "ArenaBridge.lua"
@@ -1540,7 +1759,7 @@ class TestConnectionDiagnostics(unittest.TestCase):
         client = mock.Mock()
         client.direct_dispatch = None
         client.read_only = False
-        client.health.return_value = {"ok": True, "version": "7.5.0", "authMode": "scoped"}
+        client.health.return_value = {"ok": True, "version": "8.5.0", "authMode": "scoped"}
         client.peers.return_value = {"peers": [{"online": True, "dm": "edit"}]}
         client.submit_job.return_value = {"status": "error", "reason": "peer_busy",
                                           "error": "private access token=do-not-return"}
@@ -2243,7 +2462,7 @@ class TestV5OpsPlatform(unittest.TestCase):
     def test_ops_report_and_public_health_shape(self):
         status, health = self._req("/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(health["version"], "7.5.0")
+        self.assertEqual(health["version"], "8.6.2")
         self.assertIn("tunnel", health)
         self.assertIn("agents", health)
         status, ops = self._req("/api/ops", token=self.admin_token)
@@ -2358,7 +2577,18 @@ class TestV5OpsPlatform(unittest.TestCase):
                               name="studio.example.com")
         named.binary, named.flavor = "/bin/true", "cloudflared"
         cmd = named._command()
-        self.assertEqual(cmd, ["/bin/true", "tunnel", "--no-autoupdate", "run", "--token", good])
+        # Runs before `run --token`: the child's own metrics server (structured
+        # /ready + /quicktunnel) and a short graceful-shutdown window instead of
+        # cloudflared's 30 s default.
+        metrics_at = cmd.index("--metrics")
+        self.assertTrue(cmd[metrics_at + 1].startswith("127.0.0.1:"))
+        self.assertEqual(cmd[cmd.index("--grace-period") + 1], "5s")
+        without_metrics = [a for i, a in enumerate(cmd) if i not in (metrics_at, metrics_at + 1)]
+        self.assertEqual(
+            without_metrics,
+            ["/bin/true", "tunnel", "--no-autoupdate", "--grace-period", "5s", "run", "--token", good],
+        )
+        self.assertLess(metrics_at, cmd.index("run"))
         self.assertNotIn("--url", cmd)
         shown = named.status()
         self.assertTrue(shown["namedTokenValid"])
@@ -2899,8 +3129,12 @@ class TestV5OpsPlatform(unittest.TestCase):
         from mcp_core import run_bridge_self_test
         output = ('ARENA_TOOL_METRICS={"diagnose_connection":{"calls":1,"durationSec":0.01,"status":"pass"},"generate_mesh":{"calls":1,"durationSec":0.02,"status":"pass"}}\n'
                   'Ran 1 test\nFAILED')
-        fake = mock.Mock(returncode=1, stdout=output)
-        with mock.patch("subprocess.run", return_value=fake):
+        # F2 (2026-12-27): the suite stage spawns via Popen (so cancel can kill
+        # it), delegates still via subprocess.run; fake both boundaries.
+        fake_proc = mock.Mock(returncode=1)
+        fake_proc.communicate.return_value = (output, None)
+        with mock.patch("subprocess.Popen", return_value=fake_proc), \
+                mock.patch("subprocess.run", return_value=mock.Mock(returncode=1, stdout="")):
             result = run_bridge_self_test(self.state.mcp_client, include_studio_smoke=False, timeout=600)
         by_name = {row["tool"]: row for row in result["toolMatrix"]}
         self.assertEqual(by_name["diagnose_connection"]["status"], "pass")
@@ -2964,7 +3198,7 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertIn(needle, html)
         bundle = dashboard_bundle()
         for needle in ("fleet-bar", "fleet-chips", "studio-card", "broadcastPing",
-                       "prefers-reduced-motion", "animateValue", "paneIn", "brand"):
+                       "prefers-reduced-motion", "animateValue", "brand"):
             self.assertIn(needle, bundle, needle)
         status, health = self._req("/api/health")
         self.assertEqual(status, 200)
@@ -3126,8 +3360,8 @@ class TestV5OpsPlatform(unittest.TestCase):
         plugin_source = (HERE / "ArenaBridge.lua").read_text(encoding="utf-8")
         for needle in ("mountStudioDashboardMark", "EditableImage", "ImageContent = Content.fromObject(editable)",
                        "ScrollingFrame", "JOBS COMPLETED", "LATEST ACTIVITY", "STOP PLAYTEST",
-                       "CLEAN TEMP RUNNERS", "FallbackMark", "addButtonMotion", "TweenService:Create(scale",
-                       "MouseButton1Down", "UIScale"):
+                       "CLEAN TEMP RUNNERS", "FallbackMark", "addButtonMotion", "TweenService:Create(stroke",
+                       "MouseButton1Down"):
             self.assertIn(needle, plugin_source)
         match = re.search(r"local STUDIO_MARK_RLE = table.concat\(\{(.*?)\n\}\)",
                           plugin_source, re.S)
@@ -3184,6 +3418,24 @@ class TestV5OpsPlatform(unittest.TestCase):
         self.assertNotIn("http://127.0.0.1", " ".join(cmd))
         self.assertTrue(named.status()["named"])
 
+        # A named connector with no configured hostname reports state=online
+        # with publicUrl=None (the hostname lives only in Cloudflare). The
+        # terminal must name that instead of the generic "no public URL yet".
+        named.state = "online"
+        named.binary = fake
+        named_status = named.status()
+        self.assertTrue(named_status["named"])
+        self.assertIsNone(named_status["publicUrl"])
+        self.assertIn("--tunnel-name", named_status["namedUrlHint"] or "")
+        named_message = bridge_setup.tunnel_pending_message(named_status)
+        self.assertIn("named Cloudflare tunnel is connected", named_message)
+        self.assertIn("--tunnel-name <hostname>", named_message)
+        self.assertIn("clear TUNNEL_TOKEN", named_message)
+        self.assertNotIn("can take a few seconds", named_message)
+        coded_message = bridge_setup.tunnel_pending_message(
+            {**named_status, "lastErrorCode": "named_no_url"})
+        self.assertIn("named Cloudflare tunnel is connected", coded_message)
+
         # No binary -> explicit unavailable state with install hints, never a crash.
         with mock.patch("tunnel_manager.find_tunnel_binary", return_value=(None, None)):
             missing = TunnelManager(port=self.port, state_dir=self.tmp)
@@ -3234,7 +3486,7 @@ class TestV5OpsPlatform(unittest.TestCase):
                                   "an untrusted mismatched version is not echoed through status")
                 message = bridge_setup.tunnel_pending_message(pending)
                 self.assertIn("withheld", message)
-                self.assertIn("7.5.0", message)
+                self.assertIn("8.6.2", message)
                 self.assertNotIn(hostname, message)
 
             with mock.patch("tunnel_manager.urllib.request.urlopen",
@@ -3255,7 +3507,7 @@ class TestV5OpsPlatform(unittest.TestCase):
                              "probe diagnostics must not echo a pending hostname")
 
             with mock.patch("tunnel_manager.urllib.request.urlopen",
-                            return_value=_mock_tunnel_health_response(version="7.5.0")):
+                            return_value=_mock_tunnel_health_response(version="8.6.2")):
                 verified = tunnel.probe()
             self.assertTrue(verified["ok"])
             status = tunnel.status()
@@ -3265,7 +3517,7 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertEqual([entry["url"] for entry in status["urlHistory"]], [hostname])
             saved = json.loads(tunnel.state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["urlVerification"], "public-health-v1")
-            self.assertEqual(saved["verifiedBridgeVersion"], "7.5.0")
+            self.assertEqual(saved["verifiedBridgeVersion"], "8.6.2")
             self.assertEqual(saved["lastKnownUrl"], hostname)
         finally:
             tunnel.stop()
@@ -3737,6 +3989,15 @@ class TestSetupTokenRecovery(unittest.TestCase):
                 mcp_file = bridge_setup.write_mcp_config(tmp_dir, port=8077, read_only=False)
                 parsed = json.loads(mcp_file.read_text(encoding="utf-8"))
                 self.assertIn("roblox-studio", parsed["mcpServers"])
+                # VS Code native dialect written alongside: typed stdio entry
+                # that self-installs the Studio plugin on first launch.
+                vscode_cfg = json.loads(
+                    (tmp_dir / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+                vs_entry = vscode_cfg["servers"]["roblox-studio"]
+                self.assertEqual(vs_entry["type"], "stdio")
+                self.assertTrue(vs_entry["args"][0].endswith("mcp_server.py"))
+                self.assertIn("--auto-install-plugin", vs_entry["args"])
+                self.assertEqual(vs_entry["env"]["BRIDGE_URL"], "http://127.0.0.1:8077")
             finally:
                 bridge_setup.TOKEN_FILE = orig_token_file
 
@@ -3811,6 +4072,226 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
             return res["structuredContent"]
         finally:
             record_tool_metric(name, time.monotonic() - started, passed)
+
+    def test_rejected_plugin_polls_are_counted_in_health(self):
+        """A plugin polling with a wrong token 401s before record_poll, so
+        no peer ever appears; the bridge must count those rejections
+        (health.pluginAuth) where diagnose/dashboard can name the token
+        mismatch, while bad-token hits on non-plugin routes stay out."""
+        before = self.state.direct_dispatch("health", {})["pluginAuth"]["rejections"]
+        bad_poll = urllib.request.Request(
+            f"{self.base_url}/api/poll?peer=rejected-probe&dm=edit&place=P&placeId=1&wait=0&token=wrong-token")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(bad_poll, timeout=5)
+        self.assertEqual(cm.exception.code, 401)
+        health = self.state.direct_dispatch("health", {})
+        self.assertEqual(health["pluginAuth"]["rejections"], before + 1)
+        self.assertEqual(health["pluginAuth"]["lastStatus"], 401)
+        self.assertEqual(health["pluginAuth"]["lastPath"], "/api/poll")
+        self.assertNotIn("rejected-probe", {p["peerId"] for p in health["peers"]})
+        bad_peers = urllib.request.Request(f"{self.base_url}/api/peers",
+                                           headers={"Authorization": "Bearer wrong-token"})
+        with self.assertRaises(urllib.error.HTTPError) as cm2:
+            urllib.request.urlopen(bad_peers, timeout=5)
+        self.assertEqual(cm2.exception.code, 401)
+        self.assertEqual(self.state.direct_dispatch("health", {})["pluginAuth"]["rejections"], before + 1)
+
+    def test_rejected_plugin_poll_fingerprints_are_named(self):
+        """F1: a rejected poll's tf= fingerprint is recorded and compared
+        against this bridge's own token fingerprint in pluginAuth; the
+        rolling hash matches known vectors (the Lua mirror computes the
+        same values in doubles); malformed tf values are dropped."""
+        from auth_core import token_fingerprint
+        self.assertEqual(token_fingerprint(""), "00001505")
+        self.assertEqual(token_fingerprint("correct-secret"), "1f750db8")
+        before = self.state.direct_dispatch("health", {})["pluginAuth"]["rejections"]
+        bad_poll = urllib.request.Request(
+            f"{self.base_url}/api/poll?peer=fp-probe&dm=edit&place=P&placeId=1&wait=0&token=wrong-token&tf=0123ABCD")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(bad_poll, timeout=5)
+        self.assertEqual(cm.exception.code, 401)
+        auth = self.state.direct_dispatch("health", {})["pluginAuth"]
+        self.assertEqual(auth["lastPresentedFingerprint"], "0123abcd")
+        self.assertEqual(auth["expectedFingerprint"], token_fingerprint(self.token))
+        self.assertEqual(auth["fingerprintMatches"], False)
+        garbage = urllib.request.Request(
+            f"{self.base_url}/api/poll?peer=fp-probe&dm=edit&place=P&placeId=1&wait=0&token=wrong-token&tf=zz")
+        with self.assertRaises(urllib.error.HTTPError):
+            urllib.request.urlopen(garbage, timeout=5)
+        auth = self.state.direct_dispatch("health", {})["pluginAuth"]
+        self.assertEqual(auth["lastPresentedFingerprint"], "0123abcd")
+        self.assertEqual(auth["rejections"], before + 2)
+
+    def test_async_self_test_task_starts_and_cancels(self):
+        """F2: POST /api/self-test/start returns 202 + taskId (no held
+        request); GET /api/tasks/<id> reports status; cancel is terminal
+        and stops the suite child instead of waiting out the timeout;
+        unknown tasks 404."""
+        start_req = urllib.request.Request(
+            f"{self.base_url}/api/self-test/start?smoke=0&timeout=600",
+            data=b"", method="POST",
+            headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(start_req, timeout=10) as resp:
+            self.assertEqual(resp.status, 202)
+            started = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(started["status"], "working")
+        task_id = started["taskId"]
+
+        def task_call(method, suffix=""):
+            req = urllib.request.Request(
+                f"{self.base_url}/api/tasks/{task_id}{suffix}",
+                data=(b"" if method == "POST" else None), method=method,
+                headers={"Authorization": f"Bearer {self.token}"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        code, view = task_call("GET")
+        self.assertEqual(code, 200)
+        self.assertIn(view["status"], ("working", "cancelled", "completed"))
+        list_req = urllib.request.Request(
+            f"{self.base_url}/api/tasks",
+            headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(list_req, timeout=10) as resp:
+            listing = json.loads(resp.read().decode("utf-8"))
+        self.assertIn(task_id, {row["taskId"] for row in listing["tasks"]})
+        code, view = task_call("POST", "/cancel")
+        self.assertEqual(code, 200)
+        self.assertEqual(view["status"], "cancelled")
+        code, view = task_call("GET")
+        self.assertEqual(view["status"], "cancelled")
+        missing = urllib.request.Request(
+            f"{self.base_url}/api/tasks/selftest-nope",
+            headers={"Authorization": f"Bearer {self.token}"})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(missing, timeout=5)
+        self.assertEqual(cm.exception.code, 404)
+
+    def test_ipv6_loopback_listener_answers_health(self):
+        """The plugin polls http://localhost, which may resolve to ::1 first;
+        the bridge's companion IPv6 listener answers there (skipped where
+        the machine has no IPv6 loopback)."""
+        import socket as _socket
+        probe = _socket.socket(_socket.AF_INET6, _socket.SOCK_STREAM)
+        try:
+            probe.bind(("::1", 0))
+        except OSError:
+            self.skipTest("no IPv6 loopback on this machine")
+        finally:
+            probe.close()
+        with urllib.request.urlopen(f"http://[::1]:{self.port}/api/health", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            body = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(body.get("ok"))
+
+    def test_recording_round_trips_through_replay(self):
+        """A2: the opt-in recorder captures queued/handed/result events with
+        payloads and tokens stripped; replaying the recording against a
+        fresh bridge + fake peers reproduces the handed kinds and the ok
+        sequence."""
+        import replay_session
+        record_path = Path(tempfile.mkdtemp(prefix="arena-a2-")) / "session.jsonl"
+        status = self.state.start_recording(record_path)
+        self.assertTrue(status["enabled"])
+        done_evt = None
+        try:
+            job, done_evt = self.state.enqueue_job(
+                "selection", {"action": "get", "source": "SECRET_MARKER_123"},
+                dm="edit", peer_id="a2-replay-peer")
+
+            def fake_peer():
+                deadline = time.time() + 15
+                while time.time() < deadline and not done_evt.is_set():
+                    try:
+                        with urllib.request.urlopen(
+                                f"{self.base_url}/api/poll?token={self.token}&peer=a2-replay-peer&dm=edit&wait=2&placeId=0",
+                                timeout=10) as resp:
+                            payload = json.loads(resp.read().decode("utf-8"))
+                    except Exception:  # noqa: BLE001 - retry until the job lands
+                        continue
+                    claimed = payload.get("job")
+                    if claimed:
+                        body = urllib.request.Request(
+                            f"{self.base_url}/api/result?token={self.token}",
+                            data=json.dumps({"id": claimed["id"], "ok": True,
+                                             "result": {}, "peerId": "a2-replay-peer",
+                                             "dm": "edit"}).encode("utf-8"),
+                            method="POST", headers={"Content-Type": "application/json"})
+                        urllib.request.urlopen(body, timeout=10).read()
+                        return
+
+            peer_thread = threading.Thread(target=fake_peer, daemon=True)
+            peer_thread.start()
+            self.assertTrue(done_evt.wait(20))
+            peer_thread.join(timeout=5)
+        finally:
+            stopped = self.state.stop_recording()
+        self.assertTrue(stopped["stopped"])
+        raw = record_path.read_text(encoding="utf-8")
+        self.assertNotIn("SECRET_MARKER_123", raw)
+        self.assertNotIn(self.token, raw)
+        events = replay_session.load_events(record_path)
+        types_seen = [e.get("type") for e in events]
+        self.assertIn("job_queued", types_seen)
+        self.assertIn("job_handed", types_seen)
+        self.assertIn("job_result", types_seen)
+        result = replay_session.replay_events(events, speed=1000)
+        self.assertTrue(result["ok"], result["mismatches"])
+        self.assertEqual(result["jobs"], 1)
+        self.assertEqual(result["handedKinds"], ["selection"])
+
+    def test_client_abort_mid_response_neither_raises_nor_tracebacks(self):
+        """Regression: ConnectionAbortedError escaped `_send` on Windows.
+
+        A client that gives up on a long request (closing the dashboard
+        tab during the minutes-long /api/self-test) aborts the socket;
+        the bridge then dies writing the response. On Windows that is
+        ConnectionAbortedError (WSAECONNABORTED 10053), a sibling of
+        ConnectionResetError — the old
+        `except (BrokenPipeError, ConnectionResetError)` missed it and
+        socketserver dumped a full traceback per abort. `_send` must
+        swallow it, and `handle_error` must stay quiet for disconnects
+        while still reporting genuine handler bugs.
+        """
+        import io
+        from contextlib import redirect_stderr
+
+        handler_cls = bridge_server.make_http_handler(self.state)
+        handler = handler_cls.__new__(handler_cls)
+        handler.headers = {}
+        handler.path = "/api/health"
+        handler.request_version = "HTTP/1.1"
+        handler._headers_buffer = []
+        handler.close_connection = True
+        handler.requestline = "GET /api/health HTTP/1.1"
+        handler.client_address = ("127.0.0.1", 65000)
+
+        class _AbortiveWfile:
+            def write(self, _data):
+                raise ConnectionAbortedError(10053, "An established connection was aborted")
+
+        handler.wfile = _AbortiveWfile()
+        handler._send(200, {"ok": True})  # must not raise
+
+        for exc in (ConnectionAbortedError(10053, "aborted"),
+                    ConnectionResetError(10054, "reset by peer"),
+                    BrokenPipeError(32, "broken pipe")):
+            try:
+                raise exc
+            except OSError:
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    self.httpd.handle_error(None, ("127.0.0.1", 65000))
+            self.assertEqual(buf.getvalue(), "", f"disconnect traceback leaked for {exc!r}")
+        try:
+            raise ValueError("boom")
+        except ValueError:
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                self.httpd.handle_error(None, ("127.0.0.1", 65000))
+        self.assertIn("ValueError: boom", buf.getvalue())
+        # And the live server is still serving afterwards.
+        with urllib.request.urlopen(f"{self.base_url}/api/health", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
 
     def test_01_streamable_http_handshake_notifications_batches_and_auth(self):
         # Unauthorized without token -> 401
@@ -3906,7 +4387,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         done = self.call_tool("agent_bus", {"action": "task_complete", "taskId": task["id"], "agentId": reg["id"], "result": "ok"})
         self.assertEqual(done["status"], "done")
         ops = self.call_tool("bridge_ops", {"action": "status"})
-        self.assertEqual(ops["version"], "7.5.0")
+        self.assertEqual(ops["version"], "8.6.2")
         self.assertIn("tunnel", ops)
         metrics = self.call_tool("bridge_ops", {"action": "metrics"})
         self.assertIn("counters", metrics)
@@ -3925,7 +4406,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         peers = self.call_tool("list_studios")
         self.assertGreaterEqual(peers["onlineCount"], 1)
         ping = self.call_tool("ping_studio")
-        self.assertEqual(ping["pluginVersion"], "7.5.0")
+        self.assertEqual(ping["pluginVersion"], "8.6.2")
 
         # 2. Survey, Inspect, Search, Properties, Compare
         survey = self.call_tool("survey_place", {"includeSource": True})
@@ -4451,10 +4932,10 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
 
         plg_res = self.call_tool("manage_plugin_and_playtest", {"action": "status"})
         self.assertTrue(plg_res["ok"])
-        self.assertEqual(plg_res["bundledPluginVersion"], "7.5.0")
+        self.assertEqual(plg_res["bundledPluginVersion"], "8.6.2")
         self.assertTrue(plg_res["allPeersUpToDate"])
         self.assertIsNotNone(plg_res["livePluginTelemetry"])
-        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "7.5.0")
+        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "8.6.2")
 
         net_res = self.call_tool("audit_network_security", {
             "scripts": [{
@@ -4837,7 +5318,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         board = self.call_tool("workflow_board", {"action": "board"})
         self.assertEqual(board["schema"], "arena-workflow/1")
         self.assertIn("lanes", board)
-        self.assertEqual(board["version"], "7.5.0")
+        self.assertEqual(board["version"], "8.5.0")
 
         pushed = self.call_tool("workflow_board", {
             "action": "push_task", "title": "E2E canvas task", "priority": "high",
@@ -5605,7 +6086,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
             self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
             card = json.loads(raw)
-            self.assertEqual(card["serverInfo"]["version"], "7.5.0")
+            self.assertEqual(card["serverInfo"]["version"], "8.6.2")
             self.assertIn("2026-07-28", card["supportedVersions"])
             self.assertTrue(card["authentication"]["required"])
             self.assertTrue(card["endpoints"]["streamableHttp"].endswith("/mcp"))
@@ -5822,7 +6303,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_card, 200)
         card_body = json.loads(json.loads(raw_card)["result"]["contents"][0]["text"])
-        self.assertEqual(card_body["serverInfo"]["version"], "7.5.0")
+        self.assertEqual(card_body["serverInfo"]["version"], "8.6.2")
 
         # Malformed =?base64?...?= sentinel -> 400 + -32020
         st_bad_b64, raw_bad_b64, _ = self._raw_http(
@@ -5964,7 +6445,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         (state_dir / "tunnel.json").write_text(json.dumps({
             "lastKnownUrl": "https://old-dead-url.trycloudflare.com",
             "urlVerification": "public-health-v1",
-            "verifiedBridgeVersion": "7.5.0",
+            "verifiedBridgeVersion": "8.6.2",
             "flavor": "cloudflared",
         }), encoding="utf-8")
         mgr = TunnelManager(port=self.port, state_dir=state_dir)
@@ -6015,7 +6496,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         mgr_probe = TunnelManager(port=self.port, public_url=self.base_url, state_dir=state_dir)
         good_probe = mgr_probe.probe()
         self.assertTrue(good_probe["ok"])
-        self.assertEqual(good_probe["bridgeVersion"], "7.5.0")
+        self.assertEqual(good_probe["bridgeVersion"], "8.6.2")
 
     def test_tunnel_latency_window_url_history_and_jitter(self):
         from tunnel_manager import TunnelManager, URL_HISTORY_LIMIT, LATENCY_WINDOW
@@ -6131,7 +6612,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
                 saved = json.loads((Path(self.tmp) / "tunnel.json").read_text(encoding="utf-8"))
                 self.assertEqual([e["url"] for e in saved.get("urlHistory", [])],
                                  ["https://mcp.example.com"])
-                self.assertEqual(saved.get("verifiedBridgeVersion"), "7.5.0")
+                self.assertEqual(saved.get("verifiedBridgeVersion"), "8.6.2")
         finally:
             mgr.stop()
 
@@ -6219,6 +6700,13 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
                 cfg["mcpServers"]["roblox-studio"]["headers"]["Authorization"],
                 "Bearer chmodsecret112233",
             )
+            vscode_http = json.loads(
+                (sub_tmp / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+            vs_http = vscode_http["servers"]["roblox-studio"]
+            self.assertEqual(vs_http["type"], "http")
+            self.assertEqual(vs_http["url"], "https://mcp.example.com/mcp")
+            self.assertEqual(vs_http["headers"]["Authorization"],
+                             "Bearer chmodsecret112233")
         finally:
             bridge_setup.TOKEN_FILE = orig_tok
 
@@ -6386,7 +6874,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_dl, 200)
         self.assertIn("ArenaBridge.lua", hdrs_dl.get("Content-Disposition", ""))
-        self.assertIn('local PLUGIN_VERSION = "7.5.0"', raw_dl)
+        self.assertIn('local PLUGIN_VERSION = "8.6.2"', raw_dl)
         self.assertIn("ArenaBridgeDashboardV6", raw_dl)
         # v6.1.0 (P0-S2): the owner token must not appear anywhere in the download.
         self.assertNotIn(self.token, raw_dl)
@@ -6426,7 +6914,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertEqual(st_ps, 200)
         ps = json.loads(raw_ps)
         self.assertTrue(ps["ok"])
-        self.assertEqual(ps["bundledPluginVersion"], "7.5.0")
+        self.assertEqual(ps["bundledPluginVersion"], "8.6.2")
         self.assertGreaterEqual(ps["outdatedPeerCount"], 1)
         self.assertTrue(ps["playtestState"]["playtestActive"])
 
@@ -6706,6 +7194,30 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("virtual_input", {"steps": [{"action": "keydown", "key": "e"}]}),
     ]
 
+    def test_server_bind_never_calls_getfqdn(self):
+        """HTTPServer.server_bind reverse-resolves the bind address (getfqdn)
+        before listen(); where that lookup stalls, the bound socket stays
+        silent for the whole stall and readiness probes time out against a
+        healthy bridge. Binding must never call it."""
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("getfqdn called during bind")):
+            httpd, state = create_http_server(host="127.0.0.1", port=0, token="bind-test-token",
+                                              state_dir=tempfile.mkdtemp(prefix="arena-bind-"))
+        try:
+            self.assertEqual(httpd.server_name, "127.0.0.1")
+            self.assertEqual(httpd.server_port, httpd.server_address[1])
+            self.assertGreater(httpd.server_port, 0)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_port}/api/health", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        finally:
+            state._reaper_stop.set()
+            state.tunnel.stop()
+
     def test_rest_enqueue_cannot_bypass_the_confirmation_gate(self):
         """Pre-6.1.0: `POST /api/jobs {"type":"run_luau"}` returned 201 with the
         gate on, because `--require-confirm` only wrapped `tools/call`."""
@@ -6976,6 +7488,17 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("/api/poll?peer=route-sweep&dm=edit&place=Sweep&placeId=1&pv=6.1.0&wait=0&goodbye=1",
          "GET", None),
         ("/api/self-test?includeStudioSmoke=false", "GET", None),
+        # v8.6.0: async self-test tasks + opt-in session recorder. The bare
+        # "/api/tasks/" entry covers the prefix literal the route-table guard
+        # derives from `path.startswith("/api/tasks/")`; timeout=10 keeps the
+        # sweep's write-token start from leaving a long-running suite child.
+        ("/api/tasks", "GET", None),
+        ("/api/tasks/", "GET", None),
+        ("/api/tasks/selftest-probe", "GET", None),
+        ("/api/tasks/selftest-probe/cancel", "POST", {}),
+        ("/api/self-test/start?timeout=10&smoke=0", "POST", {}),
+        ("/api/recording", "GET", None),
+        ("/api/recording", "POST", {"action": "stop"}),
         ("/api/snapshots", "GET", None),
         ("/api/sse-ticket", "GET", None),
         ("/api/state", "GET", None),
@@ -7002,6 +7525,10 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("/api/subscriptions/close", "POST", {"id": "sub-none"}),
         ("/api/tokens", "POST", {"action": "list"}),
         ("/api/tunnel", "POST", {"action": "status"}),
+        # v8.5.0: outbound webhooks. The list route never returns secrets
+        # (secretSet only); the sweep proves that for every caller class.
+        ("/api/webhooks", "GET", None),
+        ("/api/webhooks", "POST", {"action": "test"}),
         ("/api/ui/export-web", "POST", {"tree": {"name": "Workspace"}}),
         ("/api/ui/import-web", "POST", {"preset": "rpg_hud", "installInStudio": False}),
         ("/mcp", "POST", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
@@ -8038,7 +8565,7 @@ class TestV702NoLockOut(unittest.TestCase):
         """A year-long cache is only safe when the URL is content addressed."""
         self.assertTrue(bridge_server._static_immutable("/static/chat.js?v=4db56e239a3e"))
         # The release number is NOT content addressed: it must revalidate.
-        self.assertFalse(bridge_server._static_immutable("/static/chat.js?v=7.5.0"))
+        self.assertFalse(bridge_server._static_immutable("/static/chat.js?v=8.5.0"))
         self.assertFalse(bridge_server._static_immutable("/static/chat.js"))
         self.assertFalse(bridge_server._static_immutable("/static/chat.js?v=abc"))
 
@@ -10397,7 +10924,7 @@ class TestV61BridgePolicyReport(unittest.TestCase):
         self.assertEqual(r["surface"]["mcpResources"], len(RESOURCES))
         self.assertEqual(r["surface"]["mcpResourceTemplates"], len(RESOURCE_TEMPLATES))
         self.assertEqual(r["surface"]["mcpPrompts"], len(PROMPTS))
-        self.assertEqual(r["version"], "7.5.0")
+        self.assertEqual(r["version"], "8.6.2")
         self.assertEqual(r["network"]["maxBodyBytes"], 32 * 1024 * 1024)
 
     def test_risks_are_ordered_worst_first_and_every_one_carries_a_fix(self):
@@ -10593,15 +11120,18 @@ class TestV61PolicyAndKitResources(unittest.TestCase):
         listed = self.rpc({"jsonrpc": "2.0", "id": "list", "method": "resources/list",
                            "params": {}})["result"]
         uris = [r["uri"] for r in listed["resources"]]
-        self.assertEqual(len(uris), 14)
+        # v8.5.0: 14 data resources + 2 MCP Apps ui:// views.
+        self.assertEqual(len(uris), 16)
         self.assertIn("mcp://kit/integrity", uris)
         self.assertIn("mcp://bridge/policy", uris)
+        self.assertIn("ui://arena/viewport.html", uris)
+        self.assertIn("ui://arena/workflow.html", uris)
         for row in listed["resources"]:
             if row["uri"] in ("mcp://kit/integrity", "mcp://bridge/policy"):
                 self.assertEqual(row["mimeType"], "application/json")
                 self.assertTrue(row["name"] and row["description"])
-        # The default page size is 50, so an unpaginated client sees all 14; a paginating
-        # one must still reach the new two through the cursor.
+        # The default page size is 50, so an unpaginated client sees all 16; a paginating
+        # one must still reach the last page through the cursor.
         page = self.rpc({"jsonrpc": "2.0", "id": "page", "method": "resources/list",
                          "params": {"pageSize": 5}})["result"]
         self.assertEqual(len(page["resources"]), 5)
@@ -11439,7 +11969,7 @@ class TestV61DashboardU1U3(unittest.TestCase):
         self.assertIn("Security Posture Panel (Operations)", js)
         self.assertIn("MCP Config Per Transport (MCP Setup)", js)
         self.assertIn("opens the section with the first search field if this tab has none", js)
-        self.assertIn("No search field on this tab — opening the first search section.", js)
+        self.assertIn("No search field on this tab. Opening the first search section.", js)
         # The panel and its controls are in the served page, not just the file.
         self.assertIn('id="policy-banner"', html)
         self.assertIn('aria-label="Refresh the security posture report"', html)

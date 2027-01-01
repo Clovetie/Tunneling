@@ -1,5 +1,66 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
+> **v8.6.2 note (2026-12-28):** the bridge is now `8.6.2`, and so is the `ArenaBridge.lua`
+> Studio plugin. 8.6.1 fixes the plugin's bridge URL for Studio builds that
+> refuse literal-IP HttpService requests: the plugin polls `http://localhost:<port>`
+> by name, and the bridge also listens on IPv6 loopback. 8.6.2 fixes the setup.py
+> terminal for named tunnels: a configured `TUNNEL_TOKEN` runs a named connector
+> (no random URL), and a missing `--tunnel-name` is now named with its remedy
+> instead of looping "no public URL yet". v8.6 adds token-fingerprint poll diagnostics (`setup.py --fix` unifies
+> sibling checkouts' `bridge.token` files), async dashboard self-test tasks
+> (`POST /api/self-test/start`), an opt-in session recorder with offline replay
+> (`replay_session.py`), and a Jan-2027 kit deadline sweep
+> (`tools/check_kit_deadlines.py`). The v8.5 De-Slopper coverage is unchanged:
+> Studio plugin. The De-Slopper now covers generated UI structure and Luau code, not
+> just prose: `de_slop_audit` audits UI trees (`uiSpecs`, or the live StarterGui tree)
+> for gradient washes, emoji/placeholder copy, contrast, tap targets, and HUD sprawl,
+> and audits Luau snippets (`codeTexts`, plus live script sources) for debug-print
+> spam, placeholder stubs, unyielded busy loops, emoji comments, and comment walls,
+> each code analysis carrying a compiler sanity block. Patterns and thresholds live in
+> the `de-slop-and-visual-clarity` skill reference `references/ui-and-code-slop.md`.
+> Current surface:
+> **135 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
+> **v8.2 note (2026-12-24):** the bridge is now `8.2.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: `character_navigation` — the built-in Studio MCP parity tool that
+> walks a live playtest character to a position or instance path via `Humanoid:MoveTo`
+> with an optional WalkSpeed multiplier (arrived/reason/distance/duration reported, original
+> WalkSpeed always restored, honest `not_playing` outside a playtest). Also in this release:
+> `setup.py --write-mcp` writes both MCP config dialects for VS Code (`.mcp.json` +
+> `.vscode/mcp.json`) — see `roblox-bridge/docs/VS_CODE.md` — and `docs/ECOSYSTEM.md` gains a
+> full parity matrix against the official Studio MCP tool list (have / partial /
+> missing-official-only, with the missing parts stated plainly).
+> Current surface: **132 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
+> **v8.1 note (2026-12-24):** the bridge is now `8.1.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: MCP Apps views (SEP-1865) — `capture_viewport`,
+> `record_playtest_frames`, and `workflow_board` results carry `_meta.ui` pointing at
+> self-contained `ui://arena/viewport.html` / `ui://arena/workflow.html` views that
+> Apps-capable hosts render in a sandboxed iframe (other clients get the usual
+> text/image results). Also: exact-duplicate CSS rules removed from the Control Center
+> and the direct-chat renderer rebuilt on DOM APIs instead of `innerHTML` (the other
+> dashboard sinks were audited and already escape their interpolations).
+> Current surface: **131 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
+> **v8.0 note (2026-12-24):** the bridge is now `8.0.0`, and so is the `ArenaBridge.lua`
+> Studio plugin. New: outbound webhooks for bus/tunnel events (HMAC-signed, managed via
+> `bridge_ops` webhook actions and `/api/webhooks`), `record_playtest_frames` motion
+> capture (bounded frame sequence + SHA-256 manifest, the offline-render equivalent of
+> the built-in video capture), `save_place` version-history notes with official-style
+> statuses (Saved/NotNeeded/NeedsUserAction/Busy/Failed), a Ctrl+K command palette with
+> density and accent view preferences in the Control Center, `bridge_ops` feedback
+> reports into operator chat, and gzip + compact-JSON HTTP responses so tunnel-loaded
+> pages and tool lists cost far fewer bytes.
+> Current surface: **131 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
 > **v7.5 note (2026-12-23):** the bridge is now `7.5.0`, and so is the `ArenaBridge.lua`
 > Studio plugin. New: the repository-root `Start Arena Bridge.cmd` provides a double-click
 > menu for local, quick/named Cloudflare, and ngrok tunnels, Studio plugin installation,
@@ -8,7 +69,7 @@
 > credentials/state, and optional six-hour Task Scheduler updates. Supervised tunnels now
 > refresh requested HTTP MCP configurations with their verified public URL, and named
 > tokens stay out of child process arguments.
-> Current surface: **129 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
+> Current surface: **130 MCP tools**, 14 resources, 3 resource templates, 16 prompts, 35 bundled
 > skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
 > (+20 `.rbxmx` models) and 4,320 licensed kit assets.
 
@@ -175,14 +236,15 @@ Facts that settle architecture questions (don't re-litigate):
 | Where the request is issued from | URL |
 |---|---|
 | The Arena sandbox / any non-user machine | `$BRIDGE_URL` — the `https://<words>.trycloudflare.com` tunnel from `SESSION.md` |
-| Any process on the user's own PC (CLI, curl, the plugin) | `http://127.0.0.1:8077` |
+| Any process on the user's own PC (CLI, curl) | `http://127.0.0.1:8077` |
+| The Studio plugin (HttpService) | `http://localhost:<port>` — the *name*: Studio 0.751+ refuses literal IPs (127.0.0.1) before sending |
 
 The committed `ArenaBridge.lua` contains **placeholder** values
-(`http://127.0.0.1:8077`, `arena-demo-7f3a`) on purpose. `setup.py` bakes the
+(`http://localhost:8077`, `arena-demo-7f3a`) on purpose. `setup.py` bakes the
 real values into the *installed* copy by regex-replacing exactly two lines:
 
 ```
-local BRIDGE_URL = "…"     →  local BRIDGE_URL = "http://127.0.0.1:<port>"
+local BRIDGE_URL = "…"     →  local BRIDGE_URL = "http://localhost:<port>"
 local BRIDGE_TOKEN = "…"   →  local BRIDGE_TOKEN = "<token from bridge.token>"
 ```
 
@@ -384,6 +446,7 @@ whose `bridge.token` matches the **running server's** token, then restart
 Studio (the plugin reads its token at startup). Rule: never run `setup.py`
 in a fresh copy before copying `bridge.token` into it — and remember a
 token change requires a Studio restart to take effect in the plugin.
+The bridge counts these rejections (`pluginAuth` in `/api/health`, mirrored in `/api/state`, `list_studios`, and named by `diagnose_connection` when no peer is online), so check there before assuming Studio never opened. Note the plugin's own logs: `polling … waiting for the bridge to answer` only means its loop started — the link is real once Output shows `bridge link OK`, and a `poll rejected (HTTP 401)` line names this exact trap.
 
 **v2.0 changes (2026-10-07):**
 - **Auto-connect on load.** Local plugins are executed automatically whenever
@@ -407,6 +470,7 @@ Behaviour notes:
 - `run_luau` runs via `loadstring` (local plugins get it), falling back to a
   temp `ModuleScript` in ServerStorage — don't re-research that.
 - In run mode, see §1: only the server-side instance can poll.
+- **Reading the dashboard pill:** `Waiting for Studio · last seen Ns ago` means a peer polled recently but went stale (Studio closed, or polling failing). The plugin DockWidget then shows “Bridge unreachable — N polls failing” in red, and Output logs the first poll failure plus every tenth (`poll failing…` — check `BRIDGE_URL`/port; `poll HTTP 401` is the token trap above). Plain `Waiting for Studio` (no “last seen”) means no peer has *ever* polled this bridge process: plugin not installed or not connected, wrong port, or HTTP permission denied in Studio's Plugin Management window.
 - **Never publish this plugin** — it is a local, machine-private plugin.
 
 ---

@@ -4,6 +4,138 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
+## Unreleased
+
+### Added
+- **One bridge per port** — `server.py` and `setup.py` now probe `GET /api/health` on the port they are about to use and refuse to start when a bridge already answers there, naming its version and the next port. Windows `SO_REUSEADDR` is a *share* flag, so a second bridge used to bind 8077 successfully and then race the first one for every request; the terminal would describe the older bridge's tunnel (for example "named tunnel connected, no hostname") while the flags just passed belonged to a process that might never answer. The listener now asks for `SO_EXCLUSIVEADDRUSE` and disables `SO_REUSEADDR` on Windows, so a second bind fails loudly. Unix behaviour is unchanged.
+- **Placeholder hostname refusal** — the launcher's named-tunnel prompt no longer suggests `mcp.example.com` as a usable example: it asks for a hostname you already routed in Cloudflare and refuses `example.com` / `example.org` / `yourdomain.com` with the three clicks that create the route. `/api/tunnel` adds a warning when the configured name is a placeholder, and the withheld-URL message says that the exact hostname needs a Public Hostname route pointing at `http://127.0.0.1:<port>`.
+- **Structured connector state (`/ready`, `/quicktunnel`)** — every cloudflared child now starts with `--metrics 127.0.0.1:<port>` (port claimed per child, documented range first) and the supervisor polls the child's own routes instead of inferring everything from log text: `/ready` gives `readyConnections` and `connectorId`, `/quicktunnel` gives the assigned Quick Tunnel hostname. `/api/tunnel` exposes `metrics` (`ready`, `readyConnections`, `connectorId`, `endpoint`, `polls`, `failures`) and `edgeConnectionsSource` (`metrics` or `stdout`). A hostname learned this way is still only a candidate: the public `/api/health` version gate is unchanged, and nothing unverified reaches `publicUrl`, `urlHistory` or `logTail`. The channel is optional; `BRIDGE_TUNNEL_METRICS=0` turns it off and the stdout path keeps working.
+- **Transport capability reporting** — `/api/tunnel` now carries `quickTunnel`, a `limits` block (`provider`, `sse`, `maxInFlightRequests`, `stableHostname`, `uptimeGuarantee`, `documented`) and a `warnings` array, and the tunnel doctor adds a `tunnelLimits` check. Cloudflare documents that Quick Tunnels do not support Server-Sent Events and cap in-flight requests at 200, while this bridge serves MCP stream responses, `/api/events`, chat live updates and `subscriptions/listen` as SSE: those endpoints open and stay silent through a Quick Tunnel. `setup.py --tunnel` prints the note when a Quick Tunnel goes live, and the Operations panel shows the first warning beside the URL.
+- **`docs/TUNNEL.md` §2.1 "no domain"** — the three paths that work without buying a domain: ngrok's free dev domain (stable per account, reused by `ngrok http`, managed by the bridge via `--tunnel-flavor ngrok`), Tailscale Funnel (`*.ts.net`, run by the operator, reported with `--public-url`), and the Quick Tunnel it replaces for SSE-dependent clients. Includes the two failure modes that look like "quick tunnel is broken": a leftover `~/.cloudflared/config.yaml` after a named-tunnel attempt, and UDP 7844 blocked with HTTP/2 blocked behind it. Also states the one case no tunnel fixes: a client whose egress is an allowlist.
+- **`tools/start_named_tunnel.ps1`** — one Windows script for the named-tunnel path: validates the connector token shape (base64 JSON with `a`/`t`/`s`, so a pasted tunnel UUID is caught), normalises the hostname (scheme and path stripped, placeholders and dotless names refused), warns when the name does not resolve yet, refuses a port another bridge already answers on, and runs `setup.py --tunnel --tunnel-name <host>` with the token in `TUNNEL_TOKEN` so it never appears in argv. `-DryRun` prints the plan; `-Protocol http2` is the fallback when UDP 7844 is blocked.
+- **`docs/TUNNEL.md`** — the transport model (outbound QUIC/UDP 7844 with an HTTP/2 fallback), quick vs named vs ngrok capability matrix, the connector metrics routes, verification recipes, symptom table and environment reference, with provider documentation links.
+
+### Fixed
+- **A requested tunnel flavor is that binary or nothing** — `--tunnel-flavor ngrok` on a machine where only cloudflared was installed kept the label `ngrok` while `binary` fell back to `cloudflared.exe`, so the supervisor ran `cloudflared.exe http 8077 --log stdout`, the child exited 1, and the console blamed ngrok for a command it never ran. `_detect()` now resolves both together: an explicit flavor searches only for its own binary and, when it is missing, reports `state=unavailable` with the installed alternative named ("cloudflared is installed at …: drop --tunnel-flavor ngrok to use it"), plus the new-terminal note, because a `winget install` only updates PATH for new windows. An explicit `--tunnel-binary` path still wins and takes its flavor from its file name when that name names a provider.
+- **`--tunnel-name` no longer produces "no public hostname is configured"** — the startup banner checked "named tunnel, online, no `publicUrl`" before it checked "URL withheld pending public health", and those overlap: a named connector registers its edge connections seconds before the public health probe of the hostname succeeds, so for that window `publicUrl` is `null` by design. The console told operators who had just passed a hostname to go and pass one, and printed the wrong remedy. The withheld branch now comes first, and the "no hostname" branch additionally requires that the bridge knows of no hostname at all; the withheld text now says the exact hostname needs a Public Hostname route pointing at `http://127.0.0.1:<port>`.
+
+### Changed
+- **`--grace-period` is pinned to 5 s** (was cloudflared's 30 s default, which a 5 s terminate window turned into a kill). Override with `BRIDGE_TUNNEL_GRACE_PERIOD` (`500ms`, `5s`, `1m`; invalid values fall back).
+- **`--edge-ip-version` is configurable** via `BRIDGE_TUNNEL_EDGE_IP_VERSION` (`4`, `6`, `auto`) and reported as `edgeIpVersion`. Current cloudflared builds default to `auto`, which can pick IPv6 for the edge and stall on IPv4-only egress.
+
+### Compatibility notes
+- No tool, schema, or MCP-surface change (still 135 tools). Additive `/api/tunnel` fields only; the composed cloudflared command gains `--metrics`, `--grace-period`, and (only when configured) `--edge-ip-version`. Operator pickup: pull and restart the bridge. If your firewall blocks loopback `20241`-`20245`, the supervisor falls back to an ephemeral port and then to stdout parsing.
+
+## 8.6.2 (2026-12-28)
+
+### Fixed
+- **Named tunnel without a hostname no longer looks stuck** — when a `TUNNEL_TOKEN` is configured (flag or shell environment), `setup.py --tunnel` runs a *named* connector, which connects to the edge without ever printing a random quick-tunnel URL. Without `--tunnel-name <hostname>` the supervisor correctly reported `state=online` with no `publicUrl`, but the terminal collapsed that into "no public URL yet (this can take a few seconds)" forever. `setup.py` now warns at startup when a named token is configured without a hostname, `tunnel_pending_message` names the `named_no_url` state with its remedy (pass `--tunnel-name <hostname>`, or clear `TUNNEL_TOKEN` for a random quick tunnel), the watch loop prints the remedy when that state appears, and the tunnel remedy text gained the quick-tunnel escape hatch.
+
+### Compatibility notes
+- Release stamps move to `8.6.2` (bridge, plugin, mock, launcher, workflow, facility). No tool or schema changes. Operator pickup: pull, restart the bridge. If you wanted the random quick URL, run in a shell with no `TUNNEL_TOKEN` (`Remove-Item Env:TUNNEL_TOKEN` in PowerShell); if you wanted the named tunnel, pass `--tunnel-name <your-hostname>`.
+
+## 8.6.1 (2026-12-27)
+
+### Fixed
+- **Studio 0.751+ HttpService literal-IP refusal** — current Studio builds reject `HttpService:RequestAsync` to literal private/reserved IPs (`127.0.0.1`, `[::1]`) with "Request to private/reserved IP addresses is not allowed" before any byte is sent; the filter is on the literal host, and the name `localhost` is allowed (confirmed December 2026 across Studio itself and multiple plugin projects shipping the same fix). The plugin now defaults to (and `setup.py` bakes) `http://localhost:<port>`; the bridge also listens on IPv6 loopback `::1` when bound to IPv4 loopback, so `localhost` resolving there first still connects; and a literal-IP bridge URL is now named in the plugin Output/widget (`pollIpBlocked`) with the remedy instead of a generic unreachable. `diagnose_connection` guidance updated to match.
+
+### Compatibility notes
+- Release stamps move to `8.6.1` (bridge, plugin, mock, launcher, workflow, facility). No tool or schema changes. Operator pickup: re-run `setup.py` from the folder whose bridge is running, restart the bridge (picks up the `::1` listener) and Studio once; the plugin log line now shows `http://localhost:<port>`.
+
+## 8.6.0 (2026-12-27)
+
+### Added
+- **Token fingerprints on plugin polls (F1)** — every poll/result now carries `tf=`, an 8-hex diagnostic fingerprint of the baked-in token (`auth_core.token_fingerprint`, mirrored exactly in Luau where the rolling mix stays exact in doubles). The bridge counts rejected plugin polls and compares fingerprints (`pluginAuth` in `/api/health`, `/api/state`, `list_studios`): `diagnose_connection` and the dashboard pill name the mismatch (plugin presents one fingerprint, the bridge expects another — the plugin was installed by a different folder's `setup.py`), and a *matching* fingerprint is reported as a rotation race instead. Diagnostic only, never an auth input.
+- **`setup.py --fix` / `doctor --fix` (I3)** — scans sibling checkouts (the folder's parent, `~/Downloads`, `~`), reports each `bridge.token` by fingerprint only (tokens are never printed), and copies this folder's token over the mismatching or token-less siblings so any folder's bridge accepts the one installed plugin. `doctor --fix` unifies only when this folder's token is the one the running bridge expects; otherwise it names the folder to run `setup.py --fix` in.
+- **Async dashboard self-test (F2)** — `POST /api/self-test/start` returns `202` + taskId instead of holding one request for minutes; poll `GET /api/tasks/<id>`, cancel with `POST /api/tasks/<id>/cancel`. Cancel is cooperative: the suite stage polls a cancel event while waiting on its child process (killing it on cancel) and honours it between stages; the dashboard button drives the task flow with live elapsed time and a Cancel button. The legacy held `GET /api/self-test` still works; `run_bridge_self_test` gains an optional owner-only `cancel_event`.
+- **Session recorder + offline replay (A2)** — opt-in `POST /api/recording` (or `ARENA_RECORD_SESSION=1|path`) records poll/queued/handed/result events with payloads, results and tokens stripped out, to `recordings/*.jsonl` (gitignored). `roblox-bridge/replay_session.py` replays a recording against a throwaway bridge with fake edit/server/client peers and asserts the handed-kind and ok sequences match, turning operator-only protocol checks into reproducible CI fixtures.
+
+### Changed
+- **Kit Jan-2027 deadline sweep (I4)** — `tools/check_kit_deadlines.py` (wired into `make ci`) fails on `GetProductInfoAsync` `.ProductId` reads (the field stops being populated 2027-01-21; use `.Id`), any `PlayerOwnsBundleAsync` reliance (server enforcement 2027-01-15), and unreviewed `.GameId` uses (non-sequential IDs from 2027-01-14), with `-- deadline-ok: <why>` marking reviewed lines. `ReceiptService` documents why its `receiptInfo.ProductId` reads are the unaffected `PurchaseReceiptInfo` field; the plugin's three identity-only `game.GameId` reports are marked reviewed.
+
+### Compatibility notes
+- Release stamps move to `8.6.0` (bridge, plugin, mock, launcher, workflow, facility). No new MCP tools (still 135) and no schema breaks: additive `pluginAuth` fingerprint fields, three REST routes (`/api/self-test/start`, `/api/tasks/...`, `/api/recording`), and the recorder endpoints.
+- Operator pickup: re-run `setup.py` from the folder whose bridge is running (or `setup.py --fix` once to unify every sibling checkout), restart the bridge and Studio. The plugin's widget now reads CONNECTING/ONLINE/POLL FAILING from real poll outcomes, and rejected polls are named with both fingerprints in `/api/health`, `diagnose_connection`, and the dashboard.
+
+## 8.5.0 (2026-12-24)
+
+### Added
+- **UI-structure de-slop** — `analyze_ui_structure` audits UI trees (inline `uiSpecs` in prefab/Studio node shape, or the live StarterGui tree under `includeStudio`) for generated-filler structure: 2+ `UIGradient` washes, emoji or placeholder/default copy ("TextLabel", "Lorem ipsum"), contrast below 4.5 (below 3.0 unreadable), rainbow-saturated fills, text over 90 chars, all-caps walls, `TextSize` under 12, tap targets under 28px, button clusters with no icons, HUDs over 12 text elements, and hand-placed sprawl with no layout class. Typed prefab values (Color3/UDim2 `__t`/`v` shapes) are parsed defensively; contrast is only judged when both colors are present on a mostly opaque background. Cross-viewport geometry remains `audit_ui_layout`'s job.
+- **Code de-slop + sanity** — `analyze_code_slop` audits Luau snippets (`codeTexts`) and, under `includeStudio` with `scanScripts`, live Script/LocalScript/ModuleScript sources (bounded at 40 scripts): placeholder markers and empty function stubs (Tier 1), `while true` loops with no yield in the next 12 lines (Tier 1 freeze risk), 4+ leftover `print(` calls, emoji anywhere including comments, dead `if false/true` branches, comment walls, commented-out code, lines over 140 chars, nesting over 5, and string literals repeated 4+ times. Every snippet analysis carries a `sanity` block from `check_luau_source` (syntax result, undefined globals, toolchain backend, stated plainly as unavailable when no Luau binary exists on the machine).
+
+### Changed
+- Knowledge surface grows with the checks: new skill reference `references/ui-and-code-slop.md` (pattern tables, thresholds, fixes, workflow), SKILL.md section 5, anti-slop checklist sections 3-4, a UI/code section in `docs/DE_SLOP.md`, and DE-SLOPPER entry-prompt rules (audit UI trees before building, pre-flight Luau with `luau_check` plus `codeTexts` before shipping code). Additive output fields only (`codeAnalyses`/`codeSummary`, `uiAnalyses`/`uiSummary`, `studioScriptsScanned`); no new tools (still 135), no schema breaks.
+
+### Compatibility notes
+- Release stamps move to `8.5.0` (bridge, plugin, mock, launcher, workflow, facility).
+
+## 8.4.0 (2026-12-24)
+
+### Added
+- **De-Slopper (tiered prose analysis)** — `de_slop_audit` now runs `analyze_prose_slop` over inline `texts` and live Studio UI strings: Tier 1 dead giveaways (sycophancy, chatbot residue, focal words: delve/tapestry/realm/meticulously), Tier 2 corporate and inflated tells (leverage-class verbs, seamless/robust, throat-clearing, emphasis crutches, significance inflation, vague attribution and declaratives, hedge stacks, binary contrasts, participle tails), Tier 3 weak signals (formal transitions, meta-commentary, copula avoidance, adverb and rule-of-three clusters, em-dash and negative-listing patterns). Per-text findings carry category, tier, count, line numbers and a one-line fix, plus tier hits, a weighted score (3/2/1 points), points per 1,000 words, and a clean/minor/clustered verdict in `proseSummary`. It measures pattern density, never authorship: one hit is minor, clusters are the problem.
+- **Knowledge resources** — `docs/DE_SLOP.md` (what slop is, why models produce it, the three layers, false-positive discipline, sources) and three new skill references under `de-slop-and-visual-clarity`: `references/prose-lexicon.md` (tiered phrases with plain replacements), `references/structures.md` (binary contrasts, false agency, negative listings, rule-of-three, sandwich rhythm), and `references/before-after.md` (worked rewrites for dialogue, HUD tooltips, docs, commits, chat). Phrase and pattern lists adapted from stop-slop (MIT), the ai-slop-detector pattern catalogue, and slopbuster-style tiering; the Tier 1 focal-word list follows Kobak et al.'s excess-word research.
+
+### Changed
+- `sanitize_slop_text` strips leading sycophancy/throat-clearing openers (`Great question!`, `Here's the thing:`) in addition to dashes and filler connectors, reporting them in `openersStripped`; the `arena_entry`/`build_entry` prompts gain a DE-SLOPPER section teaching audit → rewrite → re-audit plus the five-dimension self-score (Directness, Rhythm, Trust, Authenticity, Density). No new tools (still 135); no schema breaks.
+
+### Compatibility notes
+- Release stamps move to `8.4.0` (bridge, plugin, mock, launcher, workflow, facility). `de_slop_audit` output gains additive fields (`proseSummary`, per-text `prose` analyses); `sanitizedTexts` entries gain `openersStripped`.
+
+## 8.3.0 (2026-12-24)
+
+### Added
+- **`search_asset` (remote Creator Store search)** — queries `POST apis.roblox.com/toolbox-service/v2/assets:search` with the documented request shape: keyword, `assetType` (default Model) or taxonomy `categoryPath`, `userId`/`groupId` creator scope, tags/facets, price-cent bounds, verified-creators filter, `sortCategory`, and pageNumber/pageToken paging; responses are trimmed before returning. Requires an Open Cloud API key with Creator Store read access (`ROBLOX_OPEN_CLOUD_API_KEY` or `apiKey`) — the caveat vs the built-in server (which brokers Studio sign-in) is stated in the tool description and the error message. `search_assets` remains the offline no-key kit-registry search. Read-only.
+- **`upload_image` (URL-batch upload)** — uploads 1–10 image URLs through the `import_image` pipeline (SSRF-guarded fetch, repo install with batch-de-duplicated names) with per-item failure isolation and a URL→result map. `publishVia` defaults to `open_cloud` when `ROBLOX_OPEN_CLOUD_API_KEY` is set, else local-only; `'studio'` publishes live via the plugin. Confirmation-gated alongside `import_image`.
+- **`http_get` (docs-scoped fetch)** — HTTPS-only `create.roblox.com`/`developer.roblox.com` fetch over the `webtools` guarded path, returning plain text or up to 8 keyword excerpts (match count + windows) for pulling single facts out of long reference pages. `web_fetch` remains the general-web tool. Read-only.
+
+Tools: 132 → 135. The ECOSYSTEM parity matrix rows for all three move from Partial to Have (with the API-key caveat recorded); what remains partial is official-only by construction.
+
+### Compatibility notes
+- Release stamps move to `8.3.0` (bridge, plugin, mock, launcher, workflow, facility). Three additive tools; no schema changes to existing tools.
+
+## 8.2.0 (2026-12-24)
+
+### Added
+- **`character_navigation` (built-in parity)** — moves a running playtest's player character to a world position (`targetPosition {x,y,z}`) or an instance path (`targetPath`: BasePart position or Model PrimaryPart) via the Client Humanoid's `MoveTo`, with a WalkSpeed `speedMultiplier` (clamped 0.1–8) that is always restored afterwards. The call waits for arrival (within 3 studs), death, or the bounded budget (`timeoutSeconds`, clamped 5–120) and reports `arrived` / `reason` / `distance` / `durationMs` / start+end positions. Outside a playtest it returns an honest `not_playing` instead of pretending. Confirmation-gated alongside `simulate_input`; registered in the `studio` toolset. Tools: 131 → 132.
+
+### Documentation
+- **Built-in Studio MCP parity matrix** (`docs/ECOSYSTEM.md`) — every tool and platform feature on the official *Connect to the Roblox Studio MCP server* page diffed against this bridge with have / partial / missing-official-only verdicts. Closed as official-only (plugin API or StudioMCP-process auth required): AI generation (`generate_material`, `generate_procedural_model`, `generate_avatar`), `list_place`, `open_place`/`close_place`, and keyless Open Cloud. Open candidates recorded: remote `search_asset` (Creator Store search endpoint identified), URL-batch `upload_image`, docs-scoped `http_get` mode.
+
+### Compatibility notes
+- Release stamps move to `8.2.0` (bridge, plugin, mock, launcher, workflow, facility). One additive tool; no schema changes to existing tools.
+
+## Unreleased
+
+### Fixed
+- **VS Code MCP configuration now works out of the box on every VS Code version** — `setup.py --write-mcp` (and the launcher's *Configure stdio MCP*) now write both dialects side by side: the portable root `.mcp.json` (`mcpServers`, preferred by current VS Code / Copilot Agent mode) and VS Code's native `.vscode/mcp.json` (`servers`, read by older VS Code). The generated stdio entry also gained `--auto-install-plugin`, so the first launch from the editor installs/syncs the Studio plugin and starts or attaches to the bridge by itself. Generated config files are gitignored because the HTTP variant embeds the bridge Bearer token. Walkthrough: `docs/VS_CODE.md`.
+
+## 8.1.0 (2026-12-24)
+
+### Added
+- **MCP Apps views (SEP-1865)** — `capture_viewport`, `record_playtest_frames`, and `workflow_board` now declare `_meta.ui.resourceUri` pointing at self-contained `ui://arena/viewport.html` and `ui://arena/workflow.html` views (mime `text/html;profile=mcp-app`, advertised via the `io.modelcontextprotocol/ui` extension in `server/discover` and modern capabilities). Apps-capable hosts render the views in a sandboxed iframe beside the chat; the viewport view shows the captured image and refreshes through the host, the workflow view renders board lanes/agents and refreshes. Hosts without MCP Apps ignore the metadata and receive the standard text/image/structured results. Resources count is now 16. Templates are static HTML with no external references; all dynamic strings are set via `textContent`.
+
+### Changed
+- **Control Center CSS deduplication** — 11 exact-duplicate top-level rules (including the duplicated `:root` token block) removed by deleting the earlier copy of each pair, which is cascade-identical by construction; the later rule still wins. Near-duplicates with different declarations were left alone.
+- **Direct-chat renderer rebuilt without `innerHTML`** — operator/agent messages are now DOM-built with `textContent` (structure, classes, and inline styles preserved). The remaining dashboard `innerHTML` sinks were audited in this pass: every interpolation of bridge/peer data already goes through `esc()` or `actData()` JSON encoding, so they stay as defense-in-depth rather than behaviour changes.
+
+### Compatibility notes
+- Release stamps move to `8.1.0` (bridge, plugin, mock, launcher, workflow, facility). No tool or schema changes; MCP Apps metadata is additive and ignored by non-Apps clients.
+
+## 8.0.0 (2026-12-24)
+
+### Added
+- **Outbound webhooks** — operator systems can subscribe to bridge events (`task_created`, `task_claimed`, `task_completed`, `tunnel_online`) via `bridge_ops` actions (`webhooks`, `webhook_add`, `webhook_remove`, `webhook_test`) or `/api/webhooks`. Deliveries are POSTed JSON on a background thread with bounded retries (0s/2s/8s) and an optional HMAC-SHA256 `X-Arena-Signature` header; secrets live only in `bridge_state/webhooks.json` (0600-style atomic writes) and are never returned by the list route. URLs must be https (http allowed only on loopback). Delivery is sequential per bridge: a slow endpoint delays later ones by at most the retry budget.
+- **`record_playtest_frames` motion capture** — bounded frame sequences (1–24 frames, optional interval) rendered offline from the Edit tree or the live Client tree during a playtest, with per-frame timestamps and SHA-256 hashes, saved PNGs + `manifest.json` under the bridge state dir, and optional first/last-frame images. This is the honest offline-render equivalent of the built-in MCP `video_capture`: the plugin has no video encoder, frames are software renders (not native pixels), and long captures take the existing MCP Tasks handle path.
+- **`save_place` notes and statuses** — the tool now accepts a version-history `note` (passed to the plugin save call first, with a plain-call fallback) and returns official-style statuses (`Saved`, `NotNeeded`, `NeedsUserAction`, `Busy`, `Failed`) alongside the existing probe trail.
+- **Control Center command palette and view preferences** — Ctrl/Cmd+K opens a fuzzy palette (jump to any section, refresh ops/policy/fleet/metrics, copy configs, toggle view prefs), plus density (comfortable/compact) and accent (blue/teal/amber) controls persisted in `localStorage`. Palette rows are built with `textContent` only.
+- **`bridge_ops` feedback** — files a short report into operator chat (built-in `submit_feedback` parity), visible in the dashboard chat and audit trail.
+
+### Performance
+- **Gzip + compact JSON responses** — large HTTP responses (dashboard assets, the ~200KB `tools/list`) are gzip-encoded when the client sends `Accept-Encoding: gzip` and JSON is written with compact separators. Measured: dashboard JS/CSS/HTML 573KB → ~146KB on the wire; `tools/list` JSON shrinks ~5% from separators alone and ~85% gzipped. Clients without gzip support see identical bytes.
+
+### Changed
+- **The release is `8.0.0` everywhere** — bridge, plugin, mock, launcher, workflow and facility stamps. Python stamps now import from the single `_version.py` (tranche 3); `tools/emit_facts.py` and `arena_launcher.py` read it first, with the launcher keeping a legacy-literal fallback for older staged trees. Plugin and bridge must match major-minor-patch per the version matrix.
+
 ## 7.5.0 (2026-12-23)
 
 ### Added

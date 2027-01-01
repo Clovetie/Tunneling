@@ -1,6 +1,6 @@
 # Arena Bridge double-click launcher and updater
 
-The v7.5.0 launcher provides a guided Windows workflow without requiring the operator to remember Python commands. It uses only the Python standard library and reuses the existing `setup.py`, `arena_studio.py`, tunnel supervisor, and token handling.
+The v8.5.0 launcher provides a guided Windows workflow without requiring the operator to remember Python commands. It uses only the Python standard library and reuses the existing `setup.py`, `arena_studio.py`, tunnel supervisor, and token handling.
 
 ## Quick start
 
@@ -20,7 +20,7 @@ The launcher does not contain a token. Never send `bridge.token`, the generated 
 | Named Cloudflare tunnel | Prompt for the token with hidden input and start a stable-hostname tunnel |
 | ngrok tunnel | Start the supervised ngrok provider; an ngrok account and auth token are required by ngrok |
 | Install/update plugin | Install only `ArenaBridge.lua`; no bridge process is started |
-| Configure stdio MCP | Write `.mcp.json` for VS Code, Claude, or Cursor in the current directory |
+| Configure stdio MCP | Write `.mcp.json` + `.vscode/mcp.json` for VS Code, Claude, or Cursor in the current directory |
 | Configure HTTP MCP | Prompt for an HTTPS origin and write its `/mcp` endpoint plus bearer configuration |
 | Connection diagnostics | Run `arena_studio.py doctor` without submitting a Studio job |
 | Tunnel status | Show provider, state, URL verification, health, and error information |

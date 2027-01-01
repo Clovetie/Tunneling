@@ -1,4 +1,4 @@
-/* Agent Chat — Discord-style client for the bridge's agent bus.
+/* Agent Chat: Discord-style client for the bridge's agent bus.
    Servers -> channels -> messages, plus the live agent roster. Zero dependencies;
    every string is inserted through text nodes or escaped, and all controls are
    delegated `data-act` bindings (no inline handlers, per the dashboard CSP). */
@@ -156,7 +156,7 @@
             toast('This bridge refused the page origin. Restart it with --preview.', true);
           } else {
             toast((err.message || 'chat refresh failed') +
-                  (err.auth ? ' — the bridge wants a credential this page does not have.' : ''), true);
+                  (err.auth ? ': the bridge wants a credential this page does not have.' : ''), true);
           }
           state.lastErrorKey = key;
           state.lastErrorToastAt = now;
@@ -486,7 +486,7 @@
           (dm && dm.topic) || (dm ? 'No messages yet.' : 'Waiting for the bridge to load this conversation.')));
       } else {
         list.appendChild(emptyState('#', 'Welcome to #' + (findChannel(state.activeChannelId) || {}).name,
-          'No messages yet. Say hello — agents and the operator share this channel.'));
+          'No messages yet. Say hello. Agents and the operator share this channel.'));
       }
       return;
     }
@@ -625,11 +625,11 @@
     var offline = members.filter(function (a) { return !a.online; })
       .sort(function (a, b) { return a.name.localeCompare(b.name); });
     if (online.length) {
-      panel.appendChild(el('div', 'member-group-label', 'Online — ' + online.length));
+      panel.appendChild(el('div', 'member-group-label', 'Online · ' + online.length));
       online.forEach(function (agent) { panel.appendChild(memberRow(agent)); });
     }
     if (offline.length) {
-      panel.appendChild(el('div', 'member-group-label', 'Offline — ' + offline.length));
+      panel.appendChild(el('div', 'member-group-label', 'Offline · ' + offline.length));
       offline.forEach(function (agent) { panel.appendChild(memberRow(agent)); });
     }
     if (!members.length) {

@@ -36,7 +36,7 @@ _RAW_STDIN = sys.stdin.buffer
 _RAW_STDOUT = sys.stdout.buffer
 sys.stdout = sys.stderr
 
-from mcp_core import BridgeClient, MCPDispatcher, take_subscription_stream  # noqa: E402
+from mcp_core import BridgeClient, MCPDispatcher, resolve_launch_preset, take_subscription_stream  # noqa: E402
 from server import create_http_server, load_token_default  # noqa: E402
 
 
@@ -67,6 +67,9 @@ def build_runtime_client(
     confirm_allowance_seconds: float = None,
     confirm_wait_seconds: float = None,
     auto_task_ms: float = None,
+    compact: bool = None,
+    defer_tools: bool = None,
+    toolsets=None,
 ):
     resolved_token = load_token_default(token)
 
@@ -112,6 +115,12 @@ def build_runtime_client(
             extra["confirm_wait_seconds"] = confirm_wait_seconds
         if auto_task_ms is not None:
             extra["auto_task_ms"] = auto_task_ms
+        if compact is not None:
+            extra["compact"] = compact
+        if defer_tools is not None:
+            extra["defer_tools"] = defer_tools
+        if toolsets is not None:
+            extra["toolsets"] = toolsets
         httpd, state = create_http_server(
             host="127.0.0.1",
             port=port,
@@ -274,23 +283,44 @@ def main():
                     default=(float(os.environ["BRIDGE_MCP_AUTO_TASK_MS"])
                              if os.environ.get("BRIDGE_MCP_AUTO_TASK_MS") else 0.0),
                     help="Answer with a task handle when a call runs longer than this many milliseconds (0 = off)")
+    ap.add_argument("--compact", action="store_true",
+                    default=os.environ.get("BRIDGE_COMPACT", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Compact tool-result text (shorter trees/source/results; structuredContent stays complete)")
+    ap.add_argument("--defer-tools", action="store_true",
+                    default=os.environ.get("BRIDGE_DEFER_TOOLS", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="Advertise only core tools until search_tools reveals specialized ones (hidden tools stay callable by name)")
+    ap.add_argument("--toolsets", default=os.environ.get("BRIDGE_TOOLSETS", ""),
+                    help="Comma-separated tool presets to advertise (core, studio, build, qa, media, ops, web); empty = all tools")
+    ap.add_argument("--preset", choices=["safe", "balanced", "full"],
+                    default=os.environ.get("BRIDGE_PRESET") or None,
+                    help="Launch preset: safe (Inspector + gate all), balanced (token + gate destructive), full (gate off). Explicit --read-only/--require-confirm win.")
     ap.add_argument("--embed-ops", action="store_true",
                     help="Also forward --require-confirm & friends to an embedded server.py (for REST/dashboard use)")
     args = ap.parse_args()
 
+    effective_read_only, effective_require_confirm = args.read_only, args.require_confirm
+    if args.preset:
+        effective_read_only, effective_require_confirm = resolve_launch_preset(
+            args.preset,
+            read_only=True if "--read-only" in sys.argv else None,
+            require_confirm=args.require_confirm if "--require-confirm" in sys.argv else None,
+        )
     client, httpd = build_runtime_client(
         port=args.port,
         url=args.url,
         token=args.token,
-        read_only=args.read_only,
+        read_only=effective_read_only,
         place_id=args.place_id,
         no_embedded=args.no_embedded,
         auto_install_plugin=args.auto_install_plugin,
-        require_confirm=args.require_confirm if args.embed_ops else "off",
+        require_confirm=effective_require_confirm if args.embed_ops else "off",
         confirm_ttl_seconds=args.confirm_ttl if args.embed_ops else None,
         confirm_allowance_seconds=args.confirm_allowance if args.embed_ops else None,
         confirm_wait_seconds=args.confirm_wait if args.embed_ops else None,
         auto_task_ms=args.auto_task_ms if args.embed_ops else None,
+        compact=args.compact,
+        defer_tools=args.defer_tools,
+        toolsets=args.toolsets or None,
     )
     # The gate is per-connection: `requestState` is signed with the shared token
     # and pending approvals are answered on the connection that raised them.
@@ -299,7 +329,7 @@ def main():
     dispatcher = MCPDispatcher(
         client,
         gate=ConfirmGate(
-            mode=args.require_confirm,
+            mode=effective_require_confirm,
             secret=args.token or client.token or None,
             ttl_seconds=args.confirm_ttl,
             allowance_seconds=args.confirm_allowance,
@@ -307,10 +337,19 @@ def main():
         ),
         auto_task_ms=args.auto_task_ms,
         legacy_wait_seconds=args.confirm_wait,
+        compact=args.compact,
+        defer_tools=args.defer_tools,
+        toolsets=args.toolsets or None,
     )
     _log(f"confirmation gate: {dispatcher.gate.mode}"
          + (f" (ttl {int(args.confirm_ttl)}s, allowance {int(args.confirm_allowance)}s)"
             if dispatcher.gate.enabled else ""))
+    if args.compact:
+        _log("compact tool results: on (text rendering only; structuredContent is complete)")
+    if args.defer_tools:
+        _log("deferred tools: on (tools/list shows core tools plus search_tools reveals)")
+    if args.toolsets:
+        _log(f"toolsets: {args.toolsets}")
     try:
         serve_stdio(dispatcher)
     finally:

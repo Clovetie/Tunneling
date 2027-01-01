@@ -59,6 +59,9 @@ function API.Prompt(player, productId)
 	return true
 end
 
+-- deadline-checked 2026-12-27: receiptInfo.ProductId below is PurchaseReceiptInfo's
+-- developer-product field, NOT the GetProductInfoAsync catalog field that stops being
+-- populated on 2027-01-21. tools/check_kit_deadlines.py guards the distinction.
 -- ProcessReceipt is set-only, so the body lives here where a temporary test Script can call it with fake receipts
 function API.HandleReceipt(receiptInfo)
 	if type(receiptInfo) ~= "table" then

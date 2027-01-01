@@ -32,7 +32,7 @@
   const MINIMAP_W = 180;
   const MINIMAP_H = 110;
   const LANE_COLOR = {
-    agents: '#45e0a0', queued: '#a78bfa', active: '#5cc8ff', blocked: '#ff6b6b', review: '#ffc857', done: '#3abf88',
+    agents: '#3fb97c', queued: '#8aa4c8', active: '#6aa6ff', blocked: '#e5534b', review: '#d29922', done: '#3fb97c',
   };
 
   // Geometry. Kept in one place so layout() stays deterministic for tests.
@@ -98,7 +98,7 @@
 
   function ageLabel(seconds) {
     const s = Number(seconds);
-    if (!isFinite(s) || s < 0) return '—';
+    if (!isFinite(s) || s < 0) return '·';
     if (s < 60) return Math.round(s) + 's';
     if (s < 3600) return Math.round(s / 60) + 'm';
     if (s < 86400) return Math.round(s / 3600) + 'h';
@@ -106,7 +106,7 @@
   }
 
   function minutesLabel(seconds) {
-    if (seconds == null || !isFinite(Number(seconds))) return '—';
+    if (seconds == null || !isFinite(Number(seconds))) return '·';
     const s = Math.max(0, Number(seconds));
     return s >= 60 ? Math.floor(s / 60) + 'm ' + Math.round(s % 60) + 's' : Math.round(s) + 's';
   }
@@ -260,7 +260,7 @@
     ];
     host.replaceChildren();
     if (!c.agents && !c.open) {
-      host.appendChild(el('div', 'wf-kpi', 'No agents or tasks yet — register one, then push work.'));
+      host.appendChild(el('div', 'wf-kpi', 'No agents or tasks yet. Register one, then push work.'));
       return;
     }
     items.forEach(([key, value, label, cls]) => {
@@ -278,7 +278,7 @@
     card.dataset.lane = node.lane;
     card.setAttribute('role', 'button');
     card.setAttribute('tabindex', '0');
-    card.setAttribute('aria-label', node.title + ' — ' + (LANE_LABEL[node.lane] || node.lane));
+    card.setAttribute('aria-label', node.title + ': ' + (LANE_LABEL[node.lane] || node.lane));
 
     const top = el('div', 'wf-card-top');
     top.appendChild(el('span', 'wf-pri wf-pri--' + (node.priority || 'normal'), node.priority || 'normal'));
@@ -331,7 +331,7 @@
     card.dataset.lane = 'agents';
     card.setAttribute('role', 'button');
     card.setAttribute('tabindex', '0');
-    card.setAttribute('aria-label', node.name + ' — ' + (node.status || 'offline'));
+    card.setAttribute('aria-label', node.name + ': ' + (node.status || 'offline'));
 
     const avatar = el('div', 'wf-avatar' + (node.online ? '' : ' is-offline'), initials(node.name));
     card.appendChild(avatar);
@@ -377,7 +377,7 @@
         id: 'wf-arrow-' + kind, viewBox: '0 0 8 8', refX: '7', refY: '4',
         markerWidth: '7', markerHeight: '7', orient: 'auto-start-reverse',
       });
-      marker.appendChild(svgEl('path', { d: 'M0 0 L8 4 L0 8 z', fill: kind === 'depends_on' ? '#ffc857' : (kind === 'created' ? '#7f8ea3' : '#5cc8ff') }));
+      marker.appendChild(svgEl('path', { d: 'M0 0 L8 4 L0 8 z', fill: kind === 'depends_on' ? '#d29922' : (kind === 'created' ? '#7f8ea3' : '#6aa6ff') }));
       defs.appendChild(marker);
     });
     svg.appendChild(defs);
@@ -428,7 +428,7 @@
     const ox = (MINIMAP_W - mw * k) / 2;
     const oy = (MINIMAP_H - mh * k) / 2;
     model.cards.forEach((c) => {
-      const fill = LANE_COLOR[c.node.kind === 'agent' ? 'agents' : (c.node.lane || 'queued')] || '#5cc8ff';
+      const fill = LANE_COLOR[c.node.kind === 'agent' ? 'agents' : (c.node.lane || 'queued')] || '#6aa6ff';
       svg.appendChild(svgEl('rect', {
         x: (ox + c.x * k).toFixed(1),
         y: (oy + c.y * k).toFixed(1),
@@ -638,13 +638,13 @@
       ['Status', node.status],
       ['Priority', node.priority],
       ['Assignee', assigneesLabel],
-      ['Created by', node.createdBy || '—'],
+      ['Created by', node.createdBy || '·'],
       ['Age', ageLabel(node.ageSeconds)],
-      ['Lease', node.leaseRemainingSeconds != null ? minutesLabel(node.leaseRemainingSeconds) + ' left' : '—'],
+      ['Lease', node.leaseRemainingSeconds != null ? minutesLabel(node.leaseRemainingSeconds) + ' left' : '·'],
       ['Blocked by', (node.blockedBy || []).join(', ')],
       ['Tags', (node.tags || []).join(', ')],
-      ['Pulled', node.pulledAt ? (node.pulledBy || 'operator') + ' · ' + ageLabel((Date.now() / 1000) - node.pulledAt) + ' ago' : '—'],
-      ['Review', node.review ? node.review.state + (node.review.note ? ' — ' + node.review.note : '') : '—'],
+      ['Pulled', node.pulledAt ? (node.pulledBy || 'operator') + ' · ' + ageLabel((Date.now() / 1000) - node.pulledAt) + ' ago' : '·'],
+      ['Review', node.review ? node.review.state + (node.review.note ? ': ' + node.review.note : '') : '·'],
     ]);
 
     if (node.subtasks && node.subtasks.length) {
@@ -949,7 +949,7 @@
       } else if (typeof window.copyText === 'function') {
         window.copyText(text);
       }
-      notify('Brief copied — ' + (data.counts && data.counts.open != null ? data.counts.open : 0) + ' open tasks.');
+      notify('Brief copied: ' + (data.counts && data.counts.open != null ? data.counts.open : 0) + ' open tasks.');
     } catch (err) {
       notify(err.message);
     }

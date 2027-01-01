@@ -39,6 +39,7 @@ BRIDGE_TOOLS = (
     "roblox-bridge/tools/luau-analyze",
     "roblox-bridge/tools/luau-compile",
     "roblox-bridge/tools/seed_agent_bus.py",
+    "roblox-bridge/tools/start_named_tunnel.ps1",
 )
 ROOT_TOOLS_EXTRA = (
     "tools/check_lint.sh",

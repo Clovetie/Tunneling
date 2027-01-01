@@ -30,7 +30,7 @@ from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-LAUNCHER_VERSION = "7.5.0"
+LAUNCHER_VERSION = "8.5.0"
 DEFAULT_REPOSITORY = "Clovetie/Tunneling"
 UPDATE_TASK_NAME = "ArenaRobloxBridgeAutoUpdate"
 METADATA_FILE = ".arena-update.json"
@@ -75,13 +75,24 @@ def _version_tuple(value):
         return (0, 0, 0)
 
 
+_VERSION_LITERAL_RE = re.compile(r'^VERSION = "([0-9.]+)"', re.M)
+
+
+def _tree_version(bridge_dir):
+    """Version literal of a bridge tree: `_version.py` (current single source)
+    first, then the legacy `server.py` literal so older staged trees parse."""
+    for name in ("_version.py", "server.py"):
+        try:
+            match = _VERSION_LITERAL_RE.search((bridge_dir / name).read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        if match:
+            return match.group(1)
+    return "unknown"
+
+
 def _installed_version(root):
-    source = root / "roblox-bridge" / "server.py"
-    try:
-        match = re.search(r'^VERSION = "([0-9.]+)"', source.read_text(encoding="utf-8"), re.M)
-        return match.group(1) if match else "unknown"
-    except OSError:
-        return "unknown"
+    return _tree_version(root / "roblox-bridge")
 
 
 def _metadata(root):
@@ -180,8 +191,17 @@ class ArenaUpdater:
         payload = self.fetch_json(f"{self.api}/contents/roblox-bridge/server.py?ref={revision}", timeout)
         try:
             source = base64.b64decode(payload["content"]).decode("utf-8")
-            match = re.search(r'^VERSION = "([0-9.]+)"', source, re.M)
-            return match.group(1) if match else "unknown"
+            match = _VERSION_LITERAL_RE.search(source)
+            if match:
+                return match.group(1)
+            if "from _version import" in source:
+                # Current trees stamp the version in _version.py only.
+                payload = self.fetch_json(
+                    f"{self.api}/contents/roblox-bridge/_version.py?ref={revision}", timeout)
+                match = _VERSION_LITERAL_RE.search(
+                    base64.b64decode(payload["content"]).decode("utf-8"))
+                return match.group(1) if match else "unknown"
+            return "unknown"
         except (KeyError, ValueError, TypeError) as exc:
             raise UpdateError("could not read the remote bridge version") from exc
 
@@ -397,8 +417,7 @@ def validate_stage(stage, expected_version=None, smoke=True):
             compile(source.read_text(encoding="utf-8"), str(source), "exec")
         except (OSError, SyntaxError, UnicodeError) as exc:
             raise UpdateError(f"staged Python file is invalid: {source.name}: {exc}") from exc
-    match = re.search(r'^VERSION = "([0-9.]+)"', server.read_text(encoding="utf-8"), re.M)
-    version = match.group(1) if match else "unknown"
+    version = _tree_version(stage / "roblox-bridge")
     if expected_version and _version_tuple(expected_version) != (0, 0, 0) and version != expected_version:
         raise UpdateError(f"staged version is {version}, expected {expected_version}")
     if smoke:
@@ -504,7 +523,16 @@ def run_named_tunnel():
     if not token:
         print("No token entered.")
         return 2
-    hostname = input("Public hostname (optional, e.g. mcp.example.com): ").strip()
+    hostname = input(
+        "Public hostname (optional; one you already routed to this tunnel in Cloudflare, "
+        "e.g. mcp.yourdomain.com): "
+    ).strip()
+    if hostname and hostname.lower().endswith(("example.com", "example.org", "yourdomain.com")):
+        print(f"'{hostname}' is a documentation placeholder, not a hostname you own.")
+        print("Create a Public Hostname route in Cloudflare first (Networks -> Tunnels ->")
+        print("your tunnel -> Public Hostname -> HTTP -> 127.0.0.1:8077), then re-run this")
+        print("option with that hostname.")
+        return 2
     extra = ["--tunnel"]
     # setup.py reads TUNNEL_TOKEN from its environment; the secret is never
     # exposed in the child command line or process listings.

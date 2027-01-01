@@ -50,7 +50,7 @@ import secrets
 import threading
 import time
 
-GATE_VERSION = "7.5.0"
+from _version import VERSION as GATE_VERSION  # noqa: F401 (single source; see _version.py)
 GATE_MODES = ("off", "destructive", "write", "all")
 
 #: What each mode actually gates. Reported in `status()` so an operator reading

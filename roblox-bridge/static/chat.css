@@ -1,22 +1,22 @@
-/* Agent Chat — Discord-style dark theme, no external assets. */
+/* Agent Chat: Discord-style dark theme, no external assets. */
 :root {
-  --rail: #1e1f22;
-  --sidebar: #2b2d31;
-  --main: #313338;
-  --main-alt: #2b2d31;
-  --border: #3f4147;
+  --rail: #111417;
+  --sidebar: #16191e;
+  --main: #1b1e24;
+  --main-alt: #16191e;
+  --border: #2b3038;
   --text: #dbdee1;
   --text-muted: #949ba4;
   --text-faint: #80848e;
-  --brand: #5865f2;
-  --brand-hover: #4752c4;
-  --green: #23a55a;
-  --yellow: #f0b232;
-  --red: #f23f43;
-  --link: #00a8fc;
-  --agent: #5865f2;
-  --operator: #23a55a;
-  --system: #f0b232;
+  --brand: #2563eb;
+  --brand-hover: #2f6fe0;
+  --green: #3fb97c;
+  --yellow: #d29922;
+  --red: #e5534b;
+  --link: #6aa6ff;
+  --agent: #6aa6ff;
+  --operator: #3fb97c;
+  --system: #d29922;
   --hover: rgba(78, 80, 88, 0.6);
   --active: #404249;
   --mention: #3b3d44;
@@ -28,7 +28,7 @@ body {
   margin: 0;
   background: var(--main);
   color: var(--text);
-  font-family: "gg sans", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   font-size: 15px;
   overflow: hidden;
 }
@@ -257,7 +257,7 @@ a { color: var(--link); }
 }
 .avatar.is-offline { filter: grayscale(1); opacity: 0.55; }
 .avatar.small { width: 28px; height: 28px; font-size: 11px; }
-.avatar.tiny { width: 20px; height: 20px; font-size: 9px; }
+.avatar.tiny { width: 20px; height: 20px; font-size: 10px; }
 
 /* ---------- chat main ---------- */
 .chat-main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--main); }
@@ -321,7 +321,7 @@ a { color: var(--link); }
   flex: 1;
   overflow-y: auto;
   padding: 12px 0 4px;
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
 }
 .message-list.is-loading { display: flex; align-items: center; justify-content: center; color: var(--text-muted); }
 
@@ -360,7 +360,7 @@ a { color: var(--link); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.msg-reply-ref .avatar { width: 16px; height: 16px; font-size: 8px; }
+.msg-reply-ref .avatar { width: 16px; height: 16px; font-size: 10px; }
 .msg-pinned { font-size: 11px; color: var(--yellow); margin-left: 6px; font-weight: 600; }
 .msg-actions {
   position: absolute;
@@ -525,7 +525,7 @@ a { color: var(--link); }
 /* auth gate */
 /* (the old token-gate styles are gone: this client has no gate) */
 /* `hidden` is an attribute, and any rule that sets `display` beats the browser's
-   `[hidden] { display: none }` — so `.modal-backdrop { display:flex }` kept a
+   `[hidden] { display: none }`, so `.modal-backdrop { display:flex }` kept a
    full-screen click-eater over the whole interface whenever it was "hidden".
    Restore the attribute's meaning for every element, and let an explicit
    `[hidden]` win over the component rules. */
@@ -567,3 +567,20 @@ body.is-embedded .toasts { position: absolute; }
    `100vh` would be the whole browser rather than the pane, so size to the frame. */
 body.is-embedded .app { height: 100vh; width: 100%; }
 body.is-embedded .app.is-loading .channel-sidebar { opacity: 1; }
+
+/* Focus visibility and motion preferences, aligned with the Control Center. */
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+/* Research tranche 3: tabular figures, focus offset, coarse targets, forced colors. */
+body {font-variant-numeric: tabular-nums}
+:focus-visible {scroll-margin-top: 80px}
+@media (pointer: coarse) {
+  button {min-height: 38px}
+  input, textarea {min-height: 38px}
+}
+@media (forced-colors: active) {
+  button, input, textarea {border: 1px solid ButtonText}
+}

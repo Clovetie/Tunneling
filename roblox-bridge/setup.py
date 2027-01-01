@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
 setup.py — One command to install, configure, and run the Arena <-> Roblox
-Studio Bridge & MCP Server (v7.5.0).
+Studio Bridge & MCP Server (v8.6.2).
 
 What it does:
   1. Creates or reuses a shared secret in bridge.token — and if bridge.token is
      missing (e.g. a freshly extracted branch ZIP!), automatically recovers the
      active token from an already-installed ArenaBridge.lua in your Studio
      Plugins directory so you NEVER hit HTTP 401 token mismatches!
-  2. Writes ArenaBridge.lua v7.5.0 into your OS Roblox Studio Plugins folder with
+  2. Writes ArenaBridge.lua v8.6.2 into your OS Roblox Studio Plugins folder with
      the port + token baked in (leaving the tracked repo source file clean).
-  3. Starts server.py v7.5.0 on :8077 (serving Studio polling, REST CLI, Web
+  3. Starts server.py v8.6.2 on :8077 (serving Studio polling, REST CLI, Web
      Dashboard, AND Streamable HTTP MCP at http://127.0.0.1:8077/mcp).
-  4. Optionally writes .mcp.json (`--write-mcp`) for Claude Code / Cursor / VS Code
+  4. Optionally writes .mcp.json + .vscode/mcp.json (`--write-mcp`) for
+     Claude Code / Cursor / VS Code (both config dialects; see docs/VS_CODE.md)
      and/or opens a supervised cloudflared/ngrok tunnel (`--tunnel`).
 
 Usage:
@@ -21,6 +22,7 @@ Usage:
     python3 setup.py --tunnel               # also expose via cloudflared tunnel
     python3 setup.py --install-only         # install/sync Studio plugin & exit
     python3 setup.py --rotate               # mint fresh token & reinstall plugin
+    python3 setup.py --fix                  # unify sibling checkouts' bridge.token, install plugin & exit
     python3 setup.py --read-only            # run in Read-Only Inspector mode
 """
 
@@ -49,7 +51,7 @@ DIST = HERE / "dist"
 # *refuse* it: `TokenStore.authenticate` rejects PLACEHOLDER_TOKEN, so a
 # plugin baked with it can never talk to a real server.
 sys.path.insert(0, str(HERE))
-from auth_core import PLACEHOLDER_TOKEN  # noqa: E402
+from auth_core import PLACEHOLDER_TOKEN, token_fingerprint  # noqa: E402
 
 TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 BAKED_TOKEN_RE = re.compile(r'local BRIDGE_TOKEN = "([^"]*)"')
@@ -162,6 +164,104 @@ def get_token(rotate: bool = False, explicit_dir=None, preferred_port: int = 807
 
 
 # ---------------------------------------------------------------------------
+# Sibling-checkout scan & token unification (--fix, I3, 2026-12-27)
+# ---------------------------------------------------------------------------
+# The recurring operator failure: several checkout folders on one machine,
+# each with its own bridge.token; the plugin installed by folder A polls
+# folder B's bridge and 401s forever. `setup.py --fix` finds the sibling
+# checkouts, reports each one's token by fingerprint only (never the token
+# itself), and copies THIS folder's token into the siblings that differ,
+# so any folder's bridge accepts the one installed plugin. Bounded scan:
+# this folder's parent directory, ~/Downloads (two levels), and ~ itself.
+
+def _is_checkout_dir(path: Path) -> bool:
+    return (path / "ArenaBridge.lua").is_file() and (path / "server.py").is_file()
+
+
+def _candidate_checkout_dirs() -> list:
+    here = HERE.resolve()
+    candidates = {}
+
+    def _consider(path: Path):
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return
+        if resolved == here or str(resolved) in candidates:
+            return
+        if _is_checkout_dir(resolved):
+            candidates[str(resolved)] = resolved
+
+    def _children(directory: Path, depth: int):
+        try:
+            entries = [e for e in directory.iterdir() if e.is_dir()]
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            _consider(entry)
+            if depth > 0:
+                _children(entry, depth - 1)
+
+    _children(here.parent, 0)
+    _children(Path.home() / "Downloads", 1)
+    _children(Path.home(), 0)
+    return [candidates[key] for key in sorted(candidates)]
+
+
+def scan_sibling_checkouts(expected_fingerprint=None) -> list:
+    """Sibling checkouts with their bridge.token fingerprint (never the token).
+
+    `matches` is True/False against `expected_fingerprint` when given
+    (a missing token counts as not matching), else None.
+    """
+    rows = []
+    for folder in _candidate_checkout_dirs():
+        token_file = folder / "bridge.token"
+        token = ""
+        if token_file.is_file():
+            try:
+                token = token_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                token = ""
+        fingerprint = token_fingerprint(token) if token else None
+        if expected_fingerprint:
+            matches = fingerprint == expected_fingerprint
+        else:
+            matches = None
+        rows.append({
+            "path": str(folder),
+            "tokenPresent": bool(token),
+            "fingerprint": fingerprint,
+            "matches": matches,
+        })
+    return rows
+
+
+def fix_sibling_checkouts(token: str) -> list:
+    """Unify sibling bridge.token files to `token`; report per-folder actions."""
+    rows = scan_sibling_checkouts(expected_fingerprint=token_fingerprint(token))
+    for row in rows:
+        if row["matches"] is True:
+            row["action"] = "already matches this folder"
+            continue
+        target = Path(row["path"]) / "bridge.token"
+        try:
+            target.write_text(token, encoding="utf-8")
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+            row["action"] = "bridge.token unified"
+            row["fingerprint"] = token_fingerprint(token)
+            row["matches"] = True
+        except OSError as exc:
+            row["action"] = f"write failed ({exc})"
+    return rows
+
+
+# ---------------------------------------------------------------------------
 # Plugin Install & MCP Client Configuration Generator
 # ---------------------------------------------------------------------------
 
@@ -176,7 +276,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
     source = PLUGIN_SRC.read_text(encoding="utf-8")
     source = re.sub(
         r'local BRIDGE_URL = "[^"]*"',
-        f'local BRIDGE_URL = "http://127.0.0.1:{port}"',
+        f'local BRIDGE_URL = "http://localhost:{port}"',
         source,
         count=1,
     )
@@ -196,7 +296,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
             target_dir.mkdir(parents=True, exist_ok=True)
             target = target_dir / "ArenaBridge.lua"
             target.write_text(source, encoding="utf-8")
-            say(f"  plugin v7.5.0 installed -> {target}", GREEN)
+            say(f"  plugin v8.6.2 installed -> {target}", GREEN)
             return True
         except OSError as exc:
             say(f"  could not write to {target_dir} ({exc})", YELLOW)
@@ -204,7 +304,7 @@ def install_plugin(token: str, port: int, explicit_dir=None) -> bool:
     DIST.mkdir(exist_ok=True)
     target = DIST / "ArenaBridge.lua"
     target.write_text(source, encoding="utf-8")
-    say(f"  plugin v7.5.0 written -> {target}", YELLOW)
+    say(f"  plugin v8.6.2 written -> {target}", YELLOW)
     say("  copy it into Studio's plugins folder:", YELLOW)
     say("    Studio -> Plugins tab -> Plugins Folder", DIM)
     return False
@@ -230,7 +330,7 @@ def build_mcp_json_config(
 
     mcp_script = str((HERE / "mcp_server.py").resolve())
     py_exe = sys.executable or "python"
-    args = [mcp_script, "--port", str(port)]
+    args = [mcp_script, "--auto-install-plugin", "--port", str(port)]
     if read_only:
         args.append("--read-only")
     return {
@@ -244,6 +344,44 @@ def build_mcp_json_config(
             }
         }
     }
+
+
+def build_vscode_mcp_config(
+    port: int,
+    read_only: bool = False,
+    transport: str = "stdio",
+    public_url: str = None,
+    token: str = None,
+) -> dict:
+    """VS Code's native dialect (.vscode/mcp.json): top-level "servers" with a
+    typed entry per server. Current VS Code prefers the portable root
+    .mcp.json ("mcpServers") and still reads this file; older VS Code reads
+    only this one — so --write-mcp emits both."""
+    server_key = "roblox-studio-inspector" if read_only else "roblox-studio"
+    if (transport or "stdio").lower() == "http":
+        base = (public_url or f"http://127.0.0.1:{port}").rstrip("/")
+        entry = {"type": "http", "url": f"{base}/mcp"}
+        if token:
+            entry["headers"] = {"Authorization": f"Bearer {token}"}
+        return {"servers": {server_key: entry}}
+    portable = build_mcp_json_config(port=port, read_only=read_only,
+                                     transport="stdio")["mcpServers"][server_key]
+    entry = {"type": "stdio", "command": portable["command"],
+             "args": portable["args"], "env": portable.get("env", {})}
+    return {"servers": {server_key: entry}}
+
+
+def _merge_servers_file(dest_file: Path, top_key: str, servers: dict) -> Path:
+    existing = {}
+    if dest_file.is_file():
+        try:
+            existing = json.loads(dest_file.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    existing.setdefault(top_key, {}).update(servers)
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    dest_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    return dest_file
 
 
 def write_mcp_config(
@@ -261,20 +399,20 @@ def write_mcp_config(
         public_url=public_url,
         token=token,
     )
-    if dest_path.is_dir():
-        dest_file = dest_path / ".mcp.json"
-    else:
-        dest_file = dest_path
-    existing = {}
-    if dest_file.is_file():
-        try:
-            existing = json.loads(dest_file.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
-    existing.setdefault("mcpServers", {}).update(cfg["mcpServers"])
-    dest_file.parent.mkdir(parents=True, exist_ok=True)
-    dest_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    is_dir = dest_path.is_dir()
+    dest_file = dest_path / ".mcp.json" if is_dir else dest_path
+    _merge_servers_file(dest_file, "mcpServers", cfg["mcpServers"])
     say(f"  MCP config written -> {dest_file}", GREEN)
+    if is_dir:
+        # Same server, VS Code's native dialect, so every VS Code version
+        # (and Copilot Agent mode) finds it without hand-editing JSON.
+        vscode_cfg = build_vscode_mcp_config(
+            port=port, read_only=read_only, transport=transport,
+            public_url=public_url, token=token,
+        )
+        vscode_file = _merge_servers_file(
+            dest_path / ".vscode" / "mcp.json", "servers", vscode_cfg["servers"])
+        say(f"  VS Code MCP config written -> {vscode_file}", GREEN)
     return dest_file
 
 
@@ -320,6 +458,28 @@ def find_binary(name: str):
 
 
 CHILDREN = []
+
+
+def existing_bridge_on_port(port: int, timeout: float = 0.6):
+    """Return the `/api/health` payload of a bridge already listening, else None.
+
+    Starting a second bridge on one port does not fail cleanly on Windows: both
+    binds succeed and the two processes race for every request, so the terminal
+    ends up watching an older bridge (for example one without `--tunnel-name`)
+    while the flags you just passed belong to a process that may never answer.
+    """
+    url = f"http://127.0.0.1:{int(port)}/api/health"
+    try:
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - "nothing answered" is the normal case
+        return None
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        return None
+    if not isinstance(payload.get("version"), str) or "mcp_tools" not in payload:
+        return None
+    return payload
 
 
 def spawn(cmd, name: str, pattern=None, on_match=None):
@@ -404,17 +564,41 @@ def tunnel_pending_message(info: dict) -> str:
             "provisioning request in time. The supervisor is restarting it and "
             "falling back to HTTP/2. For a stable endpoint, use a named tunnel."
         )
+    # "Connected but withheld" is not "no hostname configured". A named tunnel with
+    # --tunnel-name goes online before its public /api/health check passes, and in
+    # that window there is no publicUrl yet — the old ordering matched this branch
+    # and told an operator who *did* pass a hostname to go and pass one.
+    health = status.get("health") if isinstance(status.get("health"), dict) else {}
+    known_hostname = bool(status.get("name") or status.get("namedPublicUrl")
+                          or status.get("urlVerificationPending"))
     if status.get("urlVerificationPending"):
-        health = status.get("health") if isinstance(status.get("health"), dict) else {}
         version = str(status.get("version") or "current")
         detail = health.get("detail")
+        hint = (
+            " If the hostname came from --tunnel-name, that exact hostname needs a Public "
+            "Hostname route in Cloudflare (Networks -> Tunnels -> your tunnel) pointing at "
+            "http://127.0.0.1:<port>; a placeholder such as mcp.example.com will never verify."
+        )
         if detail and health.get("probes"):
             return (
                 f"Tunnel URL withheld until public /api/health confirms bridge v{version}; "
-                f"latest check: {str(detail)[:160]}."
+                f"latest check: {str(detail)[:160]}." + hint
             )
         return (
-            f"Tunnel URL detected; withholding it until public /api/health confirms bridge v{version}."
+            f"Tunnel URL detected; withholding it until public /api/health confirms bridge "
+            f"v{version}." + hint
+        )
+    if status.get("lastErrorCode") == "named_no_url" or (
+        status.get("named")
+        and state in ("online", "degraded")
+        and not status.get("publicUrl")
+        and not known_hostname
+    ):
+        return (
+            f"Tunnel: {state} — named Cloudflare tunnel is connected, but no public "
+            "hostname is configured, so the bridge cannot advertise or probe a URL. "
+            "Pass --tunnel-name <hostname> and restart; if you meant a random quick "
+            "tunnel, clear TUNNEL_TOKEN in this shell and restart."
         )
     return f"Tunnel: {state} — no public URL yet (this can take a few seconds)."
 
@@ -440,6 +624,8 @@ def main():
                     help="Report a tunnel URL you already run yourself (bridge will not manage it)")
     ap.add_argument("--install-only", action="store_true", help="Install plugin (and optional --write-mcp) then exit")
     ap.add_argument("--rotate", action="store_true", help="Mint a fresh shared secret token")
+    ap.add_argument("--fix", action="store_true",
+                    help="Scan sibling checkouts, unify their bridge.token with this folder's, install plugin, then exit")
     ap.add_argument("--read-only", action="store_true", help="Run server & MCP in Read-Only Inspector mode")
     ap.add_argument("--dry-run", action="store_true",
                     help="Print the resolved launch plan (token, server command, tunnel intent) and exit without starting")
@@ -462,9 +648,18 @@ def main():
 
     signal.signal(signal.SIGINT, shutdown)
 
-    say(f"\n{BOLD}Arena <-> Roblox Studio MCP Bridge v7.5.0{OFF}")
+    say(f"\n{BOLD}Arena <-> Roblox Studio MCP Bridge v8.6.2{OFF}")
     token = get_token(rotate=args.rotate, explicit_dir=args.plugins_dir, preferred_port=args.port)
     say(f"  token: {CYAN}{token}{OFF}  {DIM}(stored in bridge.token){OFF}")
+
+    if args.fix:
+        say(f"  scanning sibling checkouts near {HERE}...", DIM)
+        rows = fix_sibling_checkouts(token)
+        if not rows:
+            say("  no sibling checkouts found (parent folder, ~/Downloads, ~).", YELLOW)
+        for row in rows:
+            shown = row["fingerprint"] or "(no bridge.token yet)"
+            say(f"  {row['path']}\n    fingerprint {shown} -> {row['action']}", DIM if row["matches"] else YELLOW)
 
     install_plugin(token, args.port, args.plugins_dir)
 
@@ -478,8 +673,10 @@ def main():
             token=token if args.mcp_transport == "http" else None,
         )
 
-    if args.install_only:
-        say("\nPlugin v7.5.0 installed. Restart Roblox Studio once if updating or rotating token.", GREEN)
+    if args.install_only or args.fix:
+        if args.fix:
+            say("Sibling bridge.token files are unified with this folder. Restart the bridge and Studio once.", GREEN)
+        say("\nPlugin v8.6.2 installed. Restart Roblox Studio once if updating or rotating token.", GREEN)
         say(f"MCP stdio command:  python \"{HERE / 'mcp_server.py'}\"\n", DIM)
         return
 
@@ -512,8 +709,19 @@ def main():
             say("    cloudflared: winget install --id Cloudflare.cloudflared", DIM)
             say("    ngrok:       winget install --id Ngrok.Ngrok", DIM)
             say("    The bridge still starts and serves 127.0.0.1 — no public URL will appear.", DIM)
+            installed_other = [w for w in ("cloudflared", "ngrok") if found.get(w) and w not in wanted]
+            if installed_other:
+                say(f"    {installed_other[0]} IS on PATH: drop --tunnel-flavor {flavor} to use it.", YELLOW)
+            say("    Installed one just now? Open a NEW terminal: winget updates PATH for new", DIM)
+            say("    windows only, and this one still has the old PATH.", DIM)
         else:
             say(f"\n  Tunnel: starting supervised {', '.join(w for w in wanted if found.get(w))} tunnel…", GREEN)
+            if args.tunnel_token and have_cloudflared:
+                say("    Named Cloudflare tunnel token configured (value hidden); "
+                    "this will not print a random quick-tunnel URL.", DIM)
+                if not (args.tunnel_name or os.environ.get("BRIDGE_TUNNEL_NAME")):
+                    say("    No --tunnel-name hostname configured yet — pass --tunnel-name <hostname>, "
+                        "or clear TUNNEL_TOKEN for a quick tunnel.", YELLOW)
     if args.tunnel:
         server_cmd.append("--tunnel")
         server_cmd.extend(["--tunnel-flavor", args.tunnel_flavor])
@@ -533,6 +741,18 @@ def main():
             say(line, color)
         return 0
 
+    running = existing_bridge_on_port(args.port)
+    if running:
+        say("", "")
+        say(f"  Port {args.port} is already served by a running bridge "
+            f"(v{running.get('version')}).", YELLOW)
+        say("  Refusing to start a second one: a second bridge on the same port splits", DIM)
+        say("  every request between two processes, and on Windows both binds succeed", DIM)
+        say("  silently, so the flags you pass now may not be the ones answering.", DIM)
+        say("  Stop that bridge (Ctrl+C in its window) and re-run, or use another port:", DIM)
+        say(f"    python setup.py --port {args.port + 1} --tunnel ...", DIM)
+        return 2
+
     spawn(server_cmd, "bridge")
     time.sleep(0.8)
 
@@ -550,6 +770,7 @@ def main():
             unavailable_reported = False
             pending_reported = False
             rate_limit_reported = False
+            named_no_url_reported = False
             url = f"http://127.0.0.1:{args.port}/api/tunnel"
             # A poll that can only ever `continue` is another silent failure: a
             # bridge that refuses this token (or never finished booting) would look
@@ -603,6 +824,14 @@ def main():
                     say(f"    TOKEN:    {token}", CYAN)
                     say("  The supervisor auto-restarts the tunnel and re-prints a new URL if it changes.", DIM)
                     say("=" * 70, GREEN)
+                    if info.get("quickTunnel"):
+                        # Cloudflare documents these limits; the bridge surfaces them
+                        # because "the URL answers" is not the same as "streaming works".
+                        say("  Quick Tunnel limits: no Server-Sent Events, 200 in-flight "
+                            "requests, no uptime guarantee.", YELLOW)
+                        say("    Plain request/response MCP calls work. MCP stream responses, "
+                            "/api/events and chat live updates need a named tunnel:", DIM)
+                        say("    re-run with --tunnel-token <token> --tunnel-name <hostname>.", DIM)
                     print()
                 if state in ("error", "blocked") and not unavailable_reported:
                     unavailable_reported = True
@@ -619,6 +848,16 @@ def main():
                     if info.get("remedy"):
                         say(f"  Fix: {info['remedy']}", YELLOW)
                     say("  The bridge keeps running locally on 127.0.0.1; no restart is needed.", DIM)
+                if info.get("lastErrorCode") == "named_no_url" and not named_no_url_reported:
+                    named_no_url_reported = True
+                    pending_reported = True
+                    say("\n  " + tunnel_pending_message(info), YELLOW)
+                    if info.get("remedy"):
+                        say(f"  Fix: {info['remedy']}", YELLOW)
+                    say(f"    binary:  {info.get('binary') or 'not found on PATH'}", DIM)
+                    for line in (info.get("logTail") or [])[-3:]:
+                        say(f"    {line}", DIM)
+                    say("  The bridge keeps running locally on 127.0.0.1.", DIM)
                 # A supervisor that is neither online nor failed is still worth
                 # reporting: silence here is what made "the cloudflare link does
                 # not show up anymore" impossible to diagnose from the terminal.
