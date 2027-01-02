@@ -290,6 +290,12 @@ const pageScripts = [...pageHtml.matchAll(/<script[^>]*\bsrc="([^"?]+\.js)[^"]*"
   vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: 'facility.js' });
   if (!ctx.Facility) throw new Error('facility.js did not export window.Facility');
 }());
+
+(function loadDesigner() {
+  const file = path.join(STATIC, 'designer.js');
+  vm.runInContext(fs.readFileSync(file, 'utf8'), ctx, { filename: 'designer.js' });
+  if (!ctx.UIDesigner) throw new Error('designer.js did not export window.UIDesigner');
+}());
 /* The U1 risk-row check needs the same inline-handler scan the markup check uses,
    applied to generated markup instead of a file. */
 function handlersIn(html) { return inlineHandlersIn(html); }

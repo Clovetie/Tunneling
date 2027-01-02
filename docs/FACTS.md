@@ -12,10 +12,10 @@ plugin against a 6.1.0 one, and 20 prefabs against 36.
 
 | Fact | Value | Source |
 |---|---|---|
-| `bridgeVersion` | 8.6.2 | `_version.py` VERSION (imported by every Python module stamp) |
-| `pluginVersion` | 8.6.2 | `ArenaBridge.lua` PLUGIN_VERSION |
-| `versionStamps` | ArenaBridge.lua 8.6.2, _version.py 8.6.2, mock_studio.py 8.6.2 | every version literal in the release |
-| `tools` | 135 | `len(mcp_core.TOOL_SPECS)` |
+| `bridgeVersion` | 8.6.5 | `_version.py` VERSION (imported by every Python module stamp) |
+| `pluginVersion` | 8.6.5 | `ArenaBridge.lua` PLUGIN_VERSION |
+| `versionStamps` | ArenaBridge.lua 8.6.5, _version.py 8.6.5, mock_studio.py 8.6.5 | every version literal in the release |
+| `tools` | 137 | `len(mcp_core.TOOL_SPECS)` |
 | `resources` | 16 | `len(mcp_core.RESOURCES)` |
 | `resourceTemplates` | 3 | `len(mcp_core.RESOURCE_TEMPLATES)` |
 | `resourceUris` | studio://state, studio://peers, studio://console, studio://selection, studio://survey, studio://bus, studio://ops, studio://audit, studio://jobs, studio://studios, studio://handoff, mcp://kit/integrity, mcp://bridge/policy, mcp://server-card.json, ui://arena/viewport.html, ui://arena/workflow.html | `mcp_core.RESOURCES` |
@@ -32,7 +32,7 @@ plugin against a 6.1.0 one, and 20 prefabs against 36.
 | `assets` | 4,320 | `roblox-kit/assets/registry.json` entries |
 | `assetFilesOnDisk` | 4,677 | files under `roblox-kit/assets/` (includes docs and contact sheets) |
 | `jobs` | 3 | `jobs/*.py` |
-| `tests` | 397 | `def test_` methods in `test_bridge_mcp.py` |
+| `tests` | 401 | `def test_` methods in `test_bridge_mcp.py` |
 
 ## Which prose is a *current* claim
 

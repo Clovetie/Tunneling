@@ -1,6 +1,6 @@
 # Tunnel engineering: what the bridge runs, what it can carry, and how it knows
 
-_Applies to bridge `8.6.2`._ Companion to [OPS.md](OPS.md) §1 (operator surface)
+_Applies to bridge `8.6.5`._ Companion to [OPS.md](OPS.md) §1 (operator surface)
 and [WEB.md](WEB.md) (agent egress policy).
 
 This page is the study note behind the supervisor in `tunnel_manager.py`. It

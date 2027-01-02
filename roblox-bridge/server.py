@@ -232,6 +232,8 @@ def build_agent_guide(state_snapshot: dict, origin: str = "http://127.0.0.1:8077
             "direct_chat": f"{origin}/api/chat",
             "import_web_ui": f"{origin}/api/ui/import-web",
             "export_web_ui": f"{origin}/api/ui/export-web",
+            "ui_designer": f"{origin}/api/designer",
+            "studio_time_tracking": f"{origin}/api/developer/time",
             "agent_guide": f"{origin}/api/agent-guide",
             "self_test": f"{origin}/api/self-test",
         },
@@ -245,7 +247,7 @@ def build_agent_guide(state_snapshot: dict, origin: str = "http://127.0.0.1:8077
                 "browse_kit", "search_assets", "search_cloud_icons",
                 "luau_check (when host binaries are installed)",
                 "render_offline with an exported hierarchy tree",
-                "import_ui_from_web", "export_ui_to_web", "build_vfx_emitter", "de_slop_audit",
+                "import_ui_from_web", "ui_designer", "export_ui_to_web", "build_vfx_emitter", "de_slop_audit",
                 "spawn_kit_mesh", "kitbash_mesh_prop", "build_combat_hitbox",
                 "configure_camera_rig", "generate_sfx_soundbank", "operator_chat",
             ],
@@ -261,6 +263,10 @@ def build_agent_guide(state_snapshot: dict, origin: str = "http://127.0.0.1:8077
             "webAndDashboardUiImport": (
                 "UI can be imported directly from the Web (HTML/CSS/Tailwind/SVG/JSON) and from the Control Center "
                 "Dashboard using `import_ui_from_web` or `POST /api/ui/import-web`."
+            ),
+            "uiDesigner": (
+                "Use `ui_designer` for sentence-to-screen drafts, editable layers, structured logic, animation/Luau "
+                "export, PNG effect preservation, and confirmed Studio installation. Preview and export need no peer."
             ),
             "meshFirst3DBuilding": (
                 "3D Meshes (`spawn_kit_mesh`, `import_rbxmx`, `MeshPart`, `SpecialMesh`, 520-model CC0 catalog) "
@@ -4132,6 +4138,42 @@ def make_http_handler(state: BridgeState):
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
 
+            if path == "/api/developer/time":
+                if not self._require(qs, "read", allow_loopback=True):
+                    return
+                from developer_time import handle_request
+                try:
+                    payload = {key: values[0] for key, values in qs.items() if key != "token"}
+                    payload["action"] = "status"
+                    return self._send(200, handle_request(payload))
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+
+            if path == "/api/designer" or path.startswith("/api/designer/"):
+                if not self._require(qs, "read", allow_loopback=True):
+                    return
+                from ui_designer import load_document, list_documents, rasterize_layer
+                try:
+                    if path == "/api/designer":
+                        return self._send(200, list_documents())
+                    parts = path.split("/")
+                    document_id = parts[3] if len(parts) > 3 else ""
+                    document = load_document(document_id)
+                    if len(parts) == 4:
+                        from ui_designer import content_hash
+                        return self._send(200, {"ok": True, "document": document, "contentHash": content_hash(document)})
+                    if len(parts) == 6 and parts[4] == "raster":
+                        layer = next((item for item in document["layers"] if item["id"] == parts[5]), None)
+                        if layer is None:
+                            return self._send(404, {"error": "Designer layer not found"})
+                        rendered = rasterize_layer(document, layer)
+                        return self._send(200, rendered["png"], "image/png")
+                    return self._send(404, {"error": "Designer endpoint not found"})
+                except KeyError as exc:
+                    return self._send(404, {"error": str(exc)})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+
             if path == "/api/chat":
                 if not self._require(qs, "read", allow_loopback=True):
                     return
@@ -4785,6 +4827,46 @@ def make_http_handler(state: BridgeState):
                 except ValueError as exc:
                     return self._send(400, {"error": str(exc)})
 
+            if path == "/api/developer/time":
+                from developer_time import handle_request, is_read_only
+                if not isinstance(body, dict):
+                    return self._send(400, {"error": "Developer timer request must be a JSON object"})
+                read_only_action = is_read_only(body)
+                ctx = self._require(qs, "read" if read_only_action else "write", allow_loopback=True)
+                if not ctx:
+                    return
+                if state.read_only and not read_only_action:
+                    return self._send(403, {"error": "Blocked by Read-Only Inspector mode"})
+                try:
+                    result = handle_request(body)
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+                if not read_only_action:
+                    state.telemetry.audit.append(f"developer_time.{(body.get('action') or 'write').lower()}",
+                                                 actor=ctx["label"], outcome="ok")
+                return self._send(200, result)
+
+            if path == "/api/designer":
+                from ui_designer import handle_request, is_read_only
+                if not isinstance(body, dict):
+                    return self._send(400, {"error": "Designer request must be a JSON object"})
+                read_only_action = is_read_only(body)
+                ctx = self._require(qs, "read" if read_only_action else "write", allow_loopback=True)
+                if not ctx:
+                    return
+                if state.read_only and not read_only_action:
+                    return self._send(403, {"error": "Blocked by Read-Only Inspector mode"})
+                try:
+                    result = handle_request(state.mcp_client, body)
+                except KeyError as exc:
+                    return self._send(404, {"error": str(exc)})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)})
+                if not read_only_action:
+                    state.telemetry.audit.append(f"designer.{(body.get('action') or 'write').lower()}",
+                                                 actor=ctx["label"], outcome="ok")
+                return self._send(200, result)
+
             if path == "/api/bus":
                 action = (body.get("action") or "stats")
                 read_only = is_bus_action_read_only(body)
@@ -5055,6 +5137,8 @@ STATIC_ASSETS = {
     "index.html": ("text/html; charset=utf-8", True),
     "dashboard.css": ("text/css; charset=utf-8", True),
     "dashboard.js": ("application/javascript; charset=utf-8", True),
+    "designer.css": ("text/css; charset=utf-8", True),
+    "designer.js": ("application/javascript; charset=utf-8", True),
     "workflow_canvas.js": ("application/javascript; charset=utf-8", True),
     "facility.js": ("application/javascript; charset=utf-8", True),
     "chat.html": ("text/html; charset=utf-8", True),

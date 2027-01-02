@@ -711,6 +711,12 @@ function showTab(name, btn){
   if(name === 'plugin') loadPluginDashboard();
   if(name === 'chat') loadChatPane();
   if(name === 'virtual') refreshVirtualStages();
+  if(name === 'designer' && window.UIDesigner && typeof window.UIDesigner.activate === 'function'){
+    try { window.UIDesigner.activate(); } catch(_){}
+  }
+  if(name === 'developer' && typeof window.developerTimeStatus === 'function'){
+    try { window.developerTimeStatus(); } catch(_){}
+  }
   // The workflow canvas owns its own polling; tell it when it is on screen so a
   // hidden tab stops hitting /api/workflow every few seconds.
   if(window.WorkflowCanvas && typeof window.WorkflowCanvas.activate === 'function'){

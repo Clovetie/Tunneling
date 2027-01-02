@@ -1,6 +1,6 @@
 --!nonstrict
 --[[
-	ArenaBridge v8.6.2 — Roblox Studio local MCP & bridge plugin
+	ArenaBridge v8.6.5 — Roblox Studio local MCP & bridge plugin
 	Connects your open Studio place (Edit, Server, and Client DataModels) to the
 	bridge & Model Context Protocol (MCP) server running on your machine.
 
@@ -11,7 +11,7 @@
 	  3. Restart Studio once when installing or rotating tokens.
 	     v2+/v3+/v6+ auto-connects on DataModel load — no toolbar click needed.
 
-	Key v8.6.2 / v8.6.1 / v8.6.0 / v8.5.0 / v8.4.0 / v8.3.0 / v8.2.0 / v8.1.0 / v8.0.0 / v7.5.0 / v6.1.0 upgrades:
+	Key v8.6.5 / v8.6.2 / v8.6.1 / v8.6.0 / v8.5.0 / v8.4.0 / v8.3.0 / v8.2.0 / v8.1.0 / v8.0.0 / v7.5.0 / v6.1.0 upgrades:
 	  - Named-tunnel terminal status (Dec 2026): setup.py names the
     connected-but-no-hostname state (`named_no_url`) with its remedy instead
     of looping a generic "no public URL yet".
@@ -56,7 +56,7 @@ local BRIDGE_URL = "http://localhost:8077"  -- the bridge on YOUR machine (the N
 local BRIDGE_TOKEN = "arena-demo-7f3a"      -- must match the server's --token
 local POLL_INTERVAL = 0.5                   -- idle pause between long-polls
 local AUTO_CONNECT = true                   -- connect on load if bridge is up
-local PLUGIN_VERSION = "8.6.2"
+local PLUGIN_VERSION = "8.6.5"
 local CLIENT_RPC_NAME = "__ArenaBridgeClientRPC"
 ------------------------------------------------------------------------------
 
@@ -128,7 +128,7 @@ if DM_MODE == "edit" then
 	toolbar = plugin:CreateToolbar("Arena")
 	button = toolbar:CreateButton(
 		"ArenaBridge",
-		"Connect this place to your Arena / MCP agent (v8.6.2)",
+		"Connect this place to your Arena / MCP agent (v8.6.5)",
 		"",
 		"Arena MCP"
 	)

@@ -2,7 +2,8 @@
 <html lang="en"><head><meta charset="utf-8">
 <title>Roblox Studio MCP, 3D Viewport Vision &amp; Open-Source Kit (v__BRIDGE_VERSION__)</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link rel="stylesheet" href="/static/dashboard.css?v=__BRIDGE_ASSET_HASH__"></head><body>
+<link rel="stylesheet" href="/static/dashboard.css?v=__BRIDGE_ASSET_HASH__">
+<link rel="stylesheet" href="/static/designer.css?v=__BRIDGE_ASSET_HASH__"></head><body>
 
 <header class="app-header">
   <h1><img class="brand-mark" src="/static/studio-plugin-mark.png?v=__BRIDGE_ASSET_HASH__" alt=""><span class="brand">Roblox Studio MCP &amp; Bridge</span> <span class="sub">v__BRIDGE_VERSION__</span></h1>
@@ -57,12 +58,14 @@
     <button id="nav-monitor" class="tab-btn active" role="tab" aria-selected="true" tabindex="0" aria-controls="tab-monitor" data-act="showTab" data-args='["monitor"]' data-act-el>Overview</button>
     <button id="nav-kit" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-kit" data-act="showTab" data-args='["kit"]' data-act-el>Studio Kit</button>
     <button id="nav-virtual" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-virtual" data-act="showTab" data-args='["virtual"]' data-act-el title="Create, preflight, preview and export local place drafts before a separately gated Open Cloud upload">Virtual Studio</button>
+    <button id="nav-designer" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-designer" data-act="showTab" data-args='["designer"]' data-act-el title="Design, preview and send interactive UI to Roblox Studio">UI Designer</button>
     <button id="nav-quality" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-quality" data-act="showTab" data-args='["quality"]' data-act-el title="Run bounded, read-only local QA audits and compare caller-collected runtime samples">Quality Bench</button>
   </div>
   <div class="nav-group" role="presentation">
     <span class="nav-group-label">Operate</span>
     <button id="nav-ops" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-ops" data-act="showTab" data-args='["ops"]' data-act-el>Operations</button>
     <button id="nav-plugin" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-plugin" data-act="showTab" data-args='["plugin"]' data-act-el>Plugin &amp; Playtest</button>
+    <button id="nav-developer" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-developer" data-act="showTab" data-args='["developer"]' data-act-el title="Developer Edition tools, Studio time tracking and 3D scene workflows">Developer</button>
     <button id="nav-playground" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-playground" data-act="showTab" data-args='["playground"]' data-act-el>Tool Runner</button>
     <button id="nav-commands" class="tab-btn" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-commands" data-act="showTab" data-args='["commands"]' data-act-el>MCP Setup</button>
   </div>
@@ -1564,6 +1567,216 @@ Hello,,hello,Bonjour</textarea>
       </div>
     </div>
   </section>
+
+  <!-- ==================== UI DESIGNER ==================== -->
+  <section class="tab-pane" id="tab-designer" role="tabpanel" aria-labelledby="nav-designer" aria-hidden="true" tabindex="0">
+    <div class="designer-shell">
+      <div class="designer-topbar">
+        <div>
+          <span class="eyebrow">DEVELOPER EDITION</span>
+          <h2>UI Designer</h2>
+          <p class="sub">Describe a screen, edit the layers, click through the logic, then send a real ScreenGui and LocalScript to Studio. Unsupported effects are preserved as PNG layers.</p>
+        </div>
+        <div class="designer-actions">
+          <select id="designer-documents" aria-label="Saved Designer documents" data-act="designerLoadDocument" data-act-on="change">
+            <option value="">Saved designs</option>
+          </select>
+          <button class="sm" data-act="designerNew">New</button>
+          <button class="sm primary" data-act="designerSave">Save</button>
+          <button class="sm" data-act="designerImport">Import JSON</button>
+          <button class="sm" data-act="designerExport">Export JSON</button>
+          <button class="sm" data-act="designerExportLuau">Export Luau</button>
+        </div>
+      </div>
+      <div class="designer-grid">
+        <aside class="designer-panel" aria-label="Design tools">
+          <h3>1. Describe a screen</h3>
+          <label for="designer-prompt">Sentence</label>
+          <textarea id="designer-prompt" placeholder="A dark shop screen with a glowing card and a button that opens the shop"></textarea>
+          <label for="designer-preset">Layout preset</label>
+          <select id="designer-preset">
+            <option value="">Detect from sentence</option>
+            <option value="shop">Shop</option>
+            <option value="boss">Boss HUD</option>
+            <option value="quest">Quest log</option>
+            <option value="hud">Game HUD</option>
+            <option value="glass">Glass panel</option>
+            <option value="neon">Neon panel</option>
+          </select>
+          <div class="designer-inspector-actions">
+            <button class="sm primary" data-act="designerGenerate">Generate layout</button>
+          </div>
+          <h3>Add a layer</h3>
+          <div class="designer-palette">
+            <button class="sm" data-act="designerAddLayer" data-args='["Frame"]'>Frame</button>
+            <button class="sm" data-act="designerAddLayer" data-args='["TextLabel"]'>Text</button>
+            <button class="sm" data-act="designerAddLayer" data-args='["TextButton"]'>Button</button>
+            <button class="sm" data-act="designerAddLayer" data-args='["ImageLabel"]'>Image</button>
+          </div>
+          <h3>Effect and motion presets</h3>
+          <label for="designer-effect-preset">Apply to selected layer</label>
+          <select id="designer-effect-preset" data-act="designerApplyEffectPreset" data-act-on="change">
+            <option value="none">Clear effects</option>
+            <option value="glass">Glass and background blur</option>
+            <option value="neon">Neon glow</option>
+            <option value="shadow">Inner and drop shadow</option>
+            <option value="blend">Blend mode</option>
+          </select>
+          <p class="designer-stage-note">The preview runs the same structured blocks that are compiled to Luau. No remote AI call is hidden in this local layout generator.</p>
+        </aside>
+
+        <section class="designer-canvas-panel" aria-label="Interactive UI canvas">
+          <div class="designer-toolbar">
+            <button class="sm primary" data-act="designerMode" data-args='["edit"]'>Edit</button>
+            <button class="sm" data-act="designerMode" data-args='["play"]'>Play preview</button>
+            <button class="sm" data-act="designerPreview">Refresh preview</button>
+            <span class="designer-mode-label" id="designer-mode-label">Editing layers</span>
+          </div>
+          <div class="designer-stage" id="designer-stage">
+            <div class="designer-screen" id="designer-screen" aria-label="Designer screen preview"></div>
+          </div>
+          <p class="designer-stage-note">Edit mode selects and drags layers. Play mode runs button, start, and timer logic. Use the inspector for precise placement.</p>
+          <div class="designer-status" id="designer-status" role="status">Loading Designer workspace...</div>
+        </section>
+
+        <aside class="designer-panel designer-inspector" aria-label="Layer inspector">
+          <h3>Layer inspector</h3>
+          <p class="designer-stage-note" id="designer-selection">Select a layer on the canvas.</p>
+          <label for="designer-layer-name">Instance name</label>
+          <input id="designer-layer-name" autocomplete="off">
+          <label for="designer-layer-text">Text</label>
+          <textarea id="designer-layer-text"></textarea>
+          <div class="designer-field-grid">
+            <label for="designer-layer-x">X<input id="designer-layer-x" type="number"></label>
+            <label for="designer-layer-y">Y<input id="designer-layer-y" type="number"></label>
+            <label for="designer-layer-w">Width<input id="designer-layer-w" type="number" min="8"></label>
+            <label for="designer-layer-h">Height<input id="designer-layer-h" type="number" min="8"></label>
+            <label for="designer-layer-fontSize">Font size<input id="designer-layer-fontSize" type="number" min="8" max="96"></label>
+            <label for="designer-layer-radius">Corner radius<input id="designer-layer-radius" type="number" min="0" max="256"></label>
+          </div>
+          <div class="designer-field-grid">
+            <label for="designer-layer-background">Fill<input id="designer-layer-background" type="color"></label>
+            <label for="designer-layer-textColor">Text<input id="designer-layer-textColor" type="color"></label>
+          </div>
+          <label class="designer-check" for="designer-layer-visible"><input id="designer-layer-visible" type="checkbox"> Visible</label>
+          <label for="designer-layer-effect">Effect</label>
+          <select id="designer-layer-effect">
+            <option value="none">None</option>
+            <option value="backgroundBlur">Background blur</option>
+            <option value="innerShadow">Inner shadow</option>
+            <option value="dropShadow">Drop shadow</option>
+            <option value="glow">Glow</option>
+            <option value="blendMode">Blend mode</option>
+            <option value="gradient">Gradient</option>
+          </select>
+          <label for="designer-layer-animation">Animation</label>
+          <select id="designer-layer-animation">
+            <option value="none">None</option>
+            <option value="fadeIn">Fade in</option>
+            <option value="slideIn">Slide in</option>
+            <option value="pulse">Pulse</option>
+            <option value="typewriter">Typewriter</option>
+            <option value="coinShower">Coin shower</option>
+          </select>
+          <div class="designer-inspector-actions">
+            <button class="sm primary" data-act="designerApplyInspector">Apply changes</button>
+            <button class="sm" data-act="designerDuplicateLayer">Duplicate</button>
+            <button class="sm danger" data-act="designerDeleteLayer">Delete</button>
+          </div>
+          <h3>Snap-together logic</h3>
+          <label for="designer-block-trigger">When</label>
+          <select id="designer-block-trigger">
+            <option value="button_pressed">Button pressed</option>
+            <option value="on_start">Screen starts</option>
+            <option value="timer">Timer</option>
+          </select>
+          <label for="designer-block-action">Do</label>
+          <select id="designer-block-action">
+            <option value="toggle">Toggle target</option>
+            <option value="show">Show target</option>
+            <option value="hide">Hide target</option>
+            <option value="setText">Set target text</option>
+            <option value="playAnimation">Play animation</option>
+            <option value="notify">Show notification</option>
+            <option value="openShop">Open shop</option>
+            <option value="closeShop">Close shop</option>
+          </select>
+          <label for="designer-block-target">Target layer id or name</label>
+          <input id="designer-block-target" placeholder="card or MainPanel">
+          <label for="designer-block-value">Value or message</label>
+          <input id="designer-block-value" placeholder="Optional text, true, or false">
+          <label for="designer-block-delay">Timer seconds</label>
+          <input id="designer-block-delay" type="number" min="0.1" max="3600" step="0.1" value="1">
+          <div class="designer-inspector-actions">
+            <button class="sm primary" data-act="designerAddBlock">Add logic block</button>
+          </div>
+          <div class="designer-blocks" id="designer-blocks"></div>
+        </aside>
+      </div>
+      <div class="designer-bottom">
+        <div class="designer-bottom-card">
+          <h3>Generated Luau</h3>
+          <pre id="designer-luau">Add a logic block to generate Luau.</pre>
+          <label for="designer-export-json">Round-trip export</label>
+          <textarea id="designer-export-json" readonly aria-label="Exported Designer JSON"></textarea>
+        </div>
+        <div class="designer-bottom-card">
+          <h3>Send to Studio</h3>
+          <p>Builds the ScreenGui in StarterGui, installs the generated LocalScript, and hydrates rasterized effect layers through the existing image pipeline.</p>
+          <label for="designer-parent">Destination</label>
+          <input id="designer-parent" value="StarterGui" aria-label="Studio destination parent">
+          <div class="designer-send-row">
+            <button class="sm primary" data-act="designerSend">Send to Studio</button>
+            <span class="pill info-pill" id="designer-raster-count">Peer required</span>
+          </div>
+          <div class="designer-raster-list" id="designer-raster-list">Native Roblox instances are used for this design.</div>
+          <pre id="designer-send-out">Studio send receipt will appear here.</pre>
+        </div>
+      </div>
+      <div class="designer-toast" id="designer-toast" role="status" hidden></div>
+    </div>
+  </section>
+
+  <!-- ==================== DEVELOPER EDITION PANEL ==================== -->
+  <section class="tab-pane" id="tab-developer" role="tabpanel" aria-labelledby="nav-developer" aria-hidden="true" tabindex="0">
+    <div class="page-heading">
+      <div>
+        <span class="eyebrow">DEVELOPER EDITION</span>
+        <h2>Developer panel</h2>
+        <p class="sub">Studio time tracking, 3D scene tools, the Studio plugin, and AI Studio Tools through MCP in one place.</p>
+      </div>
+    </div>
+    <div class="developer-grid">
+      <div class="developer-card">
+        <h3>Studio time tracking</h3>
+        <p>Keep a persistent timer for design and playtest sessions. The timer is bridge state, not a browser-only stopwatch.</p>
+        <span class="developer-time" id="developer-time">00:00:00</span>
+        <span class="sub" id="developer-time-state">Timer stopped</span>
+        <div class="developer-actions">
+          <button class="sm primary" data-act="developerTimeStart">Start</button>
+          <button class="sm" data-act="developerTimeStop">Stop</button>
+          <button class="sm" data-act="developerTimeReset">Reset</button>
+          <button class="sm" data-act="developerTimeStatus">Refresh</button>
+        </div>
+      </div>
+      <div class="developer-card">
+        <h3>RoGold 3D and scene studio</h3>
+        <p>Use the existing deterministic viewport, camera controls, Virtual Studio drafts, and Motor6D animation workbench for avatar and scene previews before Studio.</p>
+        <div class="developer-actions">
+          <button class="sm primary" data-act="showTab" data-args='["virtual"]'>Open Virtual Studio</button>
+          <button class="sm" data-act="showTab" data-args='["plugin"]'>3D viewport and playtest</button>
+        </div>
+      </div>
+      <div class="developer-card">
+        <h3>Studio Plugin and AI Studio Tools</h3>
+        <p>The plugin and MCP catalog remain the live Studio connection. Use the Designer send receipt to verify exactly what was installed.</p>
+        <div class="developer-actions">
+          <button class="sm primary" data-act="showTab" data-args='["commands"]'>MCP Setup</button>
+          <button class="sm" data-act="showTab" data-args='["designer"]'>Open UI Designer</button>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <div id="palette" class="palette" hidden role="dialog" aria-modal="true" aria-label="Command palette">
@@ -1575,4 +1788,5 @@ Hello,,hello,Bonjour</textarea>
 <div id="toast" class="toast">Copied to clipboard</div>
 
 <script src="/static/dashboard.js?v=__BRIDGE_ASSET_HASH__" defer></script>
+<script src="/static/designer.js?v=__BRIDGE_ASSET_HASH__" defer></script>
 <script src="/static/workflow_canvas.js?v=__BRIDGE_ASSET_HASH__" defer></script><script src="/static/facility.js?v=__BRIDGE_ASSET_HASH__" defer></script></body></html>

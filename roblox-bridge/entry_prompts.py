@@ -200,7 +200,7 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `audit_wav_quality` (bounded offline PCM signal metrics), `synthesize_sound_effect`,
   `generate_sfx_soundbank`, `build_vfx_emitter`,
   `configure_atmosphere_fx`, `generate_ui_theme_pack`.
-- UI: `import_ui_from_web`, `export_ui_to_web`, `audit_ui_layout`,
+- UI: `import_ui_from_web`, `ui_designer`, `export_ui_to_web`, `audit_ui_layout`,
   `screenshot_gui`, `capture_viewport`.
 - 3D/QA: `render_offline`, `export_geometry`, `audit_3d_scene`, `perf_audit`,
   `build_biome`, `build_skybox`, `scatter_props`, `edit_terrain`,
@@ -226,7 +226,12 @@ WHERE EVERYTHING IS — capability map, one entry call each
   `run_testez_suite`, `get_console_output`, `manage_plugin_and_playtest`.
 - Virtual drafts/animation: `virtual_studio` creates, statically checks, previews
   and exports an offline place draft (not Roblox physics/replication); `build_rig_animation`
-  generates Motor6D Luau clips, not uploaded Roblox Animation assets.
+  generates Motor6D Luau clips, not uploaded Roblox Animation assets. The separate
+  `build_animation_clip` tool generates offline native KeyframeSequence/Pose or
+  CurveAnimation clips plus explicitly runtime-only property-track adapters; use
+  `installInStudio`/`previewInStudio` only with a connected Studio peer and the
+  existing edit/destructive-action confirmation. Native Animation asset upload is
+  still required for game playback.
 - Platform: `open_cloud_action` (DataStores, Messaging, publishing), `save_place`
   (probe-first save of the open place via the plugin; built-in MCP parity),
   `export_place_rbxlx`, `import_place_rbxlx`, `export_rbxmx`, `import_rbxmx`,
@@ -348,8 +353,9 @@ Order matters, because every step narrows the next one.
 5. Scripts: `multi_edit` with `expectedHash`, `validateSyntax:true`,
    `replaceInstance:true` for anything already required. Server authority lives
    in `dm:"server"` code; `dm:"edit"` is where permanent edits belong.
-6. UI: `import_ui_from_web` or `generate_ui_theme_pack`, then `audit_ui_layout`
-   across desktop/tablet/mobile and `screenshot_gui` to see it. Text must be
+6. UI: `ui_designer` for an editable screen layout, or `import_ui_from_web` /
+   `generate_ui_theme_pack`, then `audit_ui_layout` across desktop/tablet/mobile
+   and `screenshot_gui` to see it. Text must be
    short, icons real (`search_cloud_icons`), no wall-of-text panels.
 7. Feel and sound: `build_vfx_emitter`, `synthesize_sound_effect`,
    `generate_sfx_soundbank`, `configure_atmosphere_fx`, then look at

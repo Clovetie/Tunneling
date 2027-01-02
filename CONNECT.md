@@ -1,5 +1,12 @@
 # CONNECT — Arena ↔ Roblox Studio bridge, operator's manual
 
+> **v8.6.5 note (2027-01-01):** the bridge and the `ArenaBridge.lua` Studio plugin are now `8.6.5`.
+> This release adds the bounded `build_animation_clip` native/property animation generator and the
+> `ui_designer` editable screen-layout work. Current surface:
+> **137 MCP tools**, 16 resources, 3 resource templates, 16 prompts, 35 bundled
+> skills (`.claude/skills/`), 35 Luau modules, 27 drop-in systems, 6 UI templates, 36 JSON prefabs
+> (+20 `.rbxmx` models) and 4,320 licensed kit assets.
+
 > **v8.6.2 note (2026-12-28):** the bridge is now `8.6.2`, and so is the `ArenaBridge.lua`
 > Studio plugin. 8.6.1 fixes the plugin's bridge URL for Studio builds that
 > refuse literal-IP HttpService requests: the plugin polls `http://localhost:<port>`

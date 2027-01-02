@@ -4,7 +4,7 @@ All notable changes for the Roblox Studio bridge are documented here.
 
 Historical release entries retain the navigation labels used when those versions shipped. The current Control Center uses grouped section navigation; refer to the current README and Operations guide for present-day labels.
 
-## Unreleased
+## 8.6.5 (2027-01-01)
 
 ### Added
 - **One bridge per port** — `server.py` and `setup.py` now probe `GET /api/health` on the port they are about to use and refuse to start when a bridge already answers there, naming its version and the next port. Windows `SO_REUSEADDR` is a *share* flag, so a second bridge used to bind 8077 successfully and then race the first one for every request; the terminal would describe the older bridge's tunnel (for example "named tunnel connected, no hostname") while the flags just passed belonged to a process that might never answer. The listener now asks for `SO_EXCLUSIVEADDRUSE` and disables `SO_REUSEADDR` on Windows, so a second bind fails loudly. Unix behaviour is unchanged.
@@ -14,6 +14,23 @@ Historical release entries retain the navigation labels used when those versions
 - **`docs/TUNNEL.md` §2.1 "no domain"** — the three paths that work without buying a domain: ngrok's free dev domain (stable per account, reused by `ngrok http`, managed by the bridge via `--tunnel-flavor ngrok`), Tailscale Funnel (`*.ts.net`, run by the operator, reported with `--public-url`), and the Quick Tunnel it replaces for SSE-dependent clients. Includes the two failure modes that look like "quick tunnel is broken": a leftover `~/.cloudflared/config.yaml` after a named-tunnel attempt, and UDP 7844 blocked with HTTP/2 blocked behind it. Also states the one case no tunnel fixes: a client whose egress is an allowlist.
 - **`tools/start_named_tunnel.ps1`** — one Windows script for the named-tunnel path: validates the connector token shape (base64 JSON with `a`/`t`/`s`, so a pasted tunnel UUID is caught), normalises the hostname (scheme and path stripped, placeholders and dotless names refused), warns when the name does not resolve yet, refuses a port another bridge already answers on, and runs `setup.py --tunnel --tunnel-name <host>` with the token in `TUNNEL_TOKEN` so it never appears in argv. `-DryRun` prints the plan; `-Protocol http2` is the fallback when UDP 7844 is blocked.
 - **`docs/TUNNEL.md`** — the transport model (outbound QUIC/UDP 7844 with an HTTP/2 fallback), quick vs named vs ngrok capability matrix, the connector metrics routes, verification recipes, symptom table and environment reference, with provider documentation links.
+- **Native and typed-property animation authoring** — `build_animation_clip` validates bounded
+  keyframe and property-track input and generates Luau for KeyframeSequence, CurveAnimation, or
+  separate runtime property-track modules. Rig rotations are degree-based unless a 12-component
+  CFrame is supplied. The generator supports the official `Action3`/`Action4` priorities,
+  exact key-time grouping, scalar RotationCurveKey tangents, and KeyframeSequence-only Pose
+  `Cubic`→`CubicV2` canonicalization. Optional Animator-targeted Studio preview loads and plays a
+  native AnimationTrack; without `previewAnimator`, native preview only registers a temporary
+  Studio clip ID. Neither path uploads a game Animation asset.
+- **Offline animation-project data adapters** — reviewed Animora, Eclipse keyframe JSON, and
+  extracted UIAnimator-style typed JSON projects can be normalized without installing or
+  executing third-party plugins. MyAnimator remains reference-only, and no live privileged
+  Eclipse bridge or unverified inserted-key Euler-angle-unit claim is included.
+- **Designer and developer-time controls** — `ui_designer` adds bounded editable screen-layout
+  documents, structured UI actions, preview/export, rasterized visual effects, and generated
+  Roblox instance/logic source. The dashboard Designer and persisted developer-time/timer session
+  controls use the same document and timer state; arbitrary script source is not accepted from a
+  design document.
 
 ### Fixed
 - **A requested tunnel flavor is that binary or nothing** — `--tunnel-flavor ngrok` on a machine where only cloudflared was installed kept the label `ngrok` while `binary` fell back to `cloudflared.exe`, so the supervisor ran `cloudflared.exe http 8077 --log stdout`, the child exited 1, and the console blamed ngrok for a command it never ran. `_detect()` now resolves both together: an explicit flavor searches only for its own binary and, when it is missing, reports `state=unavailable` with the installed alternative named ("cloudflared is installed at …: drop --tunnel-flavor ngrok to use it"), plus the new-terminal note, because a `winget install` only updates PATH for new windows. An explicit `--tunnel-binary` path still wins and takes its flavor from its file name when that name names a provider.
@@ -23,8 +40,25 @@ Historical release entries retain the navigation labels used when those versions
 - **`--grace-period` is pinned to 5 s** (was cloudflared's 30 s default, which a 5 s terminate window turned into a kill). Override with `BRIDGE_TUNNEL_GRACE_PERIOD` (`500ms`, `5s`, `1m`; invalid values fall back).
 - **`--edge-ip-version` is configurable** via `BRIDGE_TUNNEL_EDGE_IP_VERSION` (`4`, `6`, `auto`) and reported as `edgeIpVersion`. Current cloudflared builds default to `auto`, which can pick IPv6 for the edge and stall on IPv4-only egress.
 
+### Validation and limits
+- Offline generation, compatibility adapters, Python regression tests, generated-Luau syntax
+  checks where the bundled toolchain is available, dashboard/chat harnesses, and documentation
+  consistency checks are covered by `make ci`.
+- These are not live Roblox Studio, visual playback, angle-unit, or asset-upload acceptance tests.
+  No live Studio peer was available for this release; operator playback and upload checks remain
+  separate.
+
 ### Compatibility notes
-- No tool, schema, or MCP-surface change (still 135 tools). Additive `/api/tunnel` fields only; the composed cloudflared command gains `--metrics`, `--grace-period`, and (only when configured) `--edge-ip-version`. Operator pickup: pull and restart the bridge. If your firewall blocks loopback `20241`-`20245`, the supervisor falls back to an ephemeral port and then to stdout parsing.
+- The MCP surface grows from 135 to 137 tools with additive `build_animation_clip` and
+  `ui_designer` tools. Existing tunnel changes add only additive `/api/tunnel` fields; the composed
+  cloudflared command gains `--metrics`, `--grace-period`, and (only when configured)
+  `--edge-ip-version`. Property-track modules are runtime adapters, not uploaded Animation assets.
+  Operator pickup: pull, restart the bridge, and update/reinstall the Studio plugin. If your firewall
+  blocks loopback `20241`-`20245`, the supervisor falls back to an ephemeral port and then to stdout
+  parsing.
+- Release stamps move to `8.6.5` across the Python bridge, standalone Studio plugin, mock Studio,
+  launcher, CLI, current-release documentation, and tests. Historical release entries and dated
+  connection notes remain unchanged.
 
 ## 8.6.2 (2026-12-28)
 
