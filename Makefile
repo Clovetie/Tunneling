@@ -8,7 +8,7 @@ BRIDGE := roblox-bridge
 
 .DEFAULT_GOAL := help
 
-.PHONY: help test test-fast test-unit launcher-test sandbox-test sandbox web-test external-tools-test prompt-test chat-test mesh-test image-test workflow-test lint verify docs-check facts luau kit harness browser-guard-test secrets release-zip v7-plan chat-harness deslop compact-test research-test ci
+.PHONY: help test test-fast test-unit launcher-test sandbox-test sandbox web-test external-tools-test prompt-test chat-test mesh-test image-test workflow-test designer-test lint verify docs-check facts luau kit harness browser-guard-test secrets release-zip v7-plan chat-harness deslop compact-test research-test ci
 
 help:	## print these targets
 	@grep -E '^[a-z-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -27,6 +27,7 @@ test:	## full regression suite plus sandbox/relay, web, curated browser/YouTube,
 	cd $(BRIDGE) && $(PYTHON) -B test_state_backup.py
 	cd $(BRIDGE) && $(PYTHON) -B test_compact_mode.py
 	cd $(BRIDGE) && $(PYTHON) -B test_research_upgrades.py
+	cd $(BRIDGE) && $(PYTHON) -B test_ui_designer.py
 
 test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --fast
@@ -42,9 +43,11 @@ test-fast:	## every test, minus the two nested self-test suite runs, ~110 s
 	cd $(BRIDGE) && $(PYTHON) -B test_state_backup.py
 	cd $(BRIDGE) && $(PYTHON) -B test_compact_mode.py
 	cd $(BRIDGE) && $(PYTHON) -B test_research_upgrades.py
+	cd $(BRIDGE) && $(PYTHON) -B test_ui_designer.py
 
 test-unit:	## offline classes only: no port is bound, 63 tests in ~2 s
 	cd $(BRIDGE) && $(PYTHON) -B test_bridge_mcp.py --unit
+	cd $(BRIDGE) && $(PYTHON) -B test_ui_designer.py
 
 launcher-test:	## double-click launcher, staged updates, verification, rollback, and smoke tests
 	cd $(BRIDGE) && $(PYTHON) -B test_launcher.py
@@ -74,6 +77,9 @@ workflow-test:	## workflow canvas: board model, push/pull/review, brief, HTTP, M
 	cd $(BRIDGE) && $(PYTHON) -B test_workflow_core.py
 	cd $(BRIDGE) && $(PYTHON) -B test_state_backup.py
 	cd $(BRIDGE) && $(PYTHON) -B test_compact_mode.py
+
+designer-test:	## UI Designer documents, Luau, rasterization, Studio jobs and timer
+	cd $(BRIDGE) && $(PYTHON) -B test_ui_designer.py
 
 compact-test: ## --compact tool-result rendering (text only; structuredContent stays complete)
 	cd $(BRIDGE) && $(PYTHON) -B test_compact_mode.py

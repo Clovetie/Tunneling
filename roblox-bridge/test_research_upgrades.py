@@ -555,19 +555,19 @@ class TestPortConflictGuard(unittest.TestCase):
 
     def test_running_bridge_on_the_port_is_named_before_binding(self):
         import server as bridge_server
-        port = self._serve({"ok": True, "version": "8.6.2", "mcp_tools": 135})
+        port = self._serve({"ok": True, "version": "8.6.5", "mcp_tools": 137})
         found = bridge_server.probe_existing_bridge("127.0.0.1", port)
         self.assertIsNotNone(found)
-        self.assertEqual(found["version"], "8.6.2")
+        self.assertEqual(found["version"], "8.6.5")
         # setup.py runs before the bridge exists, so it needs the same answer.
         import setup as bridge_setup
-        self.assertEqual(bridge_setup.existing_bridge_on_port(port)["version"], "8.6.2")
+        self.assertEqual(bridge_setup.existing_bridge_on_port(port)["version"], "8.6.5")
         # 0 means "pick a free port", so it can never be a conflict.
         self.assertIsNone(bridge_server.probe_existing_bridge("127.0.0.1", 0))
 
     def test_other_services_on_the_port_are_not_mistaken_for_a_bridge(self):
         import server as bridge_server
-        port = self._serve({"ok": True, "version": "8.6.2"})       # no mcp_tools
+        port = self._serve({"ok": True, "version": "8.6.5"})       # no mcp_tools
         self.assertIsNone(bridge_server.probe_existing_bridge("127.0.0.1", port))
         port = self._serve({"status": "fine"})                      # not a bridge at all
         self.assertIsNone(bridge_server.probe_existing_bridge("127.0.0.1", port))
@@ -717,9 +717,9 @@ class TestTunnelPendingMessage(unittest.TestCase):
         message = bridge_setup.tunnel_pending_message({
             "state": "online", "named": True, "name": "mcp.mygame.dev",
             "publicUrl": None, "urlVerificationPending": True,
-            "lastError": "Tunnel URL withheld: public /api/health did not confirm bridge 8.6.2",
+            "lastError": "Tunnel URL withheld: public /api/health did not confirm bridge 8.6.5",
             "health": {"probes": 1, "detail": "No address associated with hostname"},
-            "version": "8.6.2",
+            "version": "8.6.5",
         })
         self.assertIn("withheld", message)
         self.assertIn("Public Hostname", message)
@@ -826,7 +826,7 @@ class TestTunnelTransportLimits(unittest.TestCase):
         state.tunnel.flavor = "cloudflared"
         state.tunnel.state = "online"
         state.tunnel.public_url = "https://limits-check.trycloudflare.com"
-        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.6.2)"})
+        state.tunnel.health.update({"ok": True, "detail": "HTTP 200 (v8.6.5)"})
         checks = {c["id"]: c for c in state.tunnel_report()["doctor"]["checks"]}
         self.assertIn("tunnelLimits", checks)
         self.assertEqual(checks["tunnelLimits"]["status"], "warn")

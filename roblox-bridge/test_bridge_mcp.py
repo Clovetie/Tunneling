@@ -102,7 +102,7 @@ def dashboard_bundle() -> str:
 
 
 class _MockTunnelHealthResponse:
-    def __init__(self, version="8.6.2", ok=True, status=200, final_url=None):
+    def __init__(self, version="8.6.5", ok=True, status=200, final_url=None):
         self.status = status
         self.final_url = final_url
         self._body = json.dumps({"ok": ok, "version": version}).encode("utf-8")
@@ -120,7 +120,7 @@ class _MockTunnelHealthResponse:
         return False
 
 
-def _mock_tunnel_health_response(version="8.6.2", ok=True, status=200, final_url=None):
+def _mock_tunnel_health_response(version="8.6.5", ok=True, status=200, final_url=None):
     return _MockTunnelHealthResponse(version=version, ok=ok, status=status, final_url=final_url)
 
 
@@ -2462,7 +2462,7 @@ class TestV5OpsPlatform(unittest.TestCase):
     def test_ops_report_and_public_health_shape(self):
         status, health = self._req("/api/health")
         self.assertEqual(status, 200)
-        self.assertEqual(health["version"], "8.6.2")
+        self.assertEqual(health["version"], "8.6.5")
         self.assertIn("tunnel", health)
         self.assertIn("agents", health)
         status, ops = self._req("/api/ops", token=self.admin_token)
@@ -3143,6 +3143,18 @@ class TestV5OpsPlatform(unittest.TestCase):
         self.assertEqual(by_name["capture_viewport"]["testedBy"], "no_end_to_end_fixture_executed")
         self.assertNotIn("capture_viewport", [row["tool"] for row in result["toolMatrix"] if row["status"] == "fail"])
 
+        # Metrics are evidence even when the bounded diagnostic tail no longer
+        # contains the record.  This guards against silently losing coverage as
+        # the tool catalog grows.
+        metrics = 'ARENA_TOOL_METRICS={"diagnose_connection":{"calls":1,"status":"pass"}}\n'
+        fake_proc.communicate.return_value = (metrics + ("x" * 13000), None)
+        with mock.patch("subprocess.Popen", return_value=fake_proc), \
+                mock.patch("subprocess.run", return_value=mock.Mock(returncode=1, stdout="")):
+            result = run_bridge_self_test(self.state.mcp_client, include_studio_smoke=False, timeout=600)
+        by_name = {row["tool"]: row for row in result["toolMatrix"]}
+        self.assertEqual(by_name["diagnose_connection"]["status"], "pass")
+        self.assertLessEqual(len(result["suite"]["outputTail"]), 12000)
+
     def test_mcp_tasks_lifecycle(self):
         from mcp_core import MCPDispatcher
         dispatcher = MCPDispatcher(self.state.mcp_client)
@@ -3486,7 +3498,7 @@ class TestV5OpsPlatform(unittest.TestCase):
                                   "an untrusted mismatched version is not echoed through status")
                 message = bridge_setup.tunnel_pending_message(pending)
                 self.assertIn("withheld", message)
-                self.assertIn("8.6.2", message)
+                self.assertIn("8.6.5", message)
                 self.assertNotIn(hostname, message)
 
             with mock.patch("tunnel_manager.urllib.request.urlopen",
@@ -3507,7 +3519,7 @@ class TestV5OpsPlatform(unittest.TestCase):
                              "probe diagnostics must not echo a pending hostname")
 
             with mock.patch("tunnel_manager.urllib.request.urlopen",
-                            return_value=_mock_tunnel_health_response(version="8.6.2")):
+                            return_value=_mock_tunnel_health_response(version="8.6.5")):
                 verified = tunnel.probe()
             self.assertTrue(verified["ok"])
             status = tunnel.status()
@@ -3517,7 +3529,7 @@ class TestV5OpsPlatform(unittest.TestCase):
             self.assertEqual([entry["url"] for entry in status["urlHistory"]], [hostname])
             saved = json.loads(tunnel.state_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["urlVerification"], "public-health-v1")
-            self.assertEqual(saved["verifiedBridgeVersion"], "8.6.2")
+            self.assertEqual(saved["verifiedBridgeVersion"], "8.6.5")
             self.assertEqual(saved["lastKnownUrl"], hostname)
         finally:
             tunnel.stop()
@@ -4387,7 +4399,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         done = self.call_tool("agent_bus", {"action": "task_complete", "taskId": task["id"], "agentId": reg["id"], "result": "ok"})
         self.assertEqual(done["status"], "done")
         ops = self.call_tool("bridge_ops", {"action": "status"})
-        self.assertEqual(ops["version"], "8.6.2")
+        self.assertEqual(ops["version"], "8.6.5")
         self.assertIn("tunnel", ops)
         metrics = self.call_tool("bridge_ops", {"action": "metrics"})
         self.assertIn("counters", metrics)
@@ -4406,7 +4418,7 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         peers = self.call_tool("list_studios")
         self.assertGreaterEqual(peers["onlineCount"], 1)
         ping = self.call_tool("ping_studio")
-        self.assertEqual(ping["pluginVersion"], "8.6.2")
+        self.assertEqual(ping["pluginVersion"], "8.6.5")
 
         # 2. Survey, Inspect, Search, Properties, Compare
         survey = self.call_tool("survey_place", {"includeSource": True})
@@ -4932,10 +4944,10 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
 
         plg_res = self.call_tool("manage_plugin_and_playtest", {"action": "status"})
         self.assertTrue(plg_res["ok"])
-        self.assertEqual(plg_res["bundledPluginVersion"], "8.6.2")
+        self.assertEqual(plg_res["bundledPluginVersion"], "8.6.5")
         self.assertTrue(plg_res["allPeersUpToDate"])
         self.assertIsNotNone(plg_res["livePluginTelemetry"])
-        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "8.6.2")
+        self.assertEqual(plg_res["livePluginTelemetry"]["pluginVersion"], "8.6.5")
 
         net_res = self.call_tool("audit_network_security", {
             "scripts": [{
@@ -5013,6 +5025,30 @@ class TestEndToEndBridgeAndMCP(unittest.TestCase):
         self.assertTrue(web_ui_res["ok"])
         self.assertTrue(web_ui_res["installedInStudio"])
         self.assertGreaterEqual(web_ui_res["slopArtifactsFixed"], 1)
+
+        # The Designer uses the same real HTTP/MCP/build/image-job path, while
+        # the existing Web importer remains a separate tool and route.
+        designer_generated = self.call_tool("ui_designer", {
+            "action": "generate", "prompt": "A neon shop screen with a coin reward", "save": True,
+        })
+        designer_document = designer_generated["document"]
+        designer_send = self.call_tool("ui_designer", {
+            "action": "send", "documentId": designer_document["id"], "parent": "StarterGui",
+        })
+        self.assertTrue(designer_send["ok"])
+        self.assertTrue(designer_send["buildSucceeded"])
+        self.assertTrue(designer_send["installedInStudio"])
+        self.assertEqual(designer_send["rasterizedApplied"], designer_send["rasterizedCount"])
+        self.assertGreater(designer_send["rasterizedCount"], 0)
+        self.assertFalse(designer_send["rasterizationFailures"])
+        self.assertTrue(all(
+            image["result"].get("studioApplied", {}).get("appliedTo")
+            for image in designer_send["appliedImages"]
+        ))
+        self.assertTrue(all(
+            image["result"].get("studioApplied", {}).get("publishedAssetId") is None
+            for image in designer_send["appliedImages"]
+        ))
 
         vfx_res = self.call_tool("build_vfx_emitter", {
             "preset": "portal_swirl",
@@ -6086,7 +6122,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
             self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
             self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
             card = json.loads(raw)
-            self.assertEqual(card["serverInfo"]["version"], "8.6.2")
+            self.assertEqual(card["serverInfo"]["version"], "8.6.5")
             self.assertIn("2026-07-28", card["supportedVersions"])
             self.assertTrue(card["authentication"]["required"])
             self.assertTrue(card["endpoints"]["streamableHttp"].endswith("/mcp"))
@@ -6303,7 +6339,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_card, 200)
         card_body = json.loads(json.loads(raw_card)["result"]["contents"][0]["text"])
-        self.assertEqual(card_body["serverInfo"]["version"], "8.6.2")
+        self.assertEqual(card_body["serverInfo"]["version"], "8.6.5")
 
         # Malformed =?base64?...?= sentinel -> 400 + -32020
         st_bad_b64, raw_bad_b64, _ = self._raw_http(
@@ -6445,7 +6481,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         (state_dir / "tunnel.json").write_text(json.dumps({
             "lastKnownUrl": "https://old-dead-url.trycloudflare.com",
             "urlVerification": "public-health-v1",
-            "verifiedBridgeVersion": "8.6.2",
+            "verifiedBridgeVersion": "8.6.5",
             "flavor": "cloudflared",
         }), encoding="utf-8")
         mgr = TunnelManager(port=self.port, state_dir=state_dir)
@@ -6496,7 +6532,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         mgr_probe = TunnelManager(port=self.port, public_url=self.base_url, state_dir=state_dir)
         good_probe = mgr_probe.probe()
         self.assertTrue(good_probe["ok"])
-        self.assertEqual(good_probe["bridgeVersion"], "8.6.2")
+        self.assertEqual(good_probe["bridgeVersion"], "8.6.5")
 
     def test_tunnel_latency_window_url_history_and_jitter(self):
         from tunnel_manager import TunnelManager, URL_HISTORY_LIMIT, LATENCY_WINDOW
@@ -6612,7 +6648,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
                 saved = json.loads((Path(self.tmp) / "tunnel.json").read_text(encoding="utf-8"))
                 self.assertEqual([e["url"] for e in saved.get("urlHistory", [])],
                                  ["https://mcp.example.com"])
-                self.assertEqual(saved.get("verifiedBridgeVersion"), "8.6.2")
+                self.assertEqual(saved.get("verifiedBridgeVersion"), "8.6.5")
         finally:
             mgr.stop()
 
@@ -6874,7 +6910,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         )
         self.assertEqual(st_dl, 200)
         self.assertIn("ArenaBridge.lua", hdrs_dl.get("Content-Disposition", ""))
-        self.assertIn('local PLUGIN_VERSION = "8.6.2"', raw_dl)
+        self.assertIn('local PLUGIN_VERSION = "8.6.5"', raw_dl)
         self.assertIn("ArenaBridgeDashboardV6", raw_dl)
         # v6.1.0 (P0-S2): the owner token must not appear anywhere in the download.
         self.assertNotIn(self.token, raw_dl)
@@ -6914,7 +6950,7 @@ class TestV55DiscoveryTunnelAndSecurity(unittest.TestCase):
         self.assertEqual(st_ps, 200)
         ps = json.loads(raw_ps)
         self.assertTrue(ps["ok"])
-        self.assertEqual(ps["bundledPluginVersion"], "8.6.2")
+        self.assertEqual(ps["bundledPluginVersion"], "8.6.5")
         self.assertGreaterEqual(ps["outdatedPeerCount"], 1)
         self.assertTrue(ps["playtestState"]["playtestActive"])
 
@@ -7457,6 +7493,9 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("/api/audit?verify=1", "GET", None),
         ("/api/bus", "GET", None),
         ("/api/workflow", "GET", None),
+        ("/api/designer", "GET", None),
+        ("/api/designer/", "GET", None),
+        ("/api/developer/time", "GET", None),
         ("/api/chat", "GET", None),
         # v7.0.6: the local console's one-shot credential handoff. It must be in
         # this table so the sweep proves it never discloses the owner token to an
@@ -7507,7 +7546,11 @@ class TestV61SecurityHardening(unittest.TestCase):
         ("/api/tunnel", "GET", None),
         ("/.well-known/mcp/server-card.json", "GET", None),
         ("/static/dashboard.js", "GET", None),
+        ("/static/designer.js", "GET", None),
+        ("/static/designer.css", "GET", None),
         ("/static/index.html", "GET", None),
+        ("/api/designer", "POST", {"action": "list"}),
+        ("/api/developer/time", "POST", {"action": "status"}),
         ("/api/bus", "POST", {"action": "status"}),
         ("/api/chat", "POST", {"action": "poll"}),
         ("/api/chat-servers", "POST", {"action": "chat_snapshot"}),
@@ -7803,6 +7846,8 @@ class TestV61SecurityHardening(unittest.TestCase):
             (neg / "static" / "dashboard.js").write_text(vulnerable, encoding="utf-8")
             shutil.copy(HERE / "static" / "index.html", neg / "static" / "index.html")
             shutil.copy(HERE / "static" / "dashboard.css", neg / "static" / "dashboard.css")
+            shutil.copy(HERE / "static" / "designer.css", neg / "static" / "designer.css")
+            shutil.copy(HERE / "static" / "designer.js", neg / "static" / "designer.js")
             # v6.5: the canvas and facility scripts are loaded into the harness VM
             # alongside dashboard.js, so the negative control carries them too.
             shutil.copy(HERE / "static" / "workflow_canvas.js", neg / "static" / "workflow_canvas.js")
@@ -10924,7 +10969,7 @@ class TestV61BridgePolicyReport(unittest.TestCase):
         self.assertEqual(r["surface"]["mcpResources"], len(RESOURCES))
         self.assertEqual(r["surface"]["mcpResourceTemplates"], len(RESOURCE_TEMPLATES))
         self.assertEqual(r["surface"]["mcpPrompts"], len(PROMPTS))
-        self.assertEqual(r["version"], "8.6.2")
+        self.assertEqual(r["version"], "8.6.5")
         self.assertEqual(r["network"]["maxBodyBytes"], 32 * 1024 * 1024)
 
     def test_risks_are_ordered_worst_first_and_every_one_carries_a_fix(self):
@@ -12002,6 +12047,219 @@ class TestV61DashboardU1U3(unittest.TestCase):
             self.assertGreater(y + h, 844.0,
                                f"{issue['code']} is not the vertical-stacking artifact this "
                                "test expects, so the conversion changed shape")
+
+
+class TestAnimationClips(unittest.TestCase):
+    def test_native_keyframe_and_curve_sources_compile(self):
+        import animation_clips
+        from mcp_core import check_luau_source
+
+        keyframe = animation_clips.build_clip({
+            "name": "NativePose", "clipType": "keyframe_sequence",
+            "tracks": [{"joint": "RightUpperArm", "parent": "UpperTorso", "keyframes": [
+                {"time": 0, "rotation": [0, 0, 0], "easingStyle": "Cubic"},
+                {"time": 1, "rotation": [0, 0, 90]},
+            ]}],
+        })
+        self.assertEqual(keyframe["nativeClipType"], "keyframe_sequence")
+        self.assertEqual(keyframe["generatedKeyframeCount"], 2)
+        self.assertIn('Instance.new("KeyframeSequence")', keyframe["moduleSource"])
+        self.assertIn('Instance.new("Pose")', keyframe["moduleSource"])
+        self.assertIn('AnimationClipProvider', keyframe["previewSource"])
+        self.assertIn('"weight"] = 0', keyframe["moduleSource"])
+        self.assertEqual(keyframe["nativeTracks"][0]["keyframes"][0]["easingStyle"], "CubicV2")
+        self.assertTrue(any("CubicV2" in warning for warning in keyframe["warnings"]))
+        self.assertIn("previewMode = \"registration_only\"", keyframe["previewSource"])
+
+        curve = animation_clips.build_clip({
+            "clipType": "curve_animation",
+            "previewAnimator": "Workspace.Rig.AnimationController.Animator",
+            "tracks": [{"joint": "RightUpperArm", "parent": "UpperTorso", "keyframes": [
+                {"time": 0, "position": [0, 0, 0], "rotation": [0, 0, 0]},
+                {"time": 1, "position": [1, 2, 3], "rotation": [0, 0, 90],
+                 "interpolation": "cubic", "rightTangent": [0, 0, 10]},
+            ]}],
+        })
+        self.assertEqual(curve["nativeClipType"], "curve_animation")
+        self.assertIn('Instance.new("CurveAnimation")', curve["moduleSource"])
+        self.assertIn('Instance.new("Vector3Curve")', curve["moduleSource"])
+        self.assertIn('Instance.new("EulerRotationCurve")', curve["moduleSource"])
+        self.assertIn("math.rad", curve["moduleSource"])
+        self.assertIn("Workspace.Rig.AnimationController.Animator", curve["previewSource"])
+        self.assertIn("LoadAnimation", curve["previewSource"])
+        self.assertIn("track:Play(0)", curve["previewSource"])
+
+        cframe = animation_clips.build_clip({
+            "clipType": "curve_animation", "previewTime": 0.5,
+            "tracks": [{"joint": "Root", "keyframes": [
+                {"time": 0, "cframe": [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]},
+                {"time": 1, "cframe": [1, 2, 3, 1, 0, 0, 0, 1, 0, 0, 0, 1],
+                 "interpolation": "cubic", "leftTangent": 0.25, "rightTangent": 0.5},
+            ]}],
+        })
+        self.assertIn("RotationCurveKey.new", cframe["moduleSource"])
+        self.assertIn('"rotationEncoding"] = "cframe"', cframe["moduleSource"])
+        self.assertEqual(cframe["nativeTracks"][0]["keyframes"][1]["rightTangent"], 0.5)
+        self.assertIn("key.RightTangent = saved.rightTangent", cframe["moduleSource"])
+        self.assertIn("Root", cframe["sampled"]["poses"])
+        for result in (keyframe, curve, cframe):
+            for source, suffix in ((result["moduleSource"], ".luau"), (result["previewSource"], "_preview.luau")):
+                syntax = check_luau_source(source, result["moduleName"] + suffix)
+                if syntax.get("toolchainAvailable"):
+                    self.assertTrue(syntax.get("syntaxOk"), syntax.get("compileErrors"))
+
+    def test_property_types_sampling_and_compatibility_adapters(self):
+        import animation_clips
+
+        property_clip = animation_clips.build_clip({
+            "clipType": "property_tracks", "previewTime": 0.5,
+            "propertyTracks": [
+                {"target": "PlayerGui.HUD.Button", "property": "Transparency", "type": "number",
+                 "keyframes": [{"time": 0, "value": 0}, {"time": 1, "value": 1}]},
+                {"target": "PlayerGui.HUD.Button", "property": "Size", "type": "udim2",
+                 "keyframes": [{"time": 0, "value": [0, 0, 0, 0]}, {"time": 1, "value": [1, 10, 1, 20]}]},
+                {"target": "PlayerGui.HUD.Button", "property": "Visible", "type": "boolean",
+                 "keyframes": [{"time": 0, "value": False}, {"time": 1, "value": True}]},
+            ],
+        })
+        self.assertEqual(property_clip["clipType"], "property_tracks")
+        self.assertEqual(property_clip["sampled"]["PlayerGui.HUD.Button.Transparency"], 0.5)
+        self.assertEqual(property_clip["sampled"]["PlayerGui.HUD.Button.Size"], [0.5, 5.0, 0.5, 10.0])
+        self.assertFalse(property_clip["sampled"]["PlayerGui.HUD.Button.Visible"])
+        self.assertIn("RunService.Heartbeat", property_clip["moduleSource"])
+        self.assertIn("UDim2.new", property_clip["moduleSource"])
+
+        animora_project = {
+            "version": 1, "name": "AnimoraDemo", "looped": True, "priority": "Action",
+            "tracks": {
+                "Root": [
+                    {"t": 0, "cf": [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1], "e": "Linear", "d": "In"},
+                    {"t": 1, "cf": [0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1], "e": "Cubic", "d": "Out"},
+                ],
+                "@CameraFOV": [
+                    {"t": 0, "cf": [70, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1], "e": "Linear", "d": "In"},
+                    {"t": 1, "cf": [35, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1], "e": "Linear", "d": "In"},
+                ],
+            },
+        }
+        imported = animation_clips.build_clip({"source": "animora", "project": animora_project})
+        self.assertEqual(imported["clipType"], "combined")
+        self.assertEqual(imported["propertyTracks"][0]["property"], "FieldOfView")
+        self.assertEqual(imported["compatibility"]["license"], "MIT")
+        self.assertTrue(any("runtime adapter" in warning for warning in imported["warnings"]))
+
+        ui_project = {"name": "UIDemo", "propertyTracks": [{
+            "target": "PlayerGui.HUD.Label", "property": "TextTransparency", "type": "number",
+            "keyframes": [{"time": 0, "value": 1}, {"time": 1, "value": 0}],
+        }]}
+        ui_import = animation_clips.build_clip({"source": "UIAnimator", "project": ui_project})
+        self.assertEqual(ui_import["clipType"], "property_tracks")
+        self.assertEqual(ui_import["compatibility"]["source"], "ui_animator")
+        self.assertTrue(any("extracted JSON" in warning for warning in ui_import["warnings"]))
+
+        numeric_ui = {"propertyTracks": [{
+            "target": "PlayerGui.HUD.Label", "property": "Visible", "type": "boolean",
+            "keyframes": [{"time": 0, "value": [0]}, {"time": 1, "value": [1]}],
+        }]}
+        numeric_import = animation_clips.build_clip({"source": "UIAnimator", "project": numeric_ui})
+        self.assertEqual(numeric_import["sampled"]["PlayerGui.HUD.Label.Visible"], False)
+        self.assertEqual(numeric_import["propertyTracks"][0]["keyframes"][1]["values"], [1.0])
+
+        eclipse_project = {
+            "name": "EclipseWave", "loop": True, "priority": "Action",
+            "keyframes": [
+                {"time": 0, "poses": {"Right Arm": {"pos": [0, 0, 0], "rot": [0, 0, 0]}}},
+                {"time": 0.5, "poses": {"Right Arm": {"pos": [1, 2, 3], "rot": [10, 20, 30], "easing": "Cubic"}}},
+            ],
+        }
+        eclipse = animation_clips.build_clip({
+            "source": "eclipse", "project": eclipse_project,
+            "parents": {"Right Arm": "Torso", "Torso": "HumanoidRootPart"},
+        })
+        self.assertEqual(eclipse["compatibility"]["source"], "eclipse_mcp")
+        self.assertFalse(eclipse["compatibility"]["liveBridge"])
+        self.assertEqual(eclipse["nativeTracks"][0]["parent"], "Torso")
+        self.assertIn('math.rad(saved.rotation[1])', eclipse["moduleSource"])
+        self.assertTrue(any("parent links" in warning for warning in animation_clips.build_clip({
+            "source": "eclipse_mcp", "project": eclipse_project,
+        })["warnings"]))
+
+        from animation_compat import compatibility_metadata
+        self.assertEqual(compatibility_metadata("myanimator")["license"], "MIT")
+        with self.assertRaisesRegex(ValueError, "reference-only"):
+            animation_clips.build_clip({"source": "myanimator", "project": {}})
+
+    def test_animation_validation_rejects_unsafe_or_lossy_input(self):
+        import animation_clips
+
+        invalid = [
+            {"clipType": "property_tracks", "tracks": []},
+            {"installInStudio": "false"},
+            {"previewInStudio": 1},
+            {"previewAnimator": "bad..path"},
+            {"parents": []},
+            {"clipType": "property_tracks", "tracks": [{"target": "Workspace.Part", "property": "Visible", "type": "boolean",
+                                                          "keyframes": [{"time": 0, "value": [2]}, {"time": 1, "value": [1]}]}]},
+            {"clipType": "keyframe_sequence", "tracks": [{"joint": "A", "parent": "B", "keyframes": [{"time": 0}, {"time": 1}]},
+                                                          {"joint": "B", "parent": "A", "keyframes": [{"time": 0}, {"time": 1}]}]},
+            {"clipType": "keyframe_sequence", "tracks": [{"joint": "A", "keyframes": [
+                {"time": 0}, {"time": 1, "rightTangent": [1, 0, 0]},
+            ]}]},
+            {"clipType": "curve_animation", "tracks": [{"joint": "A", "keyframes": [
+                {"time": 0}, {"time": 1, "interpolation": "linear", "rightTangent": [1, 0, 0]},
+            ]}]},
+            {"clipType": "property_tracks", "tracks": [{"target": "bad..path", "property": "Visible", "type": "boolean",
+                                                          "keyframes": [{"time": 0, "value": False}, {"time": 1, "value": True}]}]},
+            {"clipType": "property_tracks", "tracks": [{"target": "Workspace.Part", "property": "Visible", "type": "boolean",
+                                                          "keyframes": [{"time": 0, "value": False}, {"time": 1, "value": True, "interpolation": "linear"}]}]},
+        ]
+        for args in invalid:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                animation_clips.build_clip(args)
+
+    def test_animation_mcp_policy_and_studio_fixture(self):
+        from mcp_core import (CONFIRM_GATED_TOOLS, TOOL_MAP, execute_tool,
+                              is_tool_call_read_only, validate_action_arguments)
+        from mcp_core import NoPeerError
+
+        self.assertIn("build_animation_clip", TOOL_MAP)
+        self.assertIn("build_animation_clip", CONFIRM_GATED_TOOLS)
+        self.assertTrue(is_tool_call_read_only("build_animation_clip", {}))
+        self.assertFalse(is_tool_call_read_only("build_animation_clip", {"installInStudio": True}))
+        self.assertFalse(is_tool_call_read_only("build_animation_clip", {"previewInStudio": True}))
+        self.assertEqual(validate_action_arguments("build_animation_clip", {"clipType": "property_tracks", "tracks": []}),
+                         "property_tracks requires a non-empty property track array")
+        offline = execute_tool(None, "build_animation_clip", {"clipType": "curve_animation"})
+        self.assertTrue(offline["ok"])
+        self.assertEqual(offline["nativeClipType"], "curve_animation")
+
+        client = mock.Mock()
+        client.health.return_value = {"studio_connected": True}
+        def submit(kind, payload=None, **_kwargs):
+            if kind == "run_luau":
+                value = {"ok": True, "studioOnly": True, "kind": "fixture"}
+                return {"status": "done", "result": {"value": value, "returned": json.dumps(value)}}
+            return {"status": "done", "result": {"ok": True, "written": []}}
+        client.submit_job.side_effect = submit
+        combined_args = {
+            "clipType": "combined", "nativeClipType": "curve_animation",
+            "tracks": [{"joint": "Root", "keyframes": [{"time": 0}, {"time": 1}]}],
+            "propertyTracks": [{"target": "Workspace.Part", "property": "Transparency", "type": "number",
+                                "keyframes": [{"time": 0, "value": 0}, {"time": 1, "value": 1}]}],
+            "installInStudio": True, "previewInStudio": True,
+        }
+        installed = execute_tool(client, "build_animation_clip", combined_args)
+        self.assertTrue(installed["installedInStudio"])
+        self.assertTrue(installed["previewedInStudio"])
+        self.assertEqual(installed["studioPath"], "ReplicatedStorage.AnimationClip_Clip")
+        self.assertEqual(len(installed["studioPreview"]), 2)
+        kinds = [call.args[0] for call in client.submit_job.call_args_list]
+        self.assertIn("batch_write", kinds)
+        self.assertEqual(kinds.count("run_luau"), 2)
+
+        client.health.return_value = {"studio_connected": False}
+        with self.assertRaises(NoPeerError):
+            execute_tool(client, "build_animation_clip", {"installInStudio": True})
 
 
 class TestAnimationAndVirtualStudio(unittest.TestCase):

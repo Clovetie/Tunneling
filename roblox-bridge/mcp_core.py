@@ -256,9 +256,9 @@ CONFIRM_GATED_TOOLS = (
     "build_tree", "build_biome", "build_skybox", "scatter_props", "edit_terrain",
     "multi_edit", "write_script", "batch_write", "find_and_replace_scripts",
     "insert_asset", "import_image", "import_images_batch", "upload_image", "import_audio",
-    "import_rbxmx", "import_place_rbxlx", "install_dropin_system", "install_template",
+    "ui_designer", "import_rbxmx", "import_place_rbxlx", "install_dropin_system", "install_template",
     "install_kit_module", "spawn_prefab", "drift_and_sync", "manage_snapshots",
-    "open_cloud_action", "publish_staged_place", "build_rig_animation",
+    "open_cloud_action", "publish_staged_place", "build_rig_animation", "build_animation_clip",
     "start_stop_play", "run_studio_tests", "simulate_input", "character_navigation",
     "undo_redo",
     # Saving writes the place to disk/Team Create: state-changing enough to gate.
@@ -3938,6 +3938,58 @@ TOOL_SPECS = [
         "annotations": _ann("Build and Preview a Motor6D Animation Clip", read_only=False, destructive=True, idempotent=True),
     },
     {
+        "name": "build_animation_clip",
+        "description": (
+            "Author bounded native Roblox animation data and typed property tracks. "
+            "clipType='keyframe_sequence' generates KeyframeSequence/Pose Luau; "
+            "clipType='curve_animation' generates hierarchical CurveAnimation with "
+            "Vector3Curve, EulerRotationCurve or RotationCurve channels; "
+            "clipType='property_tracks' generates a runtime property adapter (not an "
+            "Animation asset); 'combined' writes separate native and property modules. "
+            "Offline generation is the default. installInStudio writes ModuleScripts to "
+            "ReplicatedStorage; previewInStudio registers native clips with "
+            "AnimationClipProvider for Studio-only preview and samples property tracks. "
+            "source='animora' imports reviewed Animora v1 JSON; source='ui_animator' "
+            "accepts extracted UIAnimator-style typed JSON. Eclipse accepts its JSON keyframe "
+            "export without the live bridge; MyAnimator remains reference-only. Uploaded Animation assets "
+            "are still required for game playback; live Studio verification is separate."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "maxLength": 48, "description": "Clip identifier; sanitized for a ModuleScript name."},
+                "clipType": {"type": "string", "enum": ["keyframe_sequence", "curve_animation", "property_tracks", "combined"], "default": "keyframe_sequence"},
+                "nativeClipType": {"type": "string", "enum": ["keyframe_sequence", "curve_animation"], "default": "keyframe_sequence", "description": "Native type used by combined or compatibility imports."},
+                "preset": {"type": "string", "enum": ["idle", "wave", "custom"], "default": "idle"},
+                "tracks": {
+                    "type": "array", "maxItems": 32,
+                    "description": "Rig tracks (or property tracks when clipType='property_tracks'). Rig keyframes accept time, position, rotation in degrees, or a 12-component cframe, plus Constant/Linear/Cubic interpolation and optional tangents.",
+                    "items": {"type": "object"},
+                },
+                "propertyTracks": {
+                    "type": "array", "maxItems": 32,
+                    "description": "Typed runtime tracks: {target:'PlayerGui.HUD.Button', property:'Transparency', type:'number'|'vector2'|'vector3'|'color3'|'udim2'|'boolean'|'cframe', keyframes:[{time,value,...}]}. UDim2 values are [xScale,xOffset,yScale,yOffset].",
+                    "items": {"type": "object"},
+                },
+                "source": {"type": "string", "enum": ["native", "animora", "ui_animator", "ui-animator", "uianimator", "eclipse_mcp", "eclipse", "myanimator", "my_animator"], "default": "native", "description": "Animora, Eclipse keyframe JSON, and extracted UIAnimator JSON are supported offline. MyAnimator is reference-only. Live Eclipse MCP is not executed."},
+                "project": {"type": "object", "description": "Animora v1 JSON, Eclipse keyframe JSON, or extracted UIAnimator-style typed JSON; required for compatibility sources."},
+                "parents": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional joint-to-parent hierarchy mapping, especially for Animora JSON which has no rig tree."},
+                "root": {"type": "string", "description": "Optional synthetic root part/joint for the generated hierarchy."},
+                "looped": {"type": "boolean", "default": False},
+                "priority": {"type": "string", "enum": ["Core", "Idle", "Movement", "Action", "Action2", "Action3", "Action4"], "default": "Action"},
+                "rotationEncoding": {"type": "string", "enum": ["euler", "cframe"], "default": "euler", "description": "Euler keys/tangents are emitted in radians; CFrame keys use the supplied rotation matrix and RotationCurve ignores translation."},
+                "rotationOrder": {"type": "string", "enum": ["XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX"], "default": "XYZ"},
+                "previewTime": {"type": "number", "minimum": 0, "maximum": 120, "default": 0},
+                "previewAnimator": {"type": "string", "description": "Optional dot path to an Animator, Humanoid/AnimationController, or rig for native Studio playback. Without it, native preview only registers a temporary clip ID."},
+                "installInStudio": {"type": "boolean", "default": False, "description": "Requires an edit peer and writes generated ModuleScripts into ReplicatedStorage."},
+                "previewInStudio": {"type": "boolean", "default": False, "description": "Requires an edit peer; registers native temporary clip IDs and samples property tracks. With previewAnimator, also loads and plays an AnimationTrack. Does not upload a game Animation asset."},
+                "dm": DM_PROP,
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("Build Native Animation Clips and Property Tracks", read_only=False, destructive=True, idempotent=True),
+    },
+    {
         "name": "virtual_studio",
         "description": (
             "Persistent offline place drafts: create/fork/update/restore from a baseline; list/inspect; bounded "
@@ -4065,6 +4117,42 @@ TOOL_SPECS = [
             },
         },
         "annotations": _ann("Import Web HTML/CSS/Tailwind or Dashboard UI into StarterGui", read_only=False, destructive=False, idempotent=True),
+    },
+    {
+        "name": "ui_designer",
+        "description": (
+            "Author an interactive UI Designer document, generate an editable layout from a screen description, "
+            "preview effects and structured button logic, export/import JSON, compile snap-together blocks to Luau, "
+            "and send the ScreenGui plus LocalScript to StarterGui. Background blur, inner shadows, blend modes, "
+            "gradients and other unsupported visuals are rasterized to PNG layers through the existing image pipeline. "
+            "Read actions are peer-free; send requires a live edit peer."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "snapshot", "get", "inspect", "create", "new", "generate", "layout", "ai_layout",
+                             "save", "update", "delete", "remove", "preview", "render", "export", "download", "import",
+                             "send", "send_to_studio", "studio", "logic", "compile"],
+                    "default": "list",
+                    "description": "Designer workspace action. generate/layout creates a local draft; send/install writes to Studio.",
+                },
+                "documentId": {"type": "string", "description": "Saved Designer document id for get, preview, export, logic or send."},
+                "document": {"type": "object", "description": "Complete Designer document for save, preview, export or send."},
+                "json": {"type": "string", "description": "Exported Designer JSON for the import action."},
+                "prompt": {"type": "string", "description": "A short sentence describing the screen for the local layout generator."},
+                "name": {"type": "string", "default": "DesignerGui", "description": "ScreenGui name for a new generated layout."},
+                "preset": {"type": "string", "description": "Optional shop, boss, quest, hud, glass or neon layout preset."},
+                "parent": {"type": "string", "default": "StarterGui", "description": "Studio parent for the send action."},
+                "format": {"type": "string", "enum": ["json", "html", "luau"], "default": "json", "description": "Export format: JSON document, HTML snapshot, or generated Luau LocalScript."},
+                "save": {"type": "boolean", "default": False, "description": "Persist a generated layout instead of returning an unsaved draft."},
+                "expectedHash": {"type": "string", "description": "Optimistic concurrency hash returned by the previous save or preview."},
+                "includeRaster": {"type": "boolean", "default": False, "description": "Include PNG data URIs in a preview response."},
+                "peerId": PEER_PROP,
+            },
+        },
+        "annotations": _ann("UI Designer to Roblox Studio", read_only=False, destructive=True, idempotent=True),
     },
     {
         "name": "build_vfx_emitter",
@@ -4458,9 +4546,9 @@ INSPECTOR_MIXED_TOOLS = frozenset((
     # push/pull/claim/assign/review; classification is per action (workflow_core).
     "workflow_board", "workflow_brief",
     "generate_dungeon_layout", "build_gameplay_mechanic", "configure_atmosphere_fx", "synthesize_sound_effect",
-            "manage_plugin_and_playtest", "build_cutscene_sequence", "build_rig_animation",
+            "manage_plugin_and_playtest", "build_cutscene_sequence", "build_rig_animation", "build_animation_clip",
             "virtual_studio", "generate_ui_theme_pack",
-    "import_ui_from_web", "build_vfx_emitter", "de_slop_audit", "spawn_kit_mesh", "operator_chat",
+    "import_ui_from_web", "ui_designer", "build_vfx_emitter", "de_slop_audit", "spawn_kit_mesh", "operator_chat",
     # A web fetch is a reader with GET/HEAD and a writer with everything else, so a
     # read-only Inspector token may use the default method only.
     "web_fetch",
@@ -4515,9 +4603,9 @@ TOOLSETS = {
         "browse_kit", "install_kit_module", "spawn_prefab", "install_template",
         "search_assets", "search_asset", "import_rbxmx", "export_rbxmx", "install_dropin_system",
         "generate_dungeon_layout", "build_gameplay_mechanic",
-        "configure_atmosphere_fx", "build_cutscene_sequence", "build_rig_animation",
+        "configure_atmosphere_fx", "build_cutscene_sequence", "build_rig_animation", "build_animation_clip",
         "virtual_studio", "publish_staged_place", "generate_ui_theme_pack",
-        "import_ui_from_web", "build_vfx_emitter", "spawn_kit_mesh",
+        "import_ui_from_web", "ui_designer", "build_vfx_emitter", "spawn_kit_mesh",
         "kitbash_mesh_prop", "build_combat_hitbox", "export_ui_to_web",
         "export_place_rbxlx", "import_place_rbxlx", "drift_and_sync",
         "generate_mesh", "save_place",
@@ -4701,6 +4789,8 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "build_rig_animation":
         return not args.get("installInStudio", False)
+    if name == "build_animation_clip":
+        return not (args.get("installInStudio", False) or args.get("previewInStudio", False))
     if name == "virtual_studio":
         return args.get("action", "list") in (
             "list", "inspect", "diff", "instance_inventory", "script_inventory", "dependency_audit",
@@ -4710,6 +4800,9 @@ def is_tool_call_read_only(name: str, args: dict) -> bool:
         return True
     if name == "import_ui_from_web" and not args.get("installInStudio"):
         return True
+    if name == "ui_designer":
+        import ui_designer  # noqa: PLC0415 - lazy to keep the catalog import lightweight
+        return ui_designer.is_read_only(args)
     if name == "http_get":
         return True
     if name == "web_fetch":
@@ -4886,6 +4979,12 @@ def validate_action_arguments(name: str, args: dict) -> str:
             import animation_workbench
             animation_workbench.validate_animation_args(args)
         except (TypeError, ValueError) as exc:
+            return str(exc)
+    if name == "build_animation_clip":
+        try:
+            import animation_clips
+            animation_clips.build_clip(args)
+        except (TypeError, ValueError, RecursionError) as exc:
             return str(exc)
     if name == "diagnose_connection":
         timeout = args.get("probeTimeoutSeconds", 8)
@@ -5721,9 +5820,12 @@ SELF_TEST_DELEGATE_SUITES = {
                                 "youtube_get_timed_transcript", "youtube_video_frame"), ()),
     "test_meshgen.py": (("generate_mesh",), ()),
     "test_imagemesh.py": (("image_to_mesh",), ()),
-    "test_bridge_mcp.py": (("build_rig_animation", "virtual_studio", "publish_staged_place",
+    "test_research_upgrades.py": (("upload_image", "search_asset", "save_place", "record_playtest_frames",
+                                   "character_navigation", "http_get"), ()),
+    "test_bridge_mcp.py": (("build_rig_animation", "build_animation_clip", "virtual_studio", "publish_staged_place",
                              "compare_runtime_samples"),
-                           ("TestAnimationAndVirtualStudio", "TestPerformanceSampleComparison")),
+                           ("TestAnimationAndVirtualStudio", "TestAnimationClips", "TestPerformanceSampleComparison")),
+    "test_ui_designer.py": (("ui_designer",), ("TestUIDesigner",)),
 }
 
 
@@ -5808,6 +5910,7 @@ def _run_bridge_self_test_impl(client: BridgeClient, include_studio_smoke: bool 
     started = time.monotonic()
     timeout_seconds = max(10, min(int(timeout), 900))
     cancelled = bool(cancel_event is not None and cancel_event.is_set())
+    output = ""
     if cancelled:
         suite_ok = False
         suite = {"status": "cancelled", "returnCode": None, "summary": "not started (already cancelled)",
@@ -5848,6 +5951,7 @@ def _run_bridge_self_test_impl(client: BridgeClient, include_studio_smoke: bool 
             partial = exc.stdout or ""
             if isinstance(partial, bytes):
                 partial = partial.decode("utf-8", errors="replace")
+            output = partial
             suite = {"status": "timeout", "timeoutSeconds": timeout_seconds,
                      "error": "local regression suite exceeded its configured timeout",
                      "outputTail": str(partial)[-12000:]}
@@ -5874,7 +5978,9 @@ def _run_bridge_self_test_impl(client: BridgeClient, include_studio_smoke: bool 
             smoke = {"status": "fail", "error": str(exc)}
 
     tool_metrics = {}
-    for line in (suite.get("outputTail") or "").splitlines():
+    # The metrics record can grow as tools are added.  Parse the complete
+    # captured child output, while keeping the API's diagnostic tail bounded.
+    for line in output.splitlines():
         if line.startswith("ARENA_TOOL_METRICS="):
             try:
                 tool_metrics = json.loads(line[len("ARENA_TOOL_METRICS="):])
@@ -7058,6 +7164,9 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
     if name == "build_rig_animation":
         return build_rig_animation_helper(client=client, args=args, peer_id=peer_id)
 
+    if name == "build_animation_clip":
+        return build_animation_clip_helper(client=client, args=args, peer_id=peer_id)
+
     if name == "virtual_studio":
         return virtual_studio_helper(client=client, args=args, peer_id=peer_id)
 
@@ -7069,6 +7178,10 @@ def execute_tool(client: BridgeClient, name: str, args: dict) -> dict:
 
     if name == "import_ui_from_web":
         return import_ui_from_web_helper(client=client, args=args, peer_id=peer_id)
+
+    if name == "ui_designer":
+        import ui_designer  # noqa: PLC0415 - lazy workspace import
+        return ui_designer.handle_request(client, args, peer_id=peer_id)
 
     if name == "build_vfx_emitter":
         return build_vfx_emitter_helper(client=client, args=args, peer_id=peer_id)
@@ -13134,6 +13247,106 @@ def build_rig_animation_helper(client: BridgeClient, args: dict, peer_id: str = 
         }, note=f"animation_workbench:{result['name']}", wait=30.0, dm="edit", peer_id=peer_id))
         result["installedInStudio"] = True
         result["studioPath"] = "ReplicatedStorage." + result["moduleName"]
+    result["warnings"] = list(dict.fromkeys(warnings))
+    result["ok"] = True
+    return result
+
+
+def build_animation_clip_helper(client: BridgeClient, args: dict, peer_id: str = None) -> dict:
+    """Generate, validate, and optionally install/preview native/property clips."""
+    import animation_clips
+
+    result = animation_clips.build_clip(args)
+    install = bool(args.get("installInStudio"))
+    preview = bool(args.get("previewInStudio"))
+    if (install or preview) and (client is None or not client.health().get("studio_connected")):
+        raise NoPeerError("edit")
+
+    modules = [(result["moduleName"], result["moduleSource"], "native" if result.get("nativeClipType") else "property")]
+    if result.get("propertyModuleSource"):
+        modules.append((result["propertyModuleName"], result["propertyModuleSource"], "property"))
+    previews = []
+    if result.get("previewSource"):
+        previews.append(("native", result["previewSource"]))
+    if result.get("propertyPreviewSource"):
+        previews.append(("property", result["propertyPreviewSource"]))
+
+    required = install or preview
+    syntax_checks = []
+    warnings = list(result.get("warnings") or [])
+    for module_name, source, kind in modules:
+        filename = module_name + ".luau"
+        syntax = check_luau_source(source, filename)
+        if required and (not syntax.get("toolchainAvailable") or syntax.get("undefinedGlobals")):
+            syntax = _check_with_fallback(client, source, filename, dm="edit", peer_id=peer_id)
+        measured = bool((syntax.get("checksPerformed") or {}).get("syntax") or syntax.get("backend") == "studio-loadstring")
+        if syntax.get("syntaxOk") is False and measured:
+            raise ValueError(f"generated {kind} animation module failed Luau syntax validation: " + "; ".join(syntax.get("compileErrors") or []))
+        if required and syntax.get("undefinedGlobals"):
+            names = sorted({str(item.get("symbol")) for item in syntax["undefinedGlobals"] if isinstance(item, dict)})
+            raise ValueError(f"generated {kind} animation module has undefined globals: " + ", ".join(names))
+        if not measured:
+            warnings.append(f"Luau syntax validation was unavailable for {filename}; generated source was not proven to compile.")
+        elif syntax.get("warnings"):
+            warnings.extend(str(item) for item in syntax["warnings"])
+        syntax_checks.append({
+            "module": module_name,
+            "kind": kind,
+            "status": "pass" if measured and syntax.get("syntaxOk") is True else "unavailable",
+            "backend": syntax.get("backend"),
+            "compileErrors": syntax.get("compileErrors") or [],
+        })
+    for kind, source in previews:
+        syntax = check_luau_source(source, f"{result['moduleName']}_{kind}_preview.luau")
+        if required and (not syntax.get("toolchainAvailable") or syntax.get("undefinedGlobals")):
+            syntax = _check_with_fallback(client, source, f"{result['moduleName']}_{kind}_preview.luau", dm="edit", peer_id=peer_id)
+        measured = bool((syntax.get("checksPerformed") or {}).get("syntax") or syntax.get("backend") == "studio-loadstring")
+        if syntax.get("syntaxOk") is False and measured:
+            raise ValueError(f"generated {kind} animation preview failed Luau syntax validation")
+        if required and syntax.get("undefinedGlobals"):
+            raise ValueError(f"generated {kind} animation preview has undefined globals")
+        if not measured:
+            warnings.append(f"Luau syntax validation was unavailable for the {kind} preview; it was not proven to compile.")
+        syntax_checks.append({
+            "module": result["moduleName"] + "_" + kind + "_preview",
+            "kind": kind + "_preview",
+            "status": "pass" if measured and syntax.get("syntaxOk") is True else "unavailable",
+            "backend": syntax.get("backend"),
+            "compileErrors": syntax.get("compileErrors") or [],
+        })
+
+    result["syntaxCheck"] = syntax_checks[0] if syntax_checks else {"status": "unavailable"}
+    result["syntaxChecks"] = syntax_checks
+    if install:
+        files = [{
+            "parent": "ReplicatedStorage", "name": name, "className": "ModuleScript",
+            "source": source, "replaceInstance": True,
+        } for name, source, _ in modules]
+        if len(files) == 1:
+            _unwrap_job(client.submit_job("write_script", files[0], note=f"animation_clip:{result['name']}", wait=30.0, dm="edit", peer_id=peer_id))
+        else:
+            _unwrap_job(client.submit_job("batch_write", {"files": files}, note=f"animation_clip:{result['name']}", wait=30.0, dm="edit", peer_id=peer_id))
+        result["installedInStudio"] = True
+        result["studioPath"] = "ReplicatedStorage." + result["moduleName"]
+        if result.get("propertyModuleSource"):
+            result["propertyStudioPath"] = "ReplicatedStorage." + result["propertyModuleName"]
+    if preview:
+        preview_results = []
+        for kind, source in previews:
+            data = _unwrap_job(client.submit_job("run_luau", {"code": source}, note=f"animation_preview:{kind}", wait=45.0, dm="edit", peer_id=peer_id))
+            payload = data.get("value")
+            if not isinstance(payload, dict):
+                returned = data.get("returned")
+                try:
+                    payload = json.loads(returned) if isinstance(returned, str) else returned
+                except (TypeError, ValueError):
+                    payload = returned
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                raise RuntimeError(f"Studio {kind} animation preview failed: {payload.get('error') or payload}")
+            preview_results.append({"kind": kind, "result": payload})
+        result["previewedInStudio"] = True
+        result["studioPreview"] = preview_results
+        warnings.append("Studio preview execution is not a substitute for Roblox engine/playtest verification")
     result["warnings"] = list(dict.fromkeys(warnings))
     result["ok"] = True
     return result
